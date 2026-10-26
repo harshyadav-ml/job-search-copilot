@@ -1,0 +1,23 @@
+{
+  "name": "@copilot/contracts",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Authoritative Zod schemas and ID helpers for Job Search Copilot",
+  "main": "dist/src/index.js",
+  "types": "dist/src/index.d.ts",
+  "scripts": {
+    "build": "npm run jsonschema && npm run pydantic && tsc",
+    "jsonschema": "tsx src/export-json-schemas.ts",
+    "pydantic": "bash ../../../scripts/generate-pydantic.sh",
+    "test:vectors": "tsx --test test/id.test.ts"
+  },
+  "dependencies": {
+    "zod": "^3.23.8"
+  },
+  "devDependencies": {
+    "@types/node": "^20.12.7",
+    "tsx": "^4.11.0",
+    "typescript": "^5.4.5",
+    "zod-to-json-schema": "^3.23.5"
+  }
+}

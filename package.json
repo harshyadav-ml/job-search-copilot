@@ -1,0 +1,22 @@
+{
+  "name": "job-search-copilot",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Unified Job Search & Outreach Pipeline",
+  "workspaces": [
+    "apps/*",
+    "services/tailoring",
+    "packages/contracts/zod"
+  ],
+  "scripts": {
+    "contracts:build": "npm run --workspace=packages/contracts/zod build",
+    "contracts:jsonschema": "npm run --workspace=packages/contracts/zod jsonschema",
+    "contracts:pydantic": "npm run --workspace=packages/contracts/zod pydantic",
+    "contracts:check": "bash scripts/check-contracts.sh",
+    "test:vectors": "npm run --workspace=packages/contracts/zod test:vectors && (pytest packages/contracts/pydantic/tests/test_id.py || .venv/bin/pytest packages/contracts/pydantic/tests/test_id.py)",
+    "test:contracts": "npm run test:vectors && (pytest packages/contracts/pydantic/tests || .venv/bin/pytest packages/contracts/pydantic/tests)"
+  },
+  "devDependencies": {
+    "typescript": "^5.4.5"
+  }
+}

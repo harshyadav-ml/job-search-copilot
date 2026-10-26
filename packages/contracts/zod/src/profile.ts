@@ -1,0 +1,69 @@
+import { z } from "zod";
+import { PROFILE_ID_REGEX } from "./common.js";
+
+export const CandidateSchema = z.object({
+  name: z.string(),
+  email: z.string().email(),
+  portfolio_url: z.string().nullable().optional(),
+  linkedin_url: z.string().nullable().optional(),
+});
+
+export const ContactInfoSchema = z.object({
+  name: z.string(),
+  email: z.string(),
+  phone: z.string().optional().default(""),
+  location: z.string().optional().default(""),
+  linkedin: z.string().optional().default(""),
+  github: z.string().optional().default(""),
+});
+
+export const ExperienceEntrySchema = z.object({
+  company: z.string(),
+  title: z.string(),
+  startDate: z.string(),
+  endDate: z.string(),
+  bullets: z.array(z.string()).default([]),
+});
+
+export const ProjectEntrySchema = z.object({
+  name: z.string(),
+  description: z.string(),
+  bullets: z.array(z.string()).default([]),
+  technologies: z.array(z.string()).default([]),
+});
+
+export const EducationEntrySchema = z.object({
+  institution: z.string(),
+  degree: z.string(),
+  field: z.string(),
+  graduationDate: z.string(),
+  gpa: z.string().optional().default(""),
+});
+
+export const ResumeProfileSchema = z.object({
+  contact: ContactInfoSchema,
+  summary: z.string().default(""),
+  skills: z.array(z.string()).default([]),
+  experience: z.array(ExperienceEntrySchema).default([]),
+  projects: z.array(ProjectEntrySchema).default([]),
+  education: z.array(EducationEntrySchema).default([]),
+  certifications: z.array(z.string()).default([]),
+});
+
+export const CandidateProfileSchema = z.object({
+  profile_id: z.string().regex(PROFILE_ID_REGEX),
+  candidate: CandidateSchema,
+  resume_raw: z.string(),
+  resume_format: z.enum(["text", "pdf", "json"]).default("text"),
+  resume_profile: ResumeProfileSchema.optional(),
+  target_roles: z.array(z.string()).default([]),
+  target_locations: z.array(z.string()).default([])
+});
+
+export type Candidate = z.infer<typeof CandidateSchema>;
+export type ContactInfo = z.infer<typeof ContactInfoSchema>;
+export type ExperienceEntry = z.infer<typeof ExperienceEntrySchema>;
+export type ProjectEntry = z.infer<typeof ProjectEntrySchema>;
+export type EducationEntry = z.infer<typeof EducationEntrySchema>;
+export type ResumeProfile = z.infer<typeof ResumeProfileSchema>;
+export type CandidateProfile = z.infer<typeof CandidateProfileSchema>;

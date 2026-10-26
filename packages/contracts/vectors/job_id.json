@@ -1,0 +1,72 @@
+[
+  {
+    "name": "standard_naukri_url",
+    "input_url": "https://www.naukri.com/job-listings-machine-learning-intern-acme-ai-bangalore-0-to-1-years-123456",
+    "expected_normalized_url": "https://www.naukri.com/job-listings-machine-learning-intern-acme-ai-bangalore-0-to-1-years-123456",
+    "expected_job_id": "job_ece1baa0b214dd39"
+  },
+  {
+    "name": "uppercase_host_and_scheme",
+    "input_url": "HTTPS://WWW.NAUKRI.COM/job-listings-machine-learning-intern-acme-ai-bangalore-0-to-1-years-123456",
+    "expected_normalized_url": "https://www.naukri.com/job-listings-machine-learning-intern-acme-ai-bangalore-0-to-1-years-123456",
+    "expected_job_id": "job_ece1baa0b214dd39"
+  },
+  {
+    "name": "trailing_slash",
+    "input_url": "https://www.naukri.com/job-listings-machine-learning-intern-acme-ai-bangalore-0-to-1-years-123456/",
+    "expected_normalized_url": "https://www.naukri.com/job-listings-machine-learning-intern-acme-ai-bangalore-0-to-1-years-123456",
+    "expected_job_id": "job_ece1baa0b214dd39"
+  },
+  {
+    "name": "utm_tracking_params_stripped",
+    "input_url": "https://www.naukri.com/job-listings-machine-learning-intern-acme-ai-bangalore-0-to-1-years-123456?utm_source=google&utm_medium=cpc&utm_campaign=hiring",
+    "expected_normalized_url": "https://www.naukri.com/job-listings-machine-learning-intern-acme-ai-bangalore-0-to-1-years-123456",
+    "expected_job_id": "job_ece1baa0b214dd39"
+  },
+  {
+    "name": "genuine_query_params_sorted",
+    "input_url": "https://remoteok.com/remote-jobs/12345?location=worldwide&utm_source=twitter&category=dev",
+    "expected_normalized_url": "https://remoteok.com/remote-jobs/12345?category=dev&location=worldwide",
+    "expected_job_id": "job_ec9be5f2332a2e2b"
+  },
+  {
+    "name": "default_port_removed",
+    "input_url": "https://remoteok.com:443/remote-jobs/12345?category=dev&location=worldwide",
+    "expected_normalized_url": "https://remoteok.com/remote-jobs/12345?category=dev&location=worldwide",
+    "expected_job_id": "job_ec9be5f2332a2e2b"
+  },
+  {
+    "name": "fragment_removed",
+    "input_url": "https://wellfound.com/jobs/998877-ai-engineer#overview",
+    "expected_normalized_url": "https://wellfound.com/jobs/998877-ai-engineer",
+    "expected_job_id": "job_a0adbd747679292e"
+  },
+  {
+    "name": "redundant_slashes_collapsed",
+    "input_url": "https://wellfound.com//jobs///998877-ai-engineer",
+    "expected_normalized_url": "https://wellfound.com/jobs/998877-ai-engineer",
+    "expected_job_id": "job_a0adbd747679292e"
+  },
+  {
+    "name": "fallback_without_url",
+    "input_url": null,
+    "fallback": {
+      "company": "Acme AI",
+      "title": "Machine Learning Intern",
+      "source": "naukri"
+    },
+    "expected_normalized_url": "",
+    "expected_job_id": "job_9ba8289ad3dec8cb"
+  },
+  {
+    "name": "fallback_mixed_case_and_spacing",
+    "input_url": "",
+    "fallback": {
+      "company": "  Acme AI  ",
+      "title": "Machine LEARNING Intern",
+      "source": "NAUKRI"
+    },
+    "expected_normalized_url": "",
+    "expected_job_id": "job_9ba8289ad3dec8cb"
+  }
+]

@@ -1,0 +1,2065 @@
+{
+  "$ref": "#/definitions/ProfileDomain",
+  "definitions": {
+    "Envelope": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "type": "string",
+          "default": "1.0"
+        },
+        "request_id": {
+          "type": "string"
+        },
+        "idempotency_key": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "request_id"
+      ],
+      "additionalProperties": false
+    },
+    "ErrorDetail": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "retryable": {
+          "type": "boolean",
+          "default": false
+        },
+        "details": {
+          "type": "object",
+          "additionalProperties": {}
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "additionalProperties": false
+    },
+    "ErrorEnvelope": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "type": "string",
+          "default": "1.0"
+        },
+        "request_id": {
+          "type": "string"
+        },
+        "error": {
+          "$ref": "#/definitions/ErrorDetail"
+        }
+      },
+      "required": [
+        "request_id",
+        "error"
+      ],
+      "additionalProperties": false
+    },
+    "JobType": {
+      "type": "string",
+      "enum": [
+        "full-time",
+        "internship",
+        "contract",
+        "part-time",
+        "unknown"
+      ]
+    },
+    "ListingContact": {
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "email",
+            "phone",
+            "other"
+          ],
+          "default": "email"
+        },
+        "value": {
+          "type": "string"
+        },
+        "origin": {
+          "type": "string",
+          "const": "listing_text"
+        }
+      },
+      "required": [
+        "value",
+        "origin"
+      ],
+      "additionalProperties": false
+    },
+    "Job": {
+      "type": "object",
+      "properties": {
+        "job_id": {
+          "type": "string",
+          "pattern": "^job_[a-f0-9]{16}$"
+        },
+        "search_id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "company": {
+          "type": "string"
+        },
+        "location": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "description_html_removed": {
+          "type": "boolean",
+          "default": true
+        },
+        "salary": {
+          "type": "string",
+          "default": "Not specified"
+        },
+        "url": {
+          "type": "string"
+        },
+        "apply_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "posted_date": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "job_type": {
+          "$ref": "#/definitions/JobType",
+          "default": "unknown"
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "source": {
+          "type": "string"
+        },
+        "also_found_on": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "scraped_at": {
+          "type": "string"
+        },
+        "listing_contacts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ListingContact"
+          },
+          "default": []
+        }
+      },
+      "required": [
+        "job_id",
+        "title",
+        "company",
+        "location",
+        "description",
+        "url",
+        "source",
+        "scraped_at"
+      ],
+      "additionalProperties": false
+    },
+    "SearchRequest": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "type": "string",
+          "default": "1.0"
+        },
+        "request_id": {
+          "type": "string"
+        },
+        "query": {
+          "type": "string"
+        },
+        "sources": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "naukri",
+            "remoteok",
+            "wellfound"
+          ]
+        },
+        "limit_per_source": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "default": 25
+        },
+        "max_age_days": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "default": 14
+        }
+      },
+      "required": [
+        "request_id",
+        "query"
+      ],
+      "additionalProperties": false
+    },
+    "ParsedQuery": {
+      "type": "object",
+      "properties": {
+        "role": {
+          "type": "string"
+        },
+        "role_aliases": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "location": {
+          "type": "string"
+        },
+        "urls": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "role",
+        "location",
+        "urls"
+      ],
+      "additionalProperties": false
+    },
+    "SearchResponse": {
+      "type": "object",
+      "properties": {
+        "search_id": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "queued",
+            "running",
+            "completed",
+            "failed"
+          ]
+        },
+        "parsed_query": {
+          "$ref": "#/definitions/ParsedQuery"
+        }
+      },
+      "required": [
+        "search_id",
+        "status",
+        "parsed_query"
+      ],
+      "additionalProperties": false
+    },
+    "SourceStatusDetail": {
+      "type": "object",
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "ok",
+            "degraded",
+            "failed"
+          ]
+        },
+        "count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "status",
+        "count"
+      ],
+      "additionalProperties": false
+    },
+    "Attribution": {
+      "type": "object",
+      "properties": {
+        "source": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "source",
+        "text",
+        "url"
+      ],
+      "additionalProperties": false
+    },
+    "SearchResult": {
+      "type": "object",
+      "properties": {
+        "search_id": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "queued",
+            "running",
+            "completed",
+            "failed"
+          ]
+        },
+        "source_status": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/definitions/SourceStatusDetail"
+          }
+        },
+        "jobs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Job"
+          }
+        },
+        "attribution": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/Attribution"
+          },
+          "default": []
+        },
+        "export_csv": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "search_id",
+        "status",
+        "source_status",
+        "jobs"
+      ],
+      "additionalProperties": false
+    },
+    "Candidate": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "email": {
+          "type": "string",
+          "format": "email"
+        },
+        "portfolio_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "linkedin_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "email"
+      ],
+      "additionalProperties": false
+    },
+    "ContactInfo": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "email": {
+          "type": "string"
+        },
+        "phone": {
+          "type": "string",
+          "default": ""
+        },
+        "location": {
+          "type": "string",
+          "default": ""
+        },
+        "linkedin": {
+          "type": "string",
+          "default": ""
+        },
+        "github": {
+          "type": "string",
+          "default": ""
+        }
+      },
+      "required": [
+        "name",
+        "email"
+      ],
+      "additionalProperties": false
+    },
+    "ExperienceEntry": {
+      "type": "object",
+      "properties": {
+        "company": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "startDate": {
+          "type": "string"
+        },
+        "endDate": {
+          "type": "string"
+        },
+        "bullets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      },
+      "required": [
+        "company",
+        "title",
+        "startDate",
+        "endDate"
+      ],
+      "additionalProperties": false
+    },
+    "ProjectEntry": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "bullets": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "technologies": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      },
+      "required": [
+        "name",
+        "description"
+      ],
+      "additionalProperties": false
+    },
+    "EducationEntry": {
+      "type": "object",
+      "properties": {
+        "institution": {
+          "type": "string"
+        },
+        "degree": {
+          "type": "string"
+        },
+        "field": {
+          "type": "string"
+        },
+        "graduationDate": {
+          "type": "string"
+        },
+        "gpa": {
+          "type": "string",
+          "default": ""
+        }
+      },
+      "required": [
+        "institution",
+        "degree",
+        "field",
+        "graduationDate"
+      ],
+      "additionalProperties": false
+    },
+    "ResumeProfile": {
+      "type": "object",
+      "properties": {
+        "contact": {
+          "$ref": "#/definitions/ContactInfo"
+        },
+        "summary": {
+          "type": "string",
+          "default": ""
+        },
+        "skills": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "experience": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ExperienceEntry"
+          },
+          "default": []
+        },
+        "projects": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ProjectEntry"
+          },
+          "default": []
+        },
+        "education": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/EducationEntry"
+          },
+          "default": []
+        },
+        "certifications": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      },
+      "required": [
+        "contact"
+      ],
+      "additionalProperties": false
+    },
+    "CandidateProfile": {
+      "type": "object",
+      "properties": {
+        "profile_id": {
+          "type": "string",
+          "pattern": "^prof_[a-zA-Z0-9_-]+$"
+        },
+        "candidate": {
+          "$ref": "#/definitions/Candidate"
+        },
+        "resume_raw": {
+          "type": "string"
+        },
+        "resume_format": {
+          "type": "string",
+          "enum": [
+            "text",
+            "pdf",
+            "json"
+          ],
+          "default": "text"
+        },
+        "resume_profile": {
+          "$ref": "#/definitions/ResumeProfile"
+        },
+        "target_roles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "target_locations": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      },
+      "required": [
+        "profile_id",
+        "candidate",
+        "resume_raw"
+      ],
+      "additionalProperties": false
+    },
+    "MatchJobInput": {
+      "type": "object",
+      "properties": {
+        "job_id": {
+          "type": "string",
+          "pattern": "^job_[a-f0-9]{16}$"
+        },
+        "title": {
+          "type": "string"
+        },
+        "company": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "job_id",
+        "title",
+        "company",
+        "description"
+      ],
+      "additionalProperties": false
+    },
+    "MatchItem": {
+      "type": "object",
+      "properties": {
+        "job_id": {
+          "type": "string",
+          "pattern": "^job_[a-f0-9]{16}$"
+        },
+        "match_score": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "score_range": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "items": [
+            {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100
+            },
+            {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100
+            }
+          ]
+        },
+        "top_matches": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "top_gaps": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "explanation": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "job_id",
+        "match_score",
+        "score_range",
+        "explanation"
+      ],
+      "additionalProperties": false
+    },
+    "MatchFailedItem": {
+      "type": "object",
+      "properties": {
+        "job_id": {
+          "type": "string",
+          "pattern": "^job_[a-f0-9]{16}$"
+        },
+        "error": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "job_id",
+        "error"
+      ],
+      "additionalProperties": false
+    },
+    "MatchRequest": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "type": "string",
+          "default": "1.0"
+        },
+        "profile_id": {
+          "type": "string",
+          "pattern": "^prof_[a-zA-Z0-9_-]+$"
+        },
+        "jobs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/MatchJobInput"
+          }
+        }
+      },
+      "required": [
+        "profile_id",
+        "jobs"
+      ],
+      "additionalProperties": false
+    },
+    "MatchResult": {
+      "type": "object",
+      "properties": {
+        "results": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/MatchItem"
+          }
+        },
+        "failed": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/MatchFailedItem"
+          },
+          "default": []
+        }
+      },
+      "required": [
+        "results"
+      ],
+      "additionalProperties": false
+    },
+    "SeniorityLevel": {
+      "type": "string",
+      "enum": [
+        "intern",
+        "junior",
+        "mid",
+        "senior",
+        "lead",
+        "principal"
+      ]
+    },
+    "JobDescriptionProfile": {
+      "type": "object",
+      "properties": {
+        "jobTitle": {
+          "type": "string"
+        },
+        "company": {
+          "type": "string"
+        },
+        "requiredSkills": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "preferredSkills": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "responsibilities": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "qualifications": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "keywords": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "seniorityLevel": {
+          "$ref": "#/definitions/SeniorityLevel",
+          "default": "mid"
+        },
+        "domainSignals": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "softSkills": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      },
+      "required": [
+        "jobTitle",
+        "company"
+      ],
+      "additionalProperties": false
+    },
+    "MatchScore": {
+      "type": "object",
+      "properties": {
+        "overallScore": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "skillCoverageScore": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "responsibilityAlignmentScore": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "keywordScore": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "seniorityScore": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "criticalMissingRequirements": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "explanation": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "overallScore",
+        "skillCoverageScore",
+        "responsibilityAlignmentScore",
+        "keywordScore",
+        "seniorityScore",
+        "explanation"
+      ],
+      "additionalProperties": false
+    },
+    "ConfidenceLevel": {
+      "type": "string",
+      "enum": [
+        "high",
+        "medium",
+        "low"
+      ]
+    },
+    "RewrittenBullet": {
+      "type": "object",
+      "properties": {
+        "bullet_id": {
+          "type": "string",
+          "pattern": "^b_[0-9]{4,}$"
+        },
+        "original": {
+          "type": "string"
+        },
+        "tailored": {
+          "type": "string"
+        },
+        "changeReason": {
+          "type": "string"
+        },
+        "keywordsAddressed": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "confidence": {
+          "$ref": "#/definitions/ConfidenceLevel"
+        },
+        "riskFlag": {
+          "type": "string",
+          "default": ""
+        }
+      },
+      "required": [
+        "bullet_id",
+        "original",
+        "tailored",
+        "changeReason",
+        "confidence"
+      ],
+      "additionalProperties": false
+    },
+    "TailoredExperienceEntry": {
+      "type": "object",
+      "properties": {
+        "company": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "bullets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/RewrittenBullet"
+          },
+          "default": []
+        }
+      },
+      "required": [
+        "company",
+        "title"
+      ],
+      "additionalProperties": false
+    },
+    "TailoredResume": {
+      "type": "object",
+      "properties": {
+        "tailoredSummary": {
+          "type": "string"
+        },
+        "tailoredSkills": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "tailoredExperience": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/TailoredExperienceEntry"
+          },
+          "default": []
+        }
+      },
+      "required": [
+        "tailoredSummary"
+      ],
+      "additionalProperties": false
+    },
+    "GapImportance": {
+      "type": "string",
+      "enum": [
+        "high",
+        "medium",
+        "low"
+      ]
+    },
+    "ResumeGap": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "importance": {
+          "$ref": "#/definitions/GapImportance"
+        },
+        "jdEvidence": {
+          "type": "string"
+        },
+        "resumeEvidence": {
+          "type": "string",
+          "default": ""
+        },
+        "suggestedAction": {
+          "type": "string"
+        },
+        "canSafelyAdd": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "importance",
+        "jdEvidence",
+        "suggestedAction",
+        "canSafelyAdd"
+      ],
+      "additionalProperties": false
+    },
+    "TailorArtifacts": {
+      "type": "object",
+      "properties": {
+        "tailored_pdf_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "comparison_pdf_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "TailorSteps": {
+      "type": "object",
+      "properties": {
+        "parse_resume": {
+          "type": "string",
+          "default": "cached"
+        },
+        "parse_jd": {
+          "type": "string",
+          "default": "ok"
+        },
+        "score_original": {
+          "type": "string",
+          "default": "ok"
+        },
+        "rewrite_bullets": {
+          "type": "string",
+          "default": "ok"
+        },
+        "gap_analysis": {
+          "type": "string",
+          "default": "ok"
+        },
+        "score_tailored": {
+          "type": "string",
+          "default": "ok"
+        }
+      },
+      "additionalProperties": false
+    },
+    "TailoringRunStatus": {
+      "type": "string",
+      "enum": [
+        "queued",
+        "running",
+        "success",
+        "partial",
+        "failed"
+      ]
+    },
+    "TailorRunRequest": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "type": "string",
+          "default": "1.0"
+        },
+        "idempotency_key": {
+          "type": "string"
+        },
+        "profile_id": {
+          "type": "string",
+          "pattern": "^prof_[a-zA-Z0-9_-]+$"
+        },
+        "job": {
+          "type": "object",
+          "properties": {
+            "job_id": {
+              "type": "string",
+              "pattern": "^job_[a-f0-9]{16}$"
+            },
+            "title": {
+              "type": "string"
+            },
+            "company": {
+              "type": "string"
+            },
+            "description": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "job_id",
+            "title",
+            "company",
+            "description"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "profile_id",
+        "job"
+      ],
+      "additionalProperties": false
+    },
+    "TailorRunAccepted": {
+      "type": "object",
+      "properties": {
+        "task_id": {
+          "type": "string"
+        },
+        "run_id": {
+          "type": "string",
+          "pattern": "^run_[a-zA-Z0-9_-]+$"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "queued",
+            "running"
+          ]
+        }
+      },
+      "required": [
+        "task_id",
+        "run_id",
+        "status"
+      ],
+      "additionalProperties": false
+    },
+    "TailoringRun": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "pattern": "^run_[a-zA-Z0-9_-]+$"
+        },
+        "job_id": {
+          "type": "string",
+          "pattern": "^job_[a-f0-9]{16}$"
+        },
+        "profile_id": {
+          "type": "string",
+          "pattern": "^prof_[a-zA-Z0-9_-]+$"
+        },
+        "status": {
+          "$ref": "#/definitions/TailoringRunStatus"
+        },
+        "steps": {
+          "$ref": "#/definitions/TailorSteps"
+        },
+        "jdProfile": {
+          "$ref": "#/definitions/JobDescriptionProfile"
+        },
+        "originalScore": {
+          "$ref": "#/definitions/MatchScore"
+        },
+        "tailoredResume": {
+          "$ref": "#/definitions/TailoredResume"
+        },
+        "tailoredScore": {
+          "$ref": "#/definitions/MatchScore"
+        },
+        "gaps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ResumeGap"
+          },
+          "default": []
+        },
+        "artifacts": {
+          "$ref": "#/definitions/TailorArtifacts",
+          "default": {
+            "tailored_pdf_url": null,
+            "comparison_pdf_url": null
+          }
+        }
+      },
+      "required": [
+        "run_id",
+        "job_id",
+        "profile_id",
+        "status"
+      ],
+      "additionalProperties": false
+    },
+    "BulletDecisionAction": {
+      "type": "string",
+      "enum": [
+        "accept",
+        "revert",
+        "edit"
+      ]
+    },
+    "BulletDecision": {
+      "type": "object",
+      "properties": {
+        "bullet_id": {
+          "type": "string",
+          "pattern": "^b_[0-9]{4,}$"
+        },
+        "action": {
+          "$ref": "#/definitions/BulletDecisionAction"
+        },
+        "final_text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "bullet_id",
+        "action"
+      ],
+      "additionalProperties": false
+    },
+    "DecisionsRequest": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "type": "string",
+          "default": "1.0"
+        },
+        "decisions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/BulletDecision"
+          }
+        },
+        "acknowledged_risk_flags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "acknowledged_at": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "decisions"
+      ],
+      "additionalProperties": false
+    },
+    "ClaimOrigin": {
+      "type": "string",
+      "enum": [
+        "resume_accepted",
+        "resume_original",
+        "user_edited"
+      ]
+    },
+    "ApprovedClaim": {
+      "type": "object",
+      "properties": {
+        "claim_id": {
+          "type": "string",
+          "pattern": "^c_[0-9]+$"
+        },
+        "text": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "skills": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "origin": {
+          "$ref": "#/definitions/ClaimOrigin"
+        }
+      },
+      "required": [
+        "claim_id",
+        "text",
+        "source",
+        "origin"
+      ],
+      "additionalProperties": false
+    },
+    "ForbiddenClaim": {
+      "type": "object",
+      "properties": {
+        "term": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "term",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "MatchSummary": {
+      "type": "object",
+      "properties": {
+        "tailored_score": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "top_matches": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "top_gaps": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      },
+      "required": [
+        "tailored_score"
+      ],
+      "additionalProperties": false
+    },
+    "EvidenceLedger": {
+      "type": "object",
+      "properties": {
+        "ledger_version": {
+          "type": "string",
+          "default": "1.0"
+        },
+        "candidate_name": {
+          "type": "string"
+        },
+        "approved_claims": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ApprovedClaim"
+          }
+        },
+        "approved_skills": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "forbidden_claims": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ForbiddenClaim"
+          }
+        },
+        "match_summary": {
+          "$ref": "#/definitions/MatchSummary"
+        }
+      },
+      "required": [
+        "candidate_name",
+        "approved_claims",
+        "approved_skills",
+        "forbidden_claims",
+        "match_summary"
+      ],
+      "additionalProperties": false
+    },
+    "DecisionsResponse": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "pattern": "^run_[a-zA-Z0-9_-]+$"
+        },
+        "job_id": {
+          "type": "string",
+          "pattern": "^job_[a-f0-9]{16}$"
+        },
+        "review_status": {
+          "type": "string",
+          "enum": [
+            "complete",
+            "incomplete"
+          ]
+        },
+        "evidence_ledger": {
+          "$ref": "#/definitions/EvidenceLedger"
+        },
+        "artifacts": {
+          "$ref": "#/definitions/TailorArtifacts"
+        }
+      },
+      "required": [
+        "run_id",
+        "job_id",
+        "review_status",
+        "evidence_ledger",
+        "artifacts"
+      ],
+      "additionalProperties": false
+    },
+    "RecipientOrigin": {
+      "type": "string",
+      "enum": [
+        "listing_text",
+        "user_provided",
+        "user_research"
+      ]
+    },
+    "Recipient": {
+      "type": "object",
+      "properties": {
+        "email": {
+          "type": "string",
+          "format": "email"
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "origin": {
+          "$ref": "#/definitions/RecipientOrigin"
+        }
+      },
+      "required": [
+        "email",
+        "origin"
+      ],
+      "additionalProperties": false
+    },
+    "Sender": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "email": {
+          "type": "string",
+          "format": "email"
+        },
+        "portfolio_url": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "email"
+      ],
+      "additionalProperties": false
+    },
+    "ComposeOptions": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "llm",
+            "template"
+          ],
+          "default": "llm"
+        },
+        "include_portfolio_url": {
+          "type": "boolean",
+          "default": false
+        },
+        "max_words": {
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "default": 150
+        }
+      },
+      "additionalProperties": false
+    },
+    "ComposeJob": {
+      "type": "object",
+      "properties": {
+        "job_id": {
+          "type": "string",
+          "pattern": "^job_[a-f0-9]{16}$"
+        },
+        "title": {
+          "type": "string"
+        },
+        "company": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
+        "description_excerpt": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "job_id",
+        "title",
+        "company",
+        "url",
+        "description_excerpt"
+      ],
+      "additionalProperties": false
+    },
+    "ComposeRequest": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "type": "string",
+          "default": "1.0"
+        },
+        "idempotency_key": {
+          "type": "string"
+        },
+        "job": {
+          "$ref": "#/definitions/ComposeJob"
+        },
+        "recipient": {
+          "$ref": "#/definitions/Recipient"
+        },
+        "sender": {
+          "$ref": "#/definitions/Sender"
+        },
+        "evidence_ledger": {
+          "$ref": "#/definitions/EvidenceLedger"
+        },
+        "personalization_note": {
+          "type": "string"
+        },
+        "options": {
+          "$ref": "#/definitions/ComposeOptions",
+          "default": {}
+        }
+      },
+      "required": [
+        "job",
+        "recipient",
+        "sender",
+        "evidence_ledger"
+      ],
+      "additionalProperties": false
+    },
+    "ValidationCheckStatus": {
+      "type": "string",
+      "enum": [
+        "pass",
+        "fail"
+      ]
+    },
+    "ValidationChecks": {
+      "type": "object",
+      "properties": {
+        "word_limit": {
+          "$ref": "#/definitions/ValidationCheckStatus"
+        },
+        "single_cta": {
+          "$ref": "#/definitions/ValidationCheckStatus"
+        },
+        "no_placeholder_text": {
+          "$ref": "#/definitions/ValidationCheckStatus"
+        },
+        "claims_in_ledger": {
+          "$ref": "#/definitions/ValidationCheckStatus"
+        },
+        "no_forbidden_terms": {
+          "$ref": "#/definitions/ValidationCheckStatus"
+        },
+        "no_fabricated_relationship": {
+          "$ref": "#/definitions/ValidationCheckStatus"
+        },
+        "link_density": {
+          "$ref": "#/definitions/ValidationCheckStatus"
+        }
+      },
+      "required": [
+        "word_limit",
+        "single_cta",
+        "no_placeholder_text",
+        "claims_in_ledger",
+        "no_forbidden_terms",
+        "no_fabricated_relationship",
+        "link_density"
+      ],
+      "additionalProperties": false
+    },
+    "UnsupportedClaim": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "Validation": {
+      "type": "object",
+      "properties": {
+        "passed": {
+          "type": "boolean"
+        },
+        "checks": {
+          "$ref": "#/definitions/ValidationChecks"
+        },
+        "unsupported_claims": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/UnsupportedClaim"
+          },
+          "default": []
+        }
+      },
+      "required": [
+        "passed",
+        "checks"
+      ],
+      "additionalProperties": false
+    },
+    "GuardsStatus": {
+      "type": "object",
+      "properties": {
+        "optout": {
+          "type": "string",
+          "enum": [
+            "clear",
+            "blocked"
+          ]
+        },
+        "duplicate": {
+          "type": "string",
+          "enum": [
+            "clear",
+            "duplicate"
+          ]
+        },
+        "session_sends_remaining": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "daily_sends_remaining": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "dry_run": {
+          "type": "boolean",
+          "default": true
+        }
+      },
+      "required": [
+        "optout",
+        "duplicate",
+        "session_sends_remaining",
+        "daily_sends_remaining"
+      ],
+      "additionalProperties": false
+    },
+    "Draft": {
+      "type": "object",
+      "properties": {
+        "draft_id": {
+          "type": "string",
+          "pattern": "^drf_[a-zA-Z0-9_-]+$"
+        },
+        "job_id": {
+          "type": "string",
+          "pattern": "^job_[a-f0-9]{16}$"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string"
+        },
+        "word_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "generation_mode": {
+          "type": "string",
+          "enum": [
+            "llm",
+            "template"
+          ]
+        },
+        "fallback_used": {
+          "type": "boolean",
+          "default": false
+        },
+        "validation": {
+          "$ref": "#/definitions/Validation"
+        },
+        "guards": {
+          "$ref": "#/definitions/GuardsStatus"
+        }
+      },
+      "required": [
+        "draft_id",
+        "job_id",
+        "subject",
+        "body",
+        "word_count",
+        "generation_mode",
+        "validation",
+        "guards"
+      ],
+      "additionalProperties": false
+    },
+    "DispatchAction": {
+      "type": "string",
+      "enum": [
+        "send",
+        "draft",
+        "skip"
+      ]
+    },
+    "DispatchRequest": {
+      "type": "object",
+      "properties": {
+        "schema_version": {
+          "type": "string",
+          "default": "1.0"
+        },
+        "idempotency_key": {
+          "type": "string"
+        },
+        "action": {
+          "$ref": "#/definitions/DispatchAction"
+        },
+        "final_subject": {
+          "type": "string"
+        },
+        "final_body": {
+          "type": "string"
+        },
+        "user_approved": {
+          "type": "boolean"
+        },
+        "approved_at": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "action",
+        "final_subject",
+        "final_body",
+        "user_approved"
+      ],
+      "additionalProperties": false
+    },
+    "DispatchStatus": {
+      "type": "string",
+      "enum": [
+        "dry_run",
+        "drafted",
+        "sent",
+        "skipped",
+        "failed",
+        "opted_out",
+        "skipped_duplicate",
+        "skipped_limit"
+      ]
+    },
+    "SenderAlignment": {
+      "type": "object",
+      "properties": {
+        "token_email": {
+          "type": "string"
+        },
+        "from_email": {
+          "type": "string"
+        },
+        "aligned": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "token_email",
+        "from_email",
+        "aligned"
+      ],
+      "additionalProperties": false
+    },
+    "DispatchResult": {
+      "type": "object",
+      "properties": {
+        "draft_id": {
+          "type": "string",
+          "pattern": "^drf_[a-zA-Z0-9_-]+$"
+        },
+        "job_id": {
+          "type": "string",
+          "pattern": "^job_[a-f0-9]{16}$"
+        },
+        "status": {
+          "$ref": "#/definitions/DispatchStatus"
+        },
+        "provider": {
+          "anyOf": [
+            {
+              "type": "string",
+              "enum": [
+                "gmail_api",
+                "smtp"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "provider_message_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider_draft_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "dry_run": {
+          "type": "boolean"
+        },
+        "sender_alignment": {
+          "$ref": "#/definitions/SenderAlignment"
+        },
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ErrorDetail"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "timestamp": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "draft_id",
+        "job_id",
+        "status",
+        "dry_run",
+        "timestamp"
+      ],
+      "additionalProperties": false
+    },
+    "EventType": {
+      "type": "string",
+      "enum": [
+        "search.completed",
+        "job.discovered",
+        "job.matched",
+        "tailor.started",
+        "tailor.completed",
+        "tailor.review_completed",
+        "email.composed",
+        "email.validation_failed",
+        "email.drafted",
+        "email.sent",
+        "email.skipped",
+        "email.failed",
+        "contact.opted_out",
+        "pipeline.run_aborted"
+      ]
+    },
+    "AuditEventRef": {
+      "type": "object",
+      "properties": {
+        "run_id": {
+          "type": "string"
+        },
+        "draft_id": {
+          "type": "string"
+        },
+        "search_id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false
+    },
+    "AuditEvent": {
+      "type": "object",
+      "properties": {
+        "event_id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]+$"
+        },
+        "ts": {
+          "type": "string"
+        },
+        "job_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^job_[a-f0-9]{16}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "profile_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^prof_[a-zA-Z0-9_-]+$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "service": {
+          "type": "string",
+          "enum": [
+            "gateway",
+            "discovery",
+            "tailoring",
+            "outreach"
+          ]
+        },
+        "type": {
+          "$ref": "#/definitions/EventType"
+        },
+        "ref": {
+          "$ref": "#/definitions/AuditEventRef"
+        },
+        "actor": {
+          "type": "string",
+          "enum": [
+            "user",
+            "system",
+            "worker"
+          ]
+        },
+        "payload": {
+          "type": "object",
+          "additionalProperties": {},
+          "default": {}
+        },
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ErrorDetail"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "event_id",
+        "ts",
+        "service",
+        "type",
+        "actor"
+      ],
+      "additionalProperties": false
+    },
+    "ProfileDomain": {
+      "type": "object",
+      "properties": {
+        "Candidate": {
+          "$ref": "#/definitions/Candidate"
+        },
+        "ContactInfo": {
+          "$ref": "#/definitions/ContactInfo"
+        },
+        "ExperienceEntry": {
+          "$ref": "#/definitions/ExperienceEntry"
+        },
+        "ProjectEntry": {
+          "$ref": "#/definitions/ProjectEntry"
+        },
+        "EducationEntry": {
+          "$ref": "#/definitions/EducationEntry"
+        },
+        "ResumeProfile": {
+          "$ref": "#/definitions/ResumeProfile"
+        },
+        "CandidateProfile": {
+          "$ref": "#/definitions/CandidateProfile"
+        }
+      },
+      "required": [
+        "Candidate",
+        "ContactInfo",
+        "ExperienceEntry",
+        "ProjectEntry",
+        "EducationEntry",
+        "ResumeProfile",
+        "CandidateProfile"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "$schema": "http://json-schema.org/draft-07/schema#"
+}
