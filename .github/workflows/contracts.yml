@@ -1,0 +1,43 @@
+name: Contracts & Lint CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  check-contracts:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install "datamodel-code-generator[http]" "pydantic[email]" email-validator pytest
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Run Contract Drift Check
+        run: npm run contracts:check
+
+      - name: Run Test Vectors (TypeScript & Python)
+        run: npm run test:vectors
+
+      - name: Run Full Contract Tests (Python)
+        run: pytest packages/contracts/pydantic/tests
