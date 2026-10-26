@@ -17,6 +17,7 @@ fi
     --input "${REPO_ROOT}/packages/contracts/jsonschema/all.json" \
     --input-file-type jsonschema \
     --output "${REPO_ROOT}/packages/contracts/pydantic/models.py" \
-    --output-model-type pydantic_v2.BaseModel
+    --output-model-type pydantic_v2.BaseModel \
+    --disable-timestamp
 
 echo "Pydantic models generated successfully at packages/contracts/pydantic/models.py"
