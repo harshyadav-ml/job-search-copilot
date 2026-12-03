@@ -1,0 +1,40 @@
+{
+  "name": "web",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "dev:all": "cd ../.. && bash scripts/start-dev.sh",
+    "build": "next build",
+    "start": "next start",
+    "lint": "next lint",
+    "test:phase5": "tsx --test test/phase5.test.ts",
+    "test:phase6": "tsx --test test/phase6.test.ts",
+    "test:phase7": "tsx --test test/phase7.test.ts",
+    "test:phase8": "tsx --test test/phase8.test.ts"
+  },
+  "dependencies": {
+    "@copilot/contracts": "*",
+    "better-sqlite3": "^11.0.0",
+    "class-variance-authority": "^0.7.1",
+    "clsx": "^2.1.1",
+    "lucide-react": "^1.48.0",
+    "next": "14.2.35",
+    "pg": "^8.23.0",
+    "react": "^18",
+    "react-dom": "^18",
+    "tailwind-merge": "^3.7.0",
+    "zod": "^3.23.8"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.10",
+    "@types/node": "^20",
+    "@types/pg": "^8.23.1",
+    "@types/react": "^18",
+    "@types/react-dom": "^18",
+    "postcss": "^8",
+    "tailwindcss": "^3.4.1",
+    "tsx": "^4.11.0",
+    "typescript": "^5"
+  }
+}

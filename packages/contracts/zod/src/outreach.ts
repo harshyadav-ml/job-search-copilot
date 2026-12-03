@@ -98,6 +98,7 @@ export const DispatchRequestSchema = z.object({
   final_body: z.string(),
   user_approved: z.boolean(),
   approved_at: z.string().optional(),
+  dry_run: z.boolean().default(true),
 });
 
 export const DispatchStatusSchema = z.enum([

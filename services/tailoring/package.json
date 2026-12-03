@@ -7,10 +7,15 @@
     "build": "prisma generate && next build",
     "postinstall": "prisma generate",
     "start": "next start",
-    "lint": "next lint"
+    "lint": "next lint",
+    "test": "npx tsx --test test/phase3.test.ts",
+    "test:phase3": "npx tsx --test test/phase3.test.ts",
+    "test:events": "npx tsx --test test/events.test.ts",
+    "worker": "npx tsx lib/worker.ts"
   },
   "dependencies": {
     "@base-ui/react": "^1.8.0",
+    "@copilot/contracts": "*",
     "@prisma/adapter-better-sqlite3": "^7.10.0",
     "@prisma/adapter-pg": "^7.10.0",
     "better-sqlite3": "^11.0.0",
@@ -33,6 +38,7 @@
     "zod": "^4.6.5"
   },
   "devDependencies": {
+    "@types/better-sqlite3": "^7.6.10",
     "@types/node": "^20",
     "@types/react": "^18",
     "@types/react-dom": "^18",

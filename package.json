@@ -9,14 +9,35 @@
     "packages/contracts/zod"
   ],
   "scripts": {
+    "dev": "bash scripts/start-dev.sh",
+    "db:supabase": ".venv/bin/python scripts/sync_to_supabase.py",
+    "dev:docker": "docker compose up --build",
+    "dev:web": "npm run dev --workspace=apps/web",
+    "dev:tailoring": "PORT=8002 npm run dev --workspace=services/tailoring",
+    "dev:discovery": "cd services/discovery && PYTHONPATH=../.. ../../.venv/bin/uvicorn src.api:app --port 8001 --reload",
+    "dev:outreach": "cd services/outreach && PYTHONPATH=../.. ../../.venv/bin/uvicorn closer.api:app --app-dir src --port 8003 --reload",
+    "pipeline:run": "npx tsx scripts/copilot.ts run",
+    "pipeline:inbox": "npx tsx scripts/copilot.ts inbox",
+    "test": "npm run test:contracts && npm run test:phase1 && npm run test:phase2 && npm run test:phase3 && npm run test:phase4 && npm run test:phase5 && npm run test:phase6 && npm run test:phase7 && npm run test:phase8",
+    "test:all": "npm run test",
     "contracts:build": "npm run --workspace=packages/contracts/zod build",
     "contracts:jsonschema": "npm run --workspace=packages/contracts/zod jsonschema",
     "contracts:pydantic": "npm run --workspace=packages/contracts/zod pydantic",
     "contracts:check": "bash scripts/check-contracts.sh",
     "test:vectors": "npm run --workspace=packages/contracts/zod test:vectors && (pytest packages/contracts/pydantic/tests/test_id.py || .venv/bin/pytest packages/contracts/pydantic/tests/test_id.py)",
-    "test:contracts": "npm run test:vectors && (pytest packages/contracts/pydantic/tests || .venv/bin/pytest packages/contracts/pydantic/tests)"
+    "test:contracts": "npm run test:vectors && (pytest packages/contracts/pydantic/tests || .venv/bin/pytest packages/contracts/pydantic/tests)",
+    "test:phase1": "pytest tests/test_phase1_db_events.py || .venv/bin/pytest tests/test_phase1_db_events.py",
+    "test:phase2": "pytest tests/test_phase2_discovery.py || .venv/bin/pytest tests/test_phase2_discovery.py",
+    "test:phase3": "npm run --workspace=services/tailoring test",
+    "test:outreach": "pytest tests/test_phase4_outreach.py services/outreach/tests || .venv/bin/pytest tests/test_phase4_outreach.py services/outreach/tests",
+    "test:phase4": "npm run test:outreach",
+    "test:phase5": "npm run --workspace=apps/web test:phase5",
+    "test:phase6": "npm run --workspace=apps/web test:phase6",
+    "test:phase7": "npm run --workspace=apps/web test:phase7",
+    "test:phase8": "npm run --workspace=apps/web test:phase8"
   },
   "devDependencies": {
+    "autoprefixer": "^10.6.2",
     "typescript": "^5.4.5"
   }
 }

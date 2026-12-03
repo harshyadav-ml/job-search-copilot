@@ -1,0 +1,406 @@
+"""
+services/discovery/src/api.py
+
+FastAPI layer for Discovery Service.
+Implements Step 2.3 of Phase 2.
+
+Endpoints:
+- POST /v1/searches      -> 202 SearchResponse
+- GET  /v1/searches/{id} -> 200 SearchResult
+- GET  /v1/jobs/{job_id} -> 200 Job
+- GET  /healthz          -> 200 {status: ok, ...}
+"""
+
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
+import json
+import logging
+import os
+import secrets
+import sys
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request, Response, status
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+# Add repo root to sys.path
+repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+if repo_root not in sys.path:
+    sys.path.insert(0, repo_root)
+
+# Add services/discovery to sys.path so `from src.xxx import` works regardless
+# of how this module is imported (e.g. as services.discovery.src.api in tests,
+# or as a top-level uvicorn entrypoint).
+_discovery_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if _discovery_root not in sys.path:
+    sys.path.insert(0, _discovery_root)
+
+from packages.contracts.pydantic.models import (
+    ErrorDetail,
+    ErrorEnvelope,
+    Job as PydanticJob,
+    SearchRequest,
+    SearchResponse,
+    SearchResult,
+    Status,
+    Status2,
+)
+# Use relative imports so this module works both when run as a top-level uvicorn
+# entrypoint (src.api) and when imported as services.discovery.src.api in tests.
+try:
+    from src.config import settings, setup_logging, get_logger
+    from src.events import emit
+    from src.pipeline import SearchOutcome, mint_search_id, parse_search_query, run_search
+    from src.storage.db import get_job_by_id
+except ModuleNotFoundError:
+    # Fallback: relative imports (used when imported as services.discovery.src.api)
+    from .config import settings, setup_logging, get_logger  # type: ignore[no-redef]
+    from .events import emit  # type: ignore[no-redef]
+    from .pipeline import SearchOutcome, mint_search_id, parse_search_query, run_search  # type: ignore[no-redef]
+    from .storage.db import get_job_by_id  # type: ignore[no-redef]
+
+# Setup logging
+setup_logging()
+logger = get_logger("discovery.api")
+
+app = FastAPI(
+    title="Job Search Copilot — Discovery Service",
+    version="1.0.0",
+    docs_url="/docs",
+    redoc_url=None,
+)
+
+# CORS configuration
+allowed_origins_raw = os.environ.get("CORS_ALLOWED_ORIGINS", "http://localhost:3000")
+allowed_origins = [o.strip() for o in allowed_origins_raw.split(",") if o.strip()]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=allowed_origins,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["*"],
+)
+
+# In-memory storage for active searches (backed by DB when DATABASE_URL is set)
+_SEARCH_OUTCOMES: Dict[str, SearchOutcome] = {}
+_ACTIVE_SEARCHES: Dict[str, Dict[str, Any]] = {}
+_SEARCH_TASKS: Dict[str, asyncio.Task] = {}
+
+# Thread pool for non-blocking scraping tasks
+_THREAD_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+
+
+def get_service_token() -> str:
+    """Returns the expected service token from environment."""
+    return os.environ.get("SERVICE_TOKEN", "dev_service_token")
+
+
+def verify_auth(authorization: Optional[str] = Header(None)) -> str:
+    """Verifies Authorization: Bearer $SERVICE_TOKEN."""
+    expected_token = get_service_token()
+    if not authorization:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={"code": "unauthorized", "message": "Missing Authorization header"},
+        )
+
+    parts = authorization.split()
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={"code": "unauthorized", "message": "Malformed Authorization header; expected Bearer token"},
+        )
+
+    token = parts[1].strip()
+    if token != expected_token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={"code": "unauthorized", "message": "Invalid service token"},
+        )
+
+    return token
+
+
+@app.exception_handler(HTTPException)
+async def http_exception_handler(request: Request, exc: HTTPException):
+    """Enforce standard ErrorEnvelope on all HTTP errors."""
+    req_id = request.headers.get("x-request-id", f"req_{secrets.token_hex(8)}")
+    detail = exc.detail
+    if isinstance(detail, dict):
+        code = detail.get("code", "error")
+        message = detail.get("message", str(detail))
+        details = detail.get("details")
+    else:
+        code = "error"
+        message = str(detail)
+        details = None
+
+    envelope = ErrorEnvelope(
+        schema_version="1.0",
+        request_id=req_id,
+        error=ErrorDetail(
+            code=code,
+            message=message,
+            retryable=exc.status_code >= 500,
+            details=details,
+        ),
+    )
+    return JSONResponse(status_code=exc.status_code, content=envelope.model_dump(mode="json"))
+
+
+def _execute_search_in_thread(
+    search_id: str,
+    query: str,
+    sources: Optional[list],
+    limit: int,
+    max_age_days: int,
+):
+    """Executes the search pipeline in a worker thread with incremental progress updates."""
+    try:
+        _ACTIVE_SEARCHES[search_id]["status"] = "running"
+        _ACTIVE_SEARCHES[search_id].setdefault("jobs", [])
+        _ACTIVE_SEARCHES[search_id].setdefault("source_status", {})
+        _ACTIVE_SEARCHES[search_id]["progress_text"] = "Initializing scrapers..."
+
+        # Mark all requested sources as "queued" so the UI can show pending state
+        requested_sources = [s.lower().strip() for s in (sources or ["naukri", "remoteok", "wellfound"])]
+        for src in requested_sources:
+            _ACTIVE_SEARCHES[search_id]["source_status"][src] = {
+                "status": "queued",
+                "count": 0,
+                "error": None,
+            }
+
+        def on_progress(source_name: str, new_jobs: list, source_status: dict):
+            """Called by pipeline after each scraper completes — updates live state."""
+            _ACTIVE_SEARCHES[search_id]["source_status"] = dict(source_status)
+            _ACTIVE_SEARCHES[search_id]["jobs"].extend(new_jobs)
+            completed = [s for s, v in source_status.items() if v.get("status") in ("ok", "degraded", "failed")]
+            pending = [s for s in requested_sources if s not in completed]
+            parts = []
+            for src in requested_sources:
+                st = source_status.get(src, {})
+                status_val = st.get("status", "queued")
+                count = st.get("count", 0)
+                if status_val == "ok":
+                    parts.append(f"{src}: {count} found")
+                elif status_val in ("degraded", "failed"):
+                    parts.append(f"{src}: unavailable")
+                elif src in pending:
+                    parts.append(f"{src}: scraping...")
+                else:
+                    parts.append(f"{src}: queued")
+            _ACTIVE_SEARCHES[search_id]["progress_text"] = " · ".join(parts)
+            logger.info("Search [%s] progress: %s", search_id, _ACTIVE_SEARCHES[search_id]["progress_text"])
+
+        outcome = run_search(
+            query=query,
+            sources=sources,
+            limit=limit,
+            max_age_days=max_age_days,
+            search_id=search_id,
+            on_progress=on_progress,
+        )
+        _SEARCH_OUTCOMES[search_id] = outcome
+        _ACTIVE_SEARCHES[search_id]["status"] = "completed"
+        _ACTIVE_SEARCHES[search_id]["outcome"] = outcome
+        _ACTIVE_SEARCHES[search_id]["progress_text"] = f"Done — {len(outcome.jobs)} jobs found"
+        logger.info("Search [%s] finished successfully with %d jobs", search_id, len(outcome.jobs))
+    except Exception as exc:
+        logger.exception("Search [%s] failed: %s", search_id, exc)
+        _ACTIVE_SEARCHES[search_id]["status"] = "failed"
+        _ACTIVE_SEARCHES[search_id]["error"] = str(exc)
+
+
+@app.post(
+    "/v1/searches",
+    response_model=SearchResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Create a new async job search",
+)
+async def create_search(
+    request: SearchRequest,
+    background_tasks: BackgroundTasks,
+    auth_token: str = Depends(verify_auth),
+):
+    """
+    POST /v1/searches -> 202 {search_id, status: queued, parsed_query}
+    Enqueues an asynchronous search across requested sources.
+    """
+    search_id = mint_search_id()
+    parsed_query = parse_search_query(request.query)
+
+    _ACTIVE_SEARCHES[search_id] = {
+        "search_id": search_id,
+        "status": "queued",
+        "parsed_query": parsed_query,
+        "query": request.query,
+        "jobs": [],
+        "source_status": {},
+        "progress_text": "Queued — waiting for worker...",
+    }
+
+    try:
+        emit(
+            type="search.requested",
+            ref={"search_id": search_id},
+            payload={
+                "query": request.query,
+                "sources": request.sources or ["naukri", "remoteok", "wellfound"],
+                "limit_per_source": request.limit_per_source or 25,
+            },
+        )
+    except Exception:
+        pass
+
+    # Run search asynchronously in thread pool so scrapers do not block the event loop
+    loop = asyncio.get_event_loop()
+    loop.run_in_executor(
+        _THREAD_POOL,
+        _execute_search_in_thread,
+        search_id,
+        request.query,
+        request.sources,
+        request.limit_per_source or 25,
+        request.max_age_days or 14,
+    )
+
+    return SearchResponse(
+        search_id=search_id,
+        status=Status.queued,
+        parsed_query=parsed_query,
+    )
+
+
+@app.get(
+    "/v1/searches/{search_id}",
+    response_model=SearchResult,
+    summary="Get search status and results",
+)
+async def get_search(
+    search_id: str,
+    auth_token: str = Depends(verify_auth),
+):
+    """
+    GET /v1/searches/{search_id} -> status + jobs + source_status + attribution
+    Returns completed SearchResult or current progress status.
+    """
+    if search_id in _SEARCH_OUTCOMES:
+        return _SEARCH_OUTCOMES[search_id].to_pydantic()
+
+    if search_id in _ACTIVE_SEARCHES:
+        active = _ACTIVE_SEARCHES[search_id]
+        current_status = active.get("status", "running")
+        if current_status == "completed" and "outcome" in active:
+            return active["outcome"].to_pydantic()
+
+        # Build partial source_status (may include "queued" sentinels for not-yet-started sources)
+        partial_source_status = active.get("source_status", {})
+        partial_jobs = active.get("jobs", [])
+
+        # Return partial results even while still running so the UI can show them immediately
+        partial_outcome = SearchOutcome(
+            search_id=search_id,
+            status=current_status,
+            parsed_query=active.get("parsed_query", {}),
+            source_status=partial_source_status,
+            jobs=partial_jobs,
+            attribution=[
+                {
+                    "source": "remoteok",
+                    "text": "Jobs via Remote OK",
+                    "url": "https://remoteok.com",
+                }
+            ],
+        )
+        # Add progress_text as extra field on the response (not in the Pydantic schema; kept in custom JSON)
+        progress_text = active.get("progress_text", "")
+        result = partial_outcome.to_pydantic()
+
+        # We need to inject progress_text; use a JSON response override instead of model return.
+        # mode="json" ensures all Enums (e.g. Status2, Status1, JobType), dates, etc. are serialized
+        # to JSON-safe primitives so JSONResponse does not throw TypeError.
+        result_dict = result.model_dump(mode="json")
+        result_dict["progress_text"] = progress_text
+        from fastapi.responses import JSONResponse
+        return JSONResponse(content=result_dict)
+
+    # Check DB if search exists there
+    raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail={"code": "not_found", "message": f"Search '{search_id}' not found"},
+    )
+
+
+@app.get(
+    "/v1/jobs/{job_id}",
+    response_model=PydanticJob,
+    summary="Get canonical Job by job_id",
+)
+async def get_job(
+    job_id: str,
+    auth_token: str = Depends(verify_auth),
+):
+    """
+    GET /v1/jobs/{job_id} -> canonical Job
+    """
+    _JOB_ALLOWED = {
+        "job_id", "search_id", "title", "company", "location", "description",
+        "description_html_removed", "salary", "url", "apply_url", "posted_date",
+        "job_type", "tags", "source", "also_found_on", "listing_contacts", "scraped_at",
+    }
+    _CONTACT_ALLOWED = {"kind", "value", "origin"}
+
+    def _sanitize_job(raw: dict) -> dict:
+        """Strip extra fields and sanitize listing_contacts before PydanticJob(**raw)."""
+        d = {k: v for k, v in raw.items() if k in _JOB_ALLOWED}
+        contacts = d.get("listing_contacts") or []
+        if isinstance(contacts, str):
+            import json as _j
+            try:
+                contacts = _j.loads(contacts)
+            except Exception:
+                contacts = []
+        d["listing_contacts"] = [
+            {k: v for k, v in c.items() if k in _CONTACT_ALLOWED}
+            for c in contacts if isinstance(c, dict)
+        ]
+        return d
+
+    # 1. Check in-memory search outcomes
+    for outcome in _SEARCH_OUTCOMES.values():
+        for job_dict in outcome.jobs:
+            if job_dict.get("job_id") == job_id:
+                return PydanticJob(**_sanitize_job(job_dict))
+
+    # 2. Check database
+    db_job = get_job_by_id(job_id)
+    if db_job:
+        return PydanticJob(**_sanitize_job(db_job))
+
+    raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail={"code": "not_found", "message": f"Job '{job_id}' not found"},
+    )
+
+
+@app.get("/healthz", summary="Health check endpoint")
+async def health_check():
+    """
+    GET /healthz -> Service health and source availability
+    """
+    sources_health = {
+        "remoteok": "ok",
+        "naukri": "ok" if getattr(sys.modules.get("src.scrapers.naukri_scraper"), "_UC_AVAILABLE", True) else "degraded",
+        "wellfound": "ok" if bool(os.environ.get("FIRECRAWL_API_KEY") or getattr(settings, "FIRECRAWL_API_KEY", "")) else "degraded",
+    }
+    return {
+        "status": "ok",
+        "service": "discovery",
+        "version": "1.0.0",
+        "sources": sources_health,
+    }

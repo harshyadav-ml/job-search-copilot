@@ -1,0 +1,76 @@
+/**
+ * apps/web/app/api/pipeline/export.csv/route.ts
+ *
+ * Route: GET /api/pipeline/export.csv
+ * Exports outreach and timeline events as CSV.
+ * Columns: timestamp, recipient_email, company, role, subject, status, error_message, word_count, job_id, run_id, draft_id.
+ */
+
+import { NextRequest } from "next/server";
+import { getEventsAsync, getJobAsync } from "@/lib/storage/pipeline-db";
+
+export async function GET(req: NextRequest) {
+  const url = new URL(req.url);
+  const jobId = url.searchParams.get("job_id") || undefined;
+  const events = await getEventsAsync(jobId, 500);
+
+  // Filter to email events or state change events
+  const emailEvents = events.filter((e) => e.service === "outreach" || e.type.startsWith("email."));
+
+  const headers = [
+    "timestamp",
+    "recipient_email",
+    "company",
+    "role",
+    "subject",
+    "status",
+    "error_message",
+    "word_count",
+    "job_id",
+    "run_id",
+    "draft_id",
+  ];
+
+  const rows = await Promise.all(
+    emailEvents.map(async (evt) => {
+      const p = (evt.payload || {}) as Record<string, unknown>;
+      const job = evt.job_id ? await getJobAsync(evt.job_id) : null;
+      const ref = (evt.ref || {}) as Record<string, unknown>;
+
+    const recipientEmail = (p.recipient_email as string) || "";
+    const company = job?.company || (p.company as string) || "";
+    const role = job?.title || (p.role as string) || "";
+    const subject = (p.subject as string) || "";
+    const status = (p.status as string) || evt.type;
+    const errorMsg = evt.error ? (typeof evt.error === "string" ? evt.error : JSON.stringify(evt.error)) : "";
+    const wordCount = p.word_count !== undefined ? String(p.word_count) : "";
+    const jid = evt.job_id || "";
+    const runId = (ref.run_id as string) || "";
+    const draftId = (ref.draft_id as string) || "";
+
+    const escapeCsv = (str: string) => `"${str.replace(/"/g, '""')}"`;
+
+    return [
+      escapeCsv(evt.ts),
+      escapeCsv(recipientEmail),
+      escapeCsv(company),
+      escapeCsv(role),
+      escapeCsv(subject),
+      escapeCsv(status),
+      escapeCsv(errorMsg),
+      escapeCsv(wordCount),
+      escapeCsv(jid),
+      escapeCsv(runId),
+      escapeCsv(draftId),
+    ].join(",");
+  }));
+
+  const csvContent = [headers.join(","), ...rows].join("\n");
+
+  return new Response(csvContent, {
+    headers: {
+      "Content-Type": "text/csv; charset=utf-8",
+      "Content-Disposition": `attachment; filename="outreach_timeline_${Date.now()}.csv"`,
+    },
+  });
+}

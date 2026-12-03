@@ -1,0 +1,48 @@
+/**
+ * services/tailoring/app/v1/match/route.ts
+ *
+ * Route: POST /v1/match
+ * Shortlist pre-scorer: batch evaluates candidate fit across a set of jobs.
+ * Implements Step 3.2 of Tailoring Specification.
+ */
+
+import { NextRequest } from "next/server";
+import { MatchRequestSchema } from "@copilot/contracts";
+import { matchJobs } from "@/lib/orchestrator";
+import { errorEnvelope, getRequestId, jsonOk } from "@/lib/response";
+
+export async function POST(req: NextRequest) {
+  const requestId = getRequestId(req);
+
+  let rawBody: unknown;
+  try {
+    rawBody = await req.json();
+  } catch {
+    return errorEnvelope("invalid_json", "Invalid JSON request body", 400, requestId);
+  }
+
+  const parseResult = MatchRequestSchema.safeParse(rawBody);
+  if (!parseResult.success) {
+    const errorDetails = parseResult.error.flatten();
+    return errorEnvelope(
+      "validation_error",
+      "Invalid match request schema",
+      422,
+      requestId,
+      { field_errors: errorDetails.fieldErrors }
+    );
+  }
+
+  try {
+    const result = await matchJobs(parseResult.data);
+    return jsonOk(result, 200);
+  } catch (err) {
+    console.error("[POST /v1/match] Error processing match request:", err);
+    return errorEnvelope(
+      "match_failed",
+      err instanceof Error ? err.message : "Failed to execute match pre-scorer",
+      500,
+      requestId
+    );
+  }
+}

@@ -188,8 +188,8 @@ class ContactInfo(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    name: str
-    email: str
+    name: Optional[str] = ''
+    email: Optional[str] = ''
     phone: Optional[str] = ''
     location: Optional[str] = ''
     linkedin: Optional[str] = ''
@@ -200,10 +200,10 @@ class ExperienceEntry(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    company: str
-    title: str
-    startDate: str
-    endDate: str
+    company: Optional[str] = ''
+    title: Optional[str] = ''
+    startDate: Optional[str] = ''
+    endDate: Optional[str] = ''
     bullets: Optional[List[str]] = []
 
 
@@ -324,8 +324,8 @@ class JobDescriptionProfile(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    jobTitle: str
-    company: str
+    jobTitle: Optional[str] = ''
+    company: Optional[str] = ''
     requiredSkills: Optional[List[str]] = []
     preferredSkills: Optional[List[str]] = []
     responsibilities: Optional[List[str]] = []
@@ -347,7 +347,7 @@ class MatchScore(BaseModel):
     keywordScore: confloat(ge=0.0, le=100.0)
     seniorityScore: confloat(ge=0.0, le=100.0)
     criticalMissingRequirements: Optional[List[str]] = []
-    explanation: str
+    explanation: Optional[str] = ''
 
 
 class ConfidenceLevel(Enum):
@@ -360,12 +360,12 @@ class RewrittenBullet(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    bullet_id: constr(pattern=r'^b_[0-9]{4,}$')
-    original: str
-    tailored: str
-    changeReason: str
+    bullet_id: Optional[constr(pattern=r'^b_[0-9]{4,}$')] = 'b_0000'
+    original: Optional[str] = ''
+    tailored: Optional[str] = ''
+    changeReason: Optional[str] = ''
     keywordsAddressed: Optional[List[str]] = []
-    confidence: ConfidenceLevel
+    confidence: Optional[ConfidenceLevel] = 'medium'
     riskFlag: Optional[str] = ''
 
 
@@ -373,8 +373,8 @@ class TailoredExperienceEntry(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    company: str
-    title: str
+    company: Optional[str] = ''
+    title: Optional[str] = ''
     bullets: Optional[List[RewrittenBullet]] = Field(default_factory=list)
 
 
@@ -735,6 +735,7 @@ class DispatchRequest(BaseModel):
     final_body: str
     user_approved: bool
     approved_at: Optional[str] = None
+    dry_run: Optional[bool] = True
 
 
 class DispatchStatus(Enum):

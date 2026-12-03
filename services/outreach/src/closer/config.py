@@ -13,6 +13,7 @@ __all__ = [
     "SEND_METHOD",
     "LLM_ENABLED",
     "MAX_SENDS_PER_SESSION",
+    "MAX_SENDS_PER_DAY",
     "GROQ_API_KEY",
     "ANTHROPIC_API_KEY",
     "OPENAI_API_KEY",

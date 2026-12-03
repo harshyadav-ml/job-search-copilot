@@ -1,3 +1,4 @@
+
 # Implementation Plan: Unified Job Search & Outreach Pipeline
 
 > Implements `architecture.md` · Solves `problem-statement.md`

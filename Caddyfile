@@ -1,0 +1,35 @@
+# ==============================================================================
+# Caddyfile — Reverse Proxy Configuration
+# Automatic HTTPS via Let's Encrypt (ACME).
+# Replace {$DOMAIN} with your actual domain in the host environment.
+#
+# Expected env var: DOMAIN=example.com
+# Subdomains routed:
+#   discovery.{DOMAIN} → discovery-api:8001
+#   tailoring.{DOMAIN} → tailoring-api:8002
+#   outreach.{DOMAIN}  → outreach-api:8003
+#
+# Only ports 80 (ACME redirect) and 443 (HTTPS) are exposed to the internet.
+# ==============================================================================
+
+discovery.{$DOMAIN} {
+    reverse_proxy discovery-api:8001
+    encode gzip zstd
+
+    # Strip the Authorization header from responses (never leak SERVICE_TOKEN)
+    header -Authorization
+}
+
+tailoring.{$DOMAIN} {
+    reverse_proxy tailoring-api:8002
+    encode gzip zstd
+
+    header -Authorization
+}
+
+outreach.{$DOMAIN} {
+    reverse_proxy outreach-api:8003
+    encode gzip zstd
+
+    header -Authorization
+}

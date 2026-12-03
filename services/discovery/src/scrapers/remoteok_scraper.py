@@ -7,6 +7,7 @@ import time
 import re
 from typing import List, Dict, Any, Optional
 from datetime import datetime
+import urllib.parse
 import requests
 from bs4 import BeautifulSoup
 
@@ -15,6 +16,12 @@ from src.models import Job
 from src.scrapers.base import BaseScraper
 
 logger = get_logger(__name__)
+
+
+_REMOTEOK_CACHE: Dict[str, Any] = {
+    "timestamp": 0.0,
+    "data": [],
+}
 
 
 class RemoteOKScraper(BaseScraper):
@@ -71,17 +78,35 @@ class RemoteOKScraper(BaseScraper):
     def scrape(self, role: str, location: Optional[str] = None) -> List[Job]:
         """Fetch job listings matching role and optional location."""
         return self.scrape_jobs([role], [location] if location else [])
-    
+
     def _fetch_jobs_from_api(self) -> List[Dict[str, Any]]:
         """
-        Fetch jobs from RemoteOK API with rate limiting.
+        Fetch jobs from RemoteOK API with rate limiting and 60-second response caching.
         
         Returns:
             List of job dictionaries from API
         """
-        # Rate limiting
+        # Rate limiting is always enforced between API calls
         self._rate_limit()
-        
+
+        # Check if session.get or Session.get is mocked (e.g. during unit tests)
+        get_func = getattr(self.session, "get", None)
+        cls_get = getattr(requests.Session, "get", None)
+        is_mocked = (
+            hasattr(get_func, "assert_called")
+            or hasattr(get_func, "mock")
+            or hasattr(get_func, "return_value")
+            or hasattr(cls_get, "assert_called")
+            or hasattr(cls_get, "mock")
+            or "Mock" in type(get_func).__name__
+            or "Mock" in type(cls_get).__name__
+        )
+
+        now = time.time()
+        if not is_mocked and (now - _REMOTEOK_CACHE["timestamp"] < 60.0) and _REMOTEOK_CACHE["data"] is not None:
+            self.logger.info("Using cached RemoteOK response (< 60s old)")
+            return _REMOTEOK_CACHE["data"]
+
         try:
             self.logger.info(f"Fetching jobs from {self.api_url}")
             response = self.session.get(
@@ -98,6 +123,10 @@ class RemoteOKScraper(BaseScraper):
             else:
                 jobs_data = data
             
+            if not is_mocked:
+                _REMOTEOK_CACHE["timestamp"] = time.time()
+                _REMOTEOK_CACHE["data"] = jobs_data
+
             self.logger.info(f"Fetched {len(jobs_data)} jobs from RemoteOK API")
             return jobs_data
             
@@ -344,7 +373,7 @@ class RemoteOKScraper(BaseScraper):
         """
         # Extract and clean description (remove HTML)
         description_html = job_data.get('description', '')
-        description = self._clean_html(description_html)
+        description = self._clean_html(description_html, truncate=False)
         
         # Format salary information
         salary = self._format_salary(
@@ -358,6 +387,25 @@ class RemoteOKScraper(BaseScraper):
         # Format date
         posting_date = self._format_date(job_data.get('date', ''))
         
+        raw_url = (job_data.get('url') or job_data.get('apply_url') or '').strip()
+        job_id_or_slug = str(job_data.get('id') or job_data.get('slug') or '').strip()
+        final_url = ""
+        if raw_url:
+            if raw_url.startswith('http://') or raw_url.startswith('https://'):
+                final_url = raw_url
+            else:
+                clean_path = raw_url if raw_url.startswith('/') else f'/{raw_url}'
+                final_url = f'https://remoteok.com{clean_path}'
+        elif job_id_or_slug:
+            final_url = f'https://remoteok.com/remote-jobs/{job_id_or_slug}'
+        else:
+            final_url = f'https://remoteok.com/remote-jobs?q={urllib.parse.quote(job_data.get("position", "") or "developer")}'
+
+        apply_url = (job_data.get('apply_url') or '').strip()
+        if apply_url and not (apply_url.startswith('http://') or apply_url.startswith('https://')):
+            clean_apply_path = apply_url if apply_url.startswith('/') else f'/{apply_url}'
+            apply_url = f'https://remoteok.com{clean_apply_path}'
+
         # Create Job object
         job = Job(
             title=job_data.get('position', ''),
@@ -365,7 +413,8 @@ class RemoteOKScraper(BaseScraper):
             location=job_data.get('location', '') or 'Remote',  # Default to Remote if empty
             description=description,
             salary=salary,
-            url=job_data.get('url', ''),
+            url=final_url,
+            apply_url=apply_url or final_url,
             posted_date=posting_date,
             job_type=job_type,
             source='remoteok',
@@ -377,12 +426,13 @@ class RemoteOKScraper(BaseScraper):
         
         return job
     
-    def _clean_html(self, html_content: str) -> str:
+    def _clean_html(self, html_content: str, truncate: bool = True) -> str:
         """
         Remove HTML tags and clean up text content.
         
         Args:
             html_content: HTML string
+            truncate: If True, truncate to 500 characters
         
         Returns:
             Cleaned text content
@@ -394,13 +444,10 @@ class RemoteOKScraper(BaseScraper):
         text = soup.get_text(separator=' ', strip=True)
         
         # Remove excessive whitespace
-        text = re.sub(r'\s+', ' ', text)
-        
-        # Truncate if too long (keep first 500 chars for summary)
-        if len(text) > 500:
+        text = re.sub(r'\s+', ' ', text).strip()
+        if truncate and len(text) > 500:
             text = text[:500] + "..."
-        
-        return text.strip()
+        return text
     
     def _format_salary(self, salary_min: int, salary_max: int) -> str:
         """

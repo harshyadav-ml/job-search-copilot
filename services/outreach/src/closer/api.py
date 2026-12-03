@@ -1,120 +1,112 @@
-"""src.closer.api — FastAPI server connecting Python backend to Next.js frontend.
+"""src.closer.api — FastAPI server for Outreach Service (The Closer).
 
-Exposes REST endpoints for:
-- System status & telemetry
-- Loading contacts & opt-out verification
-- Generating & regenerating personalized emails (Template / Groq LLM)
-- Review dispatch actions (Approve & Dispatch, Save Dry Run, Skip Lead)
-- Audit log streaming & CSV exports
+Implements Phase 4 of Unified Job Search & Outreach Pipeline:
+- Step 4.1: Removed in-memory & file-based state (no sender_profile global, no _generation_counters, no active_source_file).
+- Step 4.2: Ledger-grounded email generation with structural variation.
+- Step 4.3: Strict validation against truthfulness, single CTA, word limits, and forbidden claims.
+- Step 4.4: Guards for opt-out, deduplication, rate limits, and recipient origins.
+- Step 4.5: Deliverability headers and sender alignment verification.
+- Step 4.6: Idempotent dispatch with coded error mapping.
 """
 from __future__ import annotations
 
 import csv
 import io
 import json
+import logging
 import os
+import random
+import secrets
+import smtplib
 import time
+import asyncio
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional
-from zoneinfo import ZoneInfo
+from typing import Any, Dict, List, Optional
 from dotenv import load_dotenv
 
-# Ensure environment variables are loaded immediately
+# Add repo root to sys.path so packages.contracts resolves in local dev and containers
+repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
+if repo_root not in sys.path:
+    sys.path.insert(0, repo_root)
+
 load_dotenv()
 
-import uvicorn
-from fastapi import FastAPI, File, HTTPException, Query, Request, Response, UploadFile
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, EmailStr
 
+from packages.contracts.pydantic.models import (
+    AuditEventRef,
+    ComposeJob,
+    ComposeRequest,
+    DispatchAction,
+    DispatchRequest,
+    DispatchResult,
+    DispatchStatus,
+    Draft,
+    Duplicate,
+    ErrorDetail,
+    ErrorEnvelope,
+    GenerationMode,
+    GuardsStatus,
+    Mode,
+    Optout,
+    Provider,
+    RecipientOrigin,
+    SenderAlignment,
+    Validation,
+)
 from src.closer.config import settings
-
-# If GROQ_API_KEY is present in environment, enable LLM
-if os.getenv("GROQ_API_KEY"):
-    settings.LLM_ENABLED = True
-from src.closer.input.loader import (
-    DEFAULT_CONTACTS_PATH,
-    SAMPLE_TEMPLATE_RECORDS,
-    load_contacts,
-    load_optout_list,
-    parse_contacts_buffer,
-    save_contacts,
-    validate_contact_record,
-)
+from src.closer.events import emit
 from src.closer.generation import (
-    check_spam_risk,
-    generate_email,
-    generate_followup,
-    score_email,
-    validate_email,
+    generate_email_with_llm,
+    generate_template_email,
+    validate_email_content,
 )
-from src.closer.generation.llm import generate_with_llm
-from src.closer.delivery import create_draft, send_email
-from src.closer.audit.logger import (
-    FIELDNAMES,
-    LOG_FILE,
-    get_log_summary,
-    log_entry,
+from src.closer.guards import (
+    check_duplicate,
+    check_optout,
+    get_remaining_sends,
+    record_session_send,
+    sleep_jitter,
+    verify_sender_alignment,
+)
+from src.closer.delivery.gmail import create_gmail_draft, send_gmail_message
+from src.closer.delivery.smtp import create_draft as smtp_create_draft, send_email as smtp_send_email
+from src.closer.storage.db import (
+    add_optout,
+    export_attempts_csv,
+    get_attempt_by_idempotency_key,
+    get_draft,
+    get_evidence_ledger_by_run_id,
+    init_db,
+    is_email_opted_out,
+    list_optouts,
+    record_attempt,
+    save_draft,
+    save_evidence_ledger,
 )
 
-active_source_file: str = "data/contacts.json"
+logger = logging.getLogger("closer.api")
 
-# ── Sender Profile helpers ─────────────────────────────────────────────
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-_SENDER_PROFILE_PATH = _PROJECT_ROOT / "data" / "sender_profile.json"
-
-_DEFAULT_SENDER_PROFILE: Dict[str, str] = {
-    "candidate_name": "Harsh Yadav",
-    "candidate_title": "AI Engineer",
-    "candidate_background": "AI Engineer specializing in agentic workflows, FastAPI, Next.js, and production LLM pipelines",
-    "portfolio_url": "https://github.com/harshyadav-ml",
-}
-
-
-def _load_sender_profile() -> Dict[str, str]:
-    """Load sender profile from data/sender_profile.json, falling back to defaults."""
-    try:
-        if _SENDER_PROFILE_PATH.exists():
-            with open(_SENDER_PROFILE_PATH, "r", encoding="utf-8") as _f:
-                saved = json.load(_f)
-            profile = dict(_DEFAULT_SENDER_PROFILE)
-            profile.update({k: str(v) for k, v in saved.items() if v})
-            return profile
-    except Exception:
-        pass
-    return dict(_DEFAULT_SENDER_PROFILE)
-
-
-def _save_sender_profile(profile: Dict[str, str]) -> None:
-    """Persist sender profile to data/sender_profile.json."""
-    try:
-        _SENDER_PROFILE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with open(_SENDER_PROFILE_PATH, "w", encoding="utf-8") as _f:
-            json.dump(profile, _f, indent=2)
-    except Exception as exc:
-        print(f"  [WARNING] Could not persist sender profile: {exc}")
-
-
-sender_profile: Dict[str, str] = _load_sender_profile()
+# Initialize DB tables on startup
+init_db()
 
 app = FastAPI(
-    title="The Closer API",
-    description="Backend API for The Closer — Cold Email Review & Dispatch Engine",
-    version="1.0.0",
+    title="The Closer API — Outreach Service",
+    description="Ledger-grounded cold outreach composition and delivery engine",
+    version="2.0.0",
 )
 
-
-# Enable CORS for Next.js frontend (env-driven with Vercel regex & preview support)
+# Enable CORS
 _raw_origins = os.getenv("CORS_ALLOWED_ORIGINS", "")
 _allowed_origins = [o.strip() for o in _raw_origins.split(",") if o.strip()]
-
 for _default_origin in [
     "http://localhost:3000",
     "http://127.0.0.1:3000",
     "https://the-closer.vercel.app",
-    "https://cold-email-parser-aw9w2j38m-harsh-yadav3.vercel.app",
 ]:
     if _default_origin not in _allowed_origins:
         _allowed_origins.append(_default_origin)
@@ -124,663 +116,523 @@ app.add_middleware(
     allow_origins=_allowed_origins,
     allow_origin_regex=r"^https://.*\.vercel\.app$",
     allow_credentials=True,
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS", "PATCH"],
+    allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
 )
 
 
-# ── Pydantic Request / Response Models ────────────────────────────────
-
-class ProfilePayload(BaseModel):
-    candidate_name: str = "Harsh Yadav"
-    candidate_title: str = "AI Engineer"
-    candidate_background: str = "AI Engineer specializing in agentic workflows, FastAPI, Next.js, and production LLM pipelines"
-    portfolio_url: str = "https://github.com/harshyadav-ml"
+class OptoutRequest(BaseModel):
+    email: EmailStr
+    reason: Optional[str] = "User requested unsubscribe"
 
 
-class ContactPayload(BaseModel):
-    recipient_name: Optional[str] = "Hiring Manager"
-    recipient_email: str
-    company: str
-    role: str
-    job_url: Optional[str] = None
-    personalization_note: Optional[str] = None
-    candidate_name: Optional[str] = "Harsh Yadav"
-    candidate_background: Optional[str] = "AI Engineer with experience in agentic workflows"
-    portfolio_url: Optional[str] = None
+# ── Canonical Contract ② Endpoints (/v1/...) ───────────────────────────
 
-
-class DispatchRequest(BaseModel):
-    contact: Dict[str, Any]
-    subject: str
-    body: str
-    action: str  # "send" | "draft" | "skip"
-
-
-class GenerateRequest(BaseModel):
-    contact: Dict[str, Any]
-    mode: Optional[str] = "standard"  # "standard" | "concise" | "technical" | "followup"
-    previous_subject: Optional[str] = ""
-    previous_body: Optional[str] = ""
-    current_subject: Optional[str] = ""
-    current_body: Optional[str] = ""
-    regen_count: Optional[int] = None
-    timestamp_seed: Optional[int] = None
-
-
-# Backward-compatible alias for existing callers
-RegenerateRequest = GenerateRequest
-
-
-class ToggleDryRunRequest(BaseModel):
-    dry_run: bool
-
-
-# ── Root Welcome Route ────────────────────────────────────────────────
-
-@app.get("/")
-def read_root():
-    """Root endpoint welcoming users and directing to Swagger /docs."""
-    return {
-        "message": "Welcome to The Closer API — Cold Email Review & Dispatch Engine",
-        "documentation": "/docs",
-        "status": "online",
-    }
-
-
-# ── System Status & Telemetry ─────────────────────────────────────────
-
-@app.get("/api/status")
-def get_system_status() -> Dict[str, Any]:
-    """Return live system telemetry, feature flags, and session summary."""
-    summary = get_log_summary()
-    total_processed = sum(summary.values())
-    sent_count = summary.get("sent", 0)
-
-    return {
-        "engine": "THE CLOSER / OUTREACH ENGINE",
-        "operator": f"{sender_profile['candidate_name']} • {sender_profile['candidate_title']}",
-        "sender_profile": sender_profile,
-        "contacts_source": active_source_file,
-        "dry_run": settings.DRY_RUN,
-        "send_method": settings.SEND_METHOD,
-        "send_method_label": "Gmail API / SMTP",
-        "llm_enabled": settings.LLM_ENABLED,
-        "llm_model": "Groq LLaMA-3.3-70B",
-        "session_limit": f"{sent_count} / {settings.MAX_SENDS_PER_SESSION} Live Sends",
-        "max_sends": settings.MAX_SENDS_PER_SESSION,
-        "summary": summary,
-        "total_processed": total_processed,
-    }
-
-
-# ── Sender Profile & Resume Context ───────────────────────────────────
-
-@app.get("/api/profile")
-def get_sender_profile() -> Dict[str, Any]:
-    """Return the active candidate/sender profile used across email generation."""
-    return sender_profile
-
-
-@app.post("/api/profile")
-def update_sender_profile(payload: ProfilePayload) -> Dict[str, Any]:
-    """Update sender profile and dynamically re-synthesize drafts for all contacts."""
-    global sender_profile
-    sender_profile["candidate_name"] = payload.candidate_name.strip() or "Harsh Yadav"
-    sender_profile["candidate_title"] = payload.candidate_title.strip() or "AI Engineer"
-    sender_profile["candidate_background"] = payload.candidate_background.strip() or "AI Engineer specializing in agentic workflows"
-    sender_profile["portfolio_url"] = payload.portfolio_url.strip() or "https://github.com/harshyadav-ml"
-
-    # Also update candidate defaults on active contacts in data/contacts.json
-    try:
-        contacts_list = load_contacts()
-    except Exception:
-        contacts_list = []
-
-    updated_contacts = []
-    for c in contacts_list:
-        c["candidate_name"] = sender_profile["candidate_name"]
-        c["candidate_background"] = sender_profile["candidate_background"]
-        c["portfolio_url"] = sender_profile["portfolio_url"]
-        updated_contacts.append(c)
-
-    if updated_contacts:
-        save_contacts(updated_contacts)
-
-    # Persist sender profile so it survives restarts
-    _save_sender_profile(sender_profile)
-
-    # Re-synthesize initial drafts and scores for all contacts
-    optouts = load_optout_list()
-    enhanced_contacts = []
-    for idx, c in enumerate(updated_contacts):
-        email = str(c.get("recipient_email", "") or "").strip().lower()
-        is_opted_out = email in optouts
-
-        try:
-            subj, bdy = generate_email(c)
-        except Exception:
-            role = c.get("role", "role")
-            company = c.get("company", "team")
-            subj = f"Quick note on the {role} role at {company}"
-            bdy = f"Hi {c.get('recipient_name', 'there')},\n\nInterested in the {role} position at {company}.\n\nBest,\n{sender_profile['candidate_name']}"
-
-        quality = score_email(subj, bdy)
-        passes_hallucination = validate_email(bdy)
-
-        enhanced_contacts.append({
-            "id": f"contact-{idx + 1}",
-            "contact": c,
-            "is_opted_out": is_opted_out,
-            "generated_subject": subj,
-            "generated_body": bdy,
-            "quality": {
-                "score": quality["score"],
-                "word_count": quality["word_count"],
-                "spam_risk": quality["spam_risk"],
-                "flags": quality.get("reasons", []),
-                "hallucination_guard": "Verified" if passes_hallucination else "Flagged",
-            },
-        })
-
-    return {
-        "status": "success",
-        "message": f"Sender profile updated for {sender_profile['candidate_name']}",
-        "sender_profile": sender_profile,
-        "operator": f"{sender_profile['candidate_name']} • {sender_profile['candidate_title']}",
-        "total_contacts": len(enhanced_contacts),
-        "contacts": enhanced_contacts,
-    }
-
-
-@app.post("/api/settings/dry-run")
-def toggle_dry_run(req: ToggleDryRunRequest) -> Dict[str, Any]:
-    """Toggle DRY_RUN setting dynamically at runtime."""
-    settings.DRY_RUN = req.dry_run
-    return {"dry_run": settings.DRY_RUN, "message": f"DRY_RUN set to {settings.DRY_RUN}"}
-
-
-# ── Contacts Pipeline ─────────────────────────────────────────────────
-
-@app.get("/api/contacts")
-def get_contacts(path: Optional[str] = None) -> Dict[str, Any]:
-    """Load all contacts and pre-compute generated drafts and quality scores."""
-    try:
-        contacts_list = load_contacts(path)
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail=str(exc))
-
-    optouts = load_optout_list()
-    enhanced_contacts = []
-
-    for idx, c in enumerate(contacts_list):
-        email = str(c.get("recipient_email", "") or "").strip().lower()
-        is_opted_out = email in optouts
-
-        # Generate initial draft
-        try:
-            subj, bdy = generate_email(c)
-        except Exception as exc:
-            role = c.get("role", "role")
-            company = c.get("company", "team")
-            subj = f"Quick note on the {role} role at {company}"
-            bdy = f"Hi {c.get('recipient_name', 'there')},\n\nInterested in the {role} position at {company}.\n\nBest,\nHarsh"
-
-        quality = score_email(subj, bdy)
-        passes_hallucination = validate_email(bdy)
-
-        enhanced_contacts.append({
-            "id": f"contact-{idx + 1}",
-            "contact": c,
-            "is_opted_out": is_opted_out,
-            "generated_subject": subj,
-            "generated_body": bdy,
-            "quality": {
-                "score": quality["score"],
-                "word_count": quality["word_count"],
-                "spam_risk": quality["spam_risk"],
-                "flags": quality.get("reasons", []),
-                "hallucination_guard": "Verified" if passes_hallucination else "Flagged",
-            },
-        })
-
-    return {
-        "contacts": enhanced_contacts,
-        "total": len(enhanced_contacts),
-        "optouts_count": len(optouts),
-    }
-
-
-@app.post("/api/contacts/upload")
-async def upload_contacts(
-    request: Request,
-    mode: Literal["replace", "append"] = Query("replace"),
-    file: Optional[UploadFile] = File(None),
-) -> Dict[str, Any]:
-    """Upload and ingest contacts from a .json or .csv file.
-
-    Supports:
-    - Multipart file upload or raw JSON payload
-    - Modes: 'replace' (clears current contacts and overwrites data/contacts.json)
-             'append' (merges new contacts, deduplicating by recipient_email)
-    - Validates schema, skipping malformed records gracefully
-    - Pre-generates draft and quality scores for new contacts
-    - Tracks active source filename for system telemetry
+@app.post("/v1/emails/compose", response_model=Draft)
+def compose_email(req: ComposeRequest) -> Draft:
     """
-    global active_source_file
-
-    filename = "uploaded_contacts.json"
-    content_bytes = b""
-
-    content_type = request.headers.get("content-type", "").lower()
-    if "multipart/form-data" in content_type:
-        form = await request.form()
-        upload = form.get("file")
-        if upload is not None and hasattr(upload, "read"):
-            filename = getattr(upload, "filename", "uploaded_contacts.json") or "uploaded_contacts.json"
-            content_bytes = await upload.read()
-            form_mode = form.get("mode")
-            if form_mode in ("replace", "append"):
-                mode = str(form_mode)
-        elif file is not None:
-            filename = file.filename or "uploaded_contacts.json"
-            content_bytes = await file.read()
-        else:
-            raise HTTPException(status_code=400, detail="No file uploaded in form data.")
-    elif "application/json" in content_type:
-        body_json = await request.json()
-        filename = "uploaded_payload.json"
-        content_bytes = json.dumps(body_json).encode("utf-8")
-    else:
-        body_raw = await request.body()
-        if body_raw:
-            content_bytes = body_raw
-            filename = "uploaded_contacts.csv" if b"," in body_raw[:200] else "uploaded_payload.json"
-        else:
-            raise HTTPException(status_code=400, detail="Empty request payload.")
-
-    ext = Path(filename).suffix.lower()
-    if ext not in (".json", ".csv"):
+    Step 4.2 & 4.3: Compose outreach email grounded in Evidence Ledger.
+    Validates origin, runs validation, checks guards, persists draft, and emits audit event.
+    """
+    # 1. Check Opt-out Guard
+    if is_email_opted_out(req.recipient.email):
         raise HTTPException(
-            status_code=400,
-            detail=f"Unsupported file extension '{ext}'. Only .json and .csv files are supported.",
-        )
-
-    try:
-        new_contacts, skipped_invalid = parse_contacts_buffer(content_bytes, filename=filename)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Failed to parse contact file: {exc}")
-
-    if not new_contacts and skipped_invalid == 0:
-        raise HTTPException(status_code=400, detail="No contact records found in uploaded file.")
-    if not new_contacts and skipped_invalid > 0:
-        raise HTTPException(
-            status_code=400,
-            detail=f"All {skipped_invalid} records in the uploaded file were invalid or missing required fields.",
-        )
-
-    # In-batch deduplication by email (case-insensitive)
-    deduped_new: list[dict] = []
-    seen_new_emails: set[str] = set()
-    for c in new_contacts:
-        em = c["recipient_email"].lower()
-        if em not in seen_new_emails:
-            seen_new_emails.add(em)
-            deduped_new.append(c)
-
-    if mode == "append":
-        try:
-            existing_contacts = load_contacts()
-        except Exception:
-            existing_contacts = []
-
-        existing_emails = {
-            str(c.get("recipient_email", "")).strip().lower()
-            for c in existing_contacts
-            if c.get("recipient_email")
-        }
-
-        appended_new = [c for c in deduped_new if c["recipient_email"].lower() not in existing_emails]
-        combined_contacts = existing_contacts + appended_new
-        loaded_count = len(appended_new)
-    else:
-        # Replace mode: overwrites queue
-        combined_contacts = deduped_new
-        loaded_count = len(deduped_new)
-
-    # Persist contacts to data/contacts.json
-    save_contacts(combined_contacts)
-    active_source_file = Path(filename).name
-
-    # Pre-Generation & Scoring
-    optouts = load_optout_list()
-    enhanced_contacts = []
-
-    for idx, c in enumerate(combined_contacts):
-        email = str(c.get("recipient_email", "") or "").strip().lower()
-        is_opted_out = email in optouts
-
-        try:
-            subj, bdy = generate_email(c)
-        except Exception:
-            role = c.get("role", "role")
-            company = c.get("company", "team")
-            subj = f"Quick note on the {role} role at {company}"
-            bdy = f"Hi {c.get('recipient_name', 'there')},\n\nInterested in the {role} position at {company}.\n\nBest,\nHarsh"
-
-        quality = score_email(subj, bdy)
-        passes_hallucination = validate_email(bdy)
-
-        enhanced_contacts.append({
-            "id": f"contact-{idx + 1}",
-            "contact": c,
-            "is_opted_out": is_opted_out,
-            "generated_subject": subj,
-            "generated_body": bdy,
-            "quality": {
-                "score": quality["score"],
-                "word_count": quality["word_count"],
-                "spam_risk": quality["spam_risk"],
-                "flags": quality.get("reasons", []),
-                "hallucination_guard": "Verified" if passes_hallucination else "Flagged",
-            },
-        })
-
-    return {
-        "status": "success",
-        "source_file": active_source_file,
-        "loaded_count": loaded_count,
-        "skipped_invalid": skipped_invalid,
-        "total_active": len(combined_contacts),
-        "contacts": enhanced_contacts,
-    }
-
-
-@app.get("/api/contacts/template")
-def download_contacts_template(format: Literal["json", "csv"] = Query("json")) -> Response:
-    """Stream clean, valid sample contacts template in JSON or CSV format."""
-    if format.lower() == "csv":
-        csv_buffer = io.StringIO()
-        fieldnames = [
-            "recipient_name",
-            "recipient_email",
-            "company",
-            "role",
-            "job_url",
-            "personalization_note",
-            "candidate_name",
-            "candidate_background",
-            "portfolio_url",
-        ]
-        writer = csv.DictWriter(csv_buffer, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(SAMPLE_TEMPLATE_RECORDS)
-        return Response(
-            content=csv_buffer.getvalue(),
-            media_type="text/csv",
-            headers={
-                "Content-Disposition": 'attachment; filename="contacts_template.csv"'
-            },
-        )
-    else:
-        return Response(
-            content=json.dumps(SAMPLE_TEMPLATE_RECORDS, indent=2),
-            media_type="application/json",
-            headers={
-                "Content-Disposition": 'attachment; filename="contacts_template.json"'
+            status_code=403,
+            detail={
+                "code": "recipient_opted_out",
+                "message": f"Recipient '{req.recipient.email}' is on the opt-out list.",
             },
         )
 
+    # 2. Check Generation Mode
+    mode = req.options.mode if req.options else Mode.llm
+    include_portfolio = req.options.include_portfolio_url if req.options else False
+    max_words = req.options.max_words if req.options else 150
 
-# ── Generation & Regeneration ─────────────────────────────────────────
-
-_generation_counters: Dict[str, int] = {}
-
-@app.post("/api/generate")
-def generate_or_regenerate(req: GenerateRequest) -> Dict[str, Any]:
-    """Generate or rewrite an email with mode presets (Groq LLM / Template)."""
-    contact = req.contact
-    mode = req.mode or "standard"
-    prev_subj = req.previous_subject or req.current_subject or ""
-    prev_body = req.previous_body or req.current_body or ""
-    email_key = str(contact.get("recipient_email", "") or "").strip().lower()
-
-    # Generate timestamp seed for entropy if not provided
-    timestamp_seed = req.timestamp_seed or int(time.time() * 1000)
-
-    # Advance sequential generation counter for this contact
-    counter = _generation_counters.get(email_key, 0) + 1
-    _generation_counters[email_key] = counter
-    regen_count = req.regen_count if req.regen_count and req.regen_count > 0 else counter
-    _generation_counters[email_key] = max(_generation_counters.get(email_key, 0), regen_count)
-
-    # Call live Groq LLM with requested mode, attempt counter, and dynamic temperature=0.95
-    if settings.LLM_ENABLED:
-        try:
-            subj, bdy = generate_with_llm(
-                contact,
-                mode=mode,
-                temperature=0.95,
-                previous_subject=prev_subj,
-                previous_body=prev_body,
-                regen_count=regen_count,
-                timestamp_seed=timestamp_seed,
-            )
-        except Exception as exc:
-            print(f"  [API] Groq generation failed: {exc}. Falling back to template variants.")
-            subj, bdy = generate_email(
-                contact,
-                mode=mode,
-                regen_count=regen_count,
-                previous_subject=prev_subj,
-                previous_body=prev_body,
-            )
+    fallback_used = False
+    if mode == Mode.template:
+        subject, body = generate_template_email(
+            job=req.job,
+            recipient=req.recipient,
+            sender=req.sender,
+            evidence_ledger=req.evidence_ledger,
+            personalization_note=req.personalization_note,
+            include_portfolio_url=include_portfolio,
+        )
+        gen_mode = GenerationMode.template
     else:
-        try:
-            subj, bdy = generate_email(
-                contact,
-                mode=mode,
-                regen_count=regen_count,
-                previous_subject=prev_subj,
-                previous_body=prev_body,
-            )
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Generation failed: {exc}")
-
-    # Ensure output is strictly different from previous editor state
-    for offset in range(1, 6):
-        if prev_subj and subj.strip().lower() == prev_subj.strip().lower():
-            alt_subj, _ = generate_email(contact, mode=mode, regen_count=regen_count + offset)
-            subj = alt_subj
-        else:
-            break
-
-    for offset in range(1, 6):
-        if prev_body and bdy.strip().lower() == prev_body.strip().lower():
-            _, alt_bdy = generate_email(contact, mode=mode, regen_count=regen_count + offset)
-            bdy = alt_bdy
-        else:
-            break
-
-    quality = score_email(subj, bdy)
-    passes_hallucination = validate_email(bdy)
-
-    return {
-        "subject": subj,
-        "body": bdy,
-        "quality": {
-            "score": quality["score"],
-            "word_count": quality["word_count"],
-            "spam_risk": quality["spam_risk"],
-            "flags": quality.get("reasons", []),
-            "hallucination_guard": "Verified" if passes_hallucination else "Flagged",
-        },
-    }
-
-
-# ── Dispatch Actions ──────────────────────────────────────────────────
-
-@app.post("/api/dispatch")
-def dispatch_action(req: DispatchRequest) -> Dict[str, Any]:
-    """Execute review loop actions: Approve & Dispatch, Save Dry Run, or Skip Lead."""
-    contact = req.contact
-    subject = req.subject
-    body = req.body
-    action = req.action.lower().strip()
-    recipient_email = str(contact.get("recipient_email", "")).strip()
-
-    optouts = load_optout_list()
-    if recipient_email.lower() in optouts and action == "send":
-        log_entry(contact, subject, "opted_out", error="Recipient on optout_list.txt", body=body)
-        return {
-            "status": "opted_out",
-            "action": action,
-            "message": f"Skipped: {recipient_email} is on opt-out list.",
-            "summary": get_log_summary(),
-        }
-
-    if action == "send":
-        # Check session limit for live sends
-        summary = get_log_summary()
-        sent_count = summary.get("sent", 0)
-        if sent_count >= settings.MAX_SENDS_PER_SESSION and not settings.DRY_RUN:
-            log_entry(
-                contact,
-                subject,
-                "skipped_limit",
-                error=f"Exceeded MAX_SENDS_PER_SESSION ({settings.MAX_SENDS_PER_SESSION})",
-                body=body,
-            )
-            return {
-                "status": "skipped_limit",
-                "action": action,
-                "message": f"Limit reached: maximum {settings.MAX_SENDS_PER_SESSION} live sends per session.",
-                "summary": get_log_summary(),
-            }
-
-        result = send_email(recipient_email, subject, body)
-        log_entry(
-            contact=contact,
-            subject=subject,
-            status=result["status"],
-            error=result.get("error_message", ""),
-            body=body,
+        subject, body, fallback_used = generate_email_with_llm(
+            job=req.job,
+            recipient=req.recipient,
+            sender=req.sender,
+            evidence_ledger=req.evidence_ledger,
+            personalization_note=req.personalization_note,
+            include_portfolio_url=include_portfolio,
+            max_words=max_words,
         )
-        return {
-            "status": result["status"],
-            "action": action,
-            "message_id": result.get("message_id"),
-            "error_message": result.get("error_message", ""),
-            "summary": get_log_summary(),
-        }
+        gen_mode = GenerationMode.template if fallback_used else GenerationMode.llm
 
-    elif action == "draft":
-        result = create_draft(recipient_email, subject, body)
-        log_entry(
-            contact=contact,
-            subject=subject,
-            status=result["status"],
-            error=result.get("error_message", ""),
-            body=body,
+    word_count = len(body.split())
+
+    # 3. Validation (Step 4.3)
+    val = validate_email_content(
+        body=body,
+        subject=subject,
+        evidence_ledger=req.evidence_ledger,
+        jd_text=req.job.description_excerpt,
+        max_words=max_words,
+        include_portfolio_url=include_portfolio,
+        recipient_origin=req.recipient.origin,
+        personalization_note=req.personalization_note,
+    )
+
+    # 4. Guards status
+    session_rem, daily_rem = get_remaining_sends()
+    dup_status = check_duplicate(req.recipient.email, window_days=30)
+    guards = GuardsStatus(
+        optout=Optout.clear,
+        duplicate=dup_status,
+        session_sends_remaining=session_rem,
+        daily_sends_remaining=daily_rem,
+        dry_run=settings.DRY_RUN,
+    )
+
+    # 5. Mint Draft and persist
+    draft_id = f"drf_{secrets.token_hex(8)}"
+    run_id = getattr(req.evidence_ledger, "run_id", "") or f"run_{secrets.token_hex(8)}"
+
+    save_evidence_ledger(run_id, req.job.job_id, req.evidence_ledger.model_dump(mode="json"))
+
+    save_draft(
+        draft_id=draft_id,
+        job_id=req.job.job_id,
+        run_id=run_id,
+        recipient_email=req.recipient.email,
+        recipient_name=req.recipient.name,
+        recipient_origin=req.recipient.origin.value,
+        subject=subject,
+        body=body,
+        word_count=word_count,
+        generation_mode=gen_mode.value,
+        fallback_used=fallback_used,
+        validation=val.model_dump(mode="json"),
+        guards=guards.model_dump(mode="json"),
+        generation_count=1,
+    )
+
+    # 6. Emit audit event
+    if val.passed:
+        emit(
+            "email.composed",
+            job_id=req.job.job_id,
+            ref=AuditEventRef(draft_id=draft_id, run_id=run_id),
+            payload={
+                "word_count": word_count,
+                "generation_mode": gen_mode.value,
+                "fallback_used": fallback_used,
+            },
         )
-        return {
-            "status": result["status"],
-            "action": action,
-            "draft_id": result.get("draft_id"),
-            "error_message": result.get("error_message", ""),
-            "summary": get_log_summary(),
-        }
-
-    elif action == "skip":
-        log_entry(
-            contact=contact,
-            subject=subject,
-            status="skipped",
-            error="",
-            body=body,
-        )
-        return {
-            "status": "skipped",
-            "action": action,
-            "message": f"Skipped outreach for {recipient_email}.",
-            "summary": get_log_summary(),
-        }
-
     else:
-        raise HTTPException(status_code=400, detail=f"Unknown action: {action}. Must be 'send', 'draft', or 'skip'.")
+        emit(
+            "email.validation_failed",
+            job_id=req.job.job_id,
+            ref=AuditEventRef(draft_id=draft_id, run_id=run_id),
+            payload={
+                "word_count": word_count,
+                "unsupported_claims": [u.model_dump() for u in val.unsupported_claims],
+            },
+        )
 
-
-# ── Audit Log Telemetry ───────────────────────────────────────────────
-
-def format_ist_timestamp(raw_ts: str) -> str:
-    """Format raw timestamp string to live Indian Standard Time (IST)."""
-    if not raw_ts:
-        return ""
-    if raw_ts.endswith("IST"):
-        return raw_ts
-    try:
-        clean = raw_ts.replace("Z", "+00:00")
-        dt = datetime.fromisoformat(clean)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(ZoneInfo("Asia/Kolkata")).strftime("%Y-%m-%d %I:%M:%S %p IST")
-    except Exception:
-        return raw_ts
-
-
-@app.get("/api/audit/logs")
-def get_audit_logs(limit: int = Query(50, ge=1, le=500)) -> Dict[str, Any]:
-    """Return recent rows from logs/outreach_log.csv with IST timestamps."""
-    if not LOG_FILE.exists():
-        return {"logs": [], "total": 0, "columns": FIELDNAMES}
-
-    rows = []
-    try:
-        with open(LOG_FILE, "r", encoding="utf-8-sig", newline="") as fh:
-            reader = csv.DictReader(fh)
-            for r in reader:
-                rows.append({
-                    "timestamp": format_ist_timestamp(r.get("timestamp", "")),
-                    "recipient_email": r.get("recipient_email", ""),
-                    "company": r.get("company", ""),
-                    "role": r.get("role", ""),
-                    "subject": r.get("subject", ""),
-                    "status": r.get("status", ""),
-                    "error_message": r.get("error_message", "") or "None",
-                    "word_count": int(r.get("word_count", 0) or 0),
-                })
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to read audit log: {exc}")
-
-    # Return newest logs first
-    rows.reverse()
-    return {
-        "logs": rows[:limit],
-        "total": len(rows),
-        "columns": [
-            "TIMESTAMP (IST)",
-            "RECIPIENT EMAIL",
-            "COMPANY",
-            "ROLE",
-            "SUBJECT",
-            "STATUS",
-            "WORDS",
-            "ERROR DETAILS",
-        ],
-    }
-
-
-@app.get("/api/audit/csv")
-def download_audit_csv():
-    """Download outreach_log.csv as a downloadable file."""
-    if not LOG_FILE.exists():
-        raise HTTPException(status_code=404, detail="Audit log file does not exist yet.")
-    return FileResponse(
-        path=str(LOG_FILE),
-        filename="outreach_log.csv",
-        media_type="text/csv",
+    return Draft(
+        draft_id=draft_id,
+        job_id=req.job.job_id,
+        subject=subject,
+        body=body,
+        word_count=word_count,
+        generation_mode=gen_mode,
+        fallback_used=fallback_used,
+        validation=val,
+        guards=guards,
     )
 
 
-if __name__ == "__main__":
-    uvicorn.run("src.closer.api:app", host="0.0.0.0", port=8000, reload=True)
+@app.get("/v1/emails/{draft_id}", response_model=Draft)
+def get_email_draft(draft_id: str) -> Draft:
+    """Retrieve an existing outreach draft by draft_id."""
+    row = get_draft(draft_id)
+    if not row:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "draft_not_found", "message": f"Draft '{draft_id}' not found."},
+        )
+
+    val = Validation.model_validate(row["validation"])
+    guards = GuardsStatus.model_validate(row["guards"])
+    gen_mode = GenerationMode(row["generation_mode"])
+
+    return Draft(
+        draft_id=row["draft_id"],
+        job_id=row["job_id"],
+        subject=row["subject"],
+        body=row["body"],
+        word_count=row["word_count"],
+        generation_mode=gen_mode,
+        fallback_used=row["fallback_used"],
+        validation=val,
+        guards=guards,
+    )
+
+
+def _make_dispatch_result(res_data: Dict[str, Any], job_id: str) -> DispatchResult:
+    status_val = res_data["status"]
+    if hasattr(status_val, "value"):
+        status_val = status_val.value
+    provider_val = res_data.get("provider")
+    if hasattr(provider_val, "value"):
+        provider_val = provider_val.value
+    elif provider_val:
+        provider_val = str(provider_val).lower()
+        if provider_val not in ["gmail_api", "smtp"]:
+            provider_val = None
+
+    return DispatchResult(
+        draft_id=res_data["draft_id"],
+        job_id=job_id,
+        status=DispatchStatus(status_val),
+        provider=Provider(provider_val) if provider_val else None,
+        provider_message_id=res_data.get("provider_message_id"),
+        provider_draft_id=res_data.get("provider_draft_id"),
+        dry_run=bool(res_data.get("dry_run", True)),
+        sender_alignment=SenderAlignment.model_validate(res_data["sender_alignment"]) if res_data.get("sender_alignment") else None,
+        error=ErrorDetail.model_validate(res_data["error"]) if res_data.get("error") else None,
+        timestamp=res_data["timestamp"],
+    )
+
+
+@app.post("/v1/emails/{draft_id}/dispatch", response_model=DispatchResult)
+async def dispatch_email(draft_id: str, req: DispatchRequest) -> DispatchResult:
+    """
+    Step 4.6: Idempotent email dispatch with validation, guards, alignment check, and coded error handling.
+    """
+    draft = get_draft(draft_id)
+    if not draft:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "draft_not_found", "message": f"Draft '{draft_id}' not found."},
+        )
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    job_id = draft["job_id"]
+    recipient_email = draft["recipient_email"]
+
+    # 1. Idempotency Check
+    if req.idempotency_key:
+        existing = get_attempt_by_idempotency_key(req.idempotency_key)
+        if existing:
+            return _make_dispatch_result(existing, job_id=job_id)
+
+    # 2. User Approval Requirement
+    if req.action in [DispatchAction.send, DispatchAction.draft] and not req.user_approved:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": "user_approval_required",
+                "message": f"Action '{req.action.value}' requires user_approved=True.",
+            },
+        )
+
+    # 3. Action = 'skip'
+    if req.action == DispatchAction.skip:
+        attempt_id = f"att_{secrets.token_hex(8)}"
+        res_data = record_attempt(
+            attempt_id=attempt_id,
+            draft_id=draft_id,
+            status="skipped",
+            dry_run=settings.DRY_RUN,
+            idempotency_key=req.idempotency_key,
+            timestamp=now_iso,
+        )
+        emit("email.skipped", job_id=job_id, ref=AuditEventRef(draft_id=draft_id), payload={"action": "skip"})
+        return _make_dispatch_result(res_data, job_id=job_id)
+
+    # 4. Re-run Validation on final_body (Step 4.3)
+    ledger = get_evidence_ledger_by_run_id(draft.get("run_id"))
+    val = validate_email_content(
+        body=req.final_body,
+        subject=req.final_subject,
+        evidence_ledger=ledger or draft.get("validation", {}),
+        jd_text="",
+        recipient_origin=draft.get("recipient_origin"),
+    )
+    if not val.passed:
+        emit(
+            "email.validation_failed",
+            job_id=job_id,
+            ref=AuditEventRef(draft_id=draft_id),
+            payload={"errors": [u.model_dump() for u in val.unsupported_claims]},
+        )
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "validation_failed",
+                "message": "Final email content failed truthfulness or validation checks.",
+                "details": {"unsupported_claims": [u.model_dump() for u in val.unsupported_claims]},
+            },
+        )
+
+    # 5. Guards Checks
+    # A. Opt-out
+    if is_email_opted_out(recipient_email):
+        attempt_id = f"att_{secrets.token_hex(8)}"
+        record_attempt(
+            attempt_id=attempt_id,
+            draft_id=draft_id,
+            status="opted_out",
+            dry_run=settings.DRY_RUN,
+            idempotency_key=req.idempotency_key,
+            timestamp=now_iso,
+        )
+        emit("contact.opted_out", job_id=job_id, ref=AuditEventRef(draft_id=draft_id))
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "code": "recipient_opted_out",
+                "message": f"Recipient '{recipient_email}' is on the opt-out list.",
+            },
+        )
+
+    # B. Deduplication (30-day window)
+    if check_duplicate(recipient_email, window_days=30) == Duplicate.duplicate:
+        attempt_id = f"att_{secrets.token_hex(8)}"
+        res_data = record_attempt(
+            attempt_id=attempt_id,
+            draft_id=draft_id,
+            status="skipped_duplicate",
+            dry_run=settings.DRY_RUN,
+            idempotency_key=req.idempotency_key,
+            timestamp=now_iso,
+        )
+        emit("email.skipped", job_id=job_id, ref=AuditEventRef(draft_id=draft_id), payload={"reason": "duplicate_window"})
+        return _make_dispatch_result(res_data, job_id=job_id)
+
+    # C. Rate Limits (Session and Daily)
+    session_rem, daily_rem = get_remaining_sends()
+    if req.action == DispatchAction.send and not settings.DRY_RUN:
+        if session_rem <= 0 or daily_rem <= 0:
+            attempt_id = f"att_{secrets.token_hex(8)}"
+            res_data = record_attempt(
+                attempt_id=attempt_id,
+                draft_id=draft_id,
+                status="skipped_limit",
+                dry_run=settings.DRY_RUN,
+                idempotency_key=req.idempotency_key,
+                timestamp=now_iso,
+            )
+            emit("email.skipped", job_id=job_id, ref=AuditEventRef(draft_id=draft_id), payload={"reason": "send_limit_reached"})
+            return _make_dispatch_result(res_data, job_id=job_id)
+
+    # 6. Sender Alignment Verification (Step 4.5)
+    provider_name = settings.SEND_METHOD.lower()
+    alignment = verify_sender_alignment(settings.SMTP_USER, provider=provider_name)
+    if not alignment.aligned:
+        attempt_id = f"att_{secrets.token_hex(8)}"
+        err_dict = {
+            "code": "auth_error",
+            "message": f"Sender alignment mismatch: token='{alignment.token_email}' != from='{alignment.from_email}'",
+            "retryable": False,
+        }
+        res_data = record_attempt(
+            attempt_id=attempt_id,
+            draft_id=draft_id,
+            status="failed",
+            provider=provider_name,
+            dry_run=settings.DRY_RUN,
+            sender_alignment=alignment.model_dump(),
+            error=err_dict,
+            idempotency_key=req.idempotency_key,
+            timestamp=now_iso,
+        )
+        emit("email.failed", job_id=job_id, ref=AuditEventRef(draft_id=draft_id), error=err_dict)
+        return _make_dispatch_result(res_data, job_id=job_id)
+
+    # 7. DRY_RUN Execution
+    # Safety Check: If server environment has DRY_RUN enabled, live dispatch is blocked.
+    # A request cannot force live sends when settings.DRY_RUN is True.
+    if settings.DRY_RUN:
+        is_dry_run = True
+    else:
+        is_dry_run = req.dry_run if "dry_run" in req.model_fields_set else settings.DRY_RUN
+    if is_dry_run:
+        logger.info(f"[SIMULATION] Dry run dispatch for draft {draft_id} to {recipient_email}")
+        attempt_id = f"att_{secrets.token_hex(8)}"
+        res_data = record_attempt(
+            attempt_id=attempt_id,
+            draft_id=draft_id,
+            status="dry_run",
+            provider=provider_name,
+            dry_run=True,
+            sender_alignment=alignment.model_dump(),
+            idempotency_key=req.idempotency_key,
+            timestamp=now_iso,
+        )
+        record_session_send()
+        if req.action == DispatchAction.send:
+            emit("email.sent", job_id=job_id, ref=AuditEventRef(draft_id=draft_id), payload={"dry_run": True})
+        else:
+            emit("email.drafted", job_id=job_id, ref=AuditEventRef(draft_id=draft_id), payload={"dry_run": True})
+        return _make_dispatch_result(res_data, job_id=job_id)
+
+    # 8. Real Delivery Provider Dispatch
+    delay = random.uniform(45.0, 75.0) if not os.getenv("PYTEST_CURRENT_TEST") else 0.01
+    logger.info(f"Live send: waiting {delay:.2f}s delay before dispatching draft {draft_id} to {recipient_email}...")
+    await asyncio.sleep(delay)
+    attempt_id = f"att_{secrets.token_hex(8)}"
+
+    try:
+        if provider_name == "gmail_api":
+            if req.action == DispatchAction.send:
+                send_res = send_gmail_message(to=recipient_email, subject=req.final_subject, body=req.final_body)
+            else:
+                send_res = create_gmail_draft(to=recipient_email, subject=req.final_subject, body=req.final_body)
+        else:
+            if req.action == DispatchAction.send:
+                send_res = smtp_send_email(to=recipient_email, subject=req.final_subject, body=req.final_body)
+            else:
+                send_res = smtp_create_draft(to=recipient_email, subject=req.final_subject, body=req.final_body)
+
+        status_str = send_res.get("status", "failed")
+        msg_id = send_res.get("message_id")
+        p_draft_id = send_res.get("draft_id")
+        err_msg = send_res.get("error_message", "")
+
+        if status_str in ["sent", "drafted"]:
+            record_session_send()
+            res_data = record_attempt(
+                attempt_id=attempt_id,
+                draft_id=draft_id,
+                status=status_str,
+                provider=provider_name,
+                provider_message_id=msg_id,
+                provider_draft_id=p_draft_id,
+                dry_run=False,
+                sender_alignment=alignment.model_dump(),
+                idempotency_key=req.idempotency_key,
+                timestamp=now_iso,
+            )
+            event_type = "email.sent" if status_str == "sent" else "email.drafted"
+            emit(event_type, job_id=job_id, ref=AuditEventRef(draft_id=draft_id), payload={"provider": provider_name})
+            return _make_dispatch_result(res_data, job_id=job_id)
+
+        # Provider reported failure
+        err_code = "auth_error" if ("auth" in err_msg.lower() or "535" in err_msg or "credential" in err_msg.lower()) else "provider_error"
+        err_dict = {"code": err_code, "message": err_msg or "Provider send failed", "retryable": True}
+        res_data = record_attempt(
+            attempt_id=attempt_id,
+            draft_id=draft_id,
+            status="failed",
+            provider=provider_name,
+            dry_run=False,
+            sender_alignment=alignment.model_dump(),
+            error=err_dict,
+            idempotency_key=req.idempotency_key,
+            timestamp=now_iso,
+        )
+        emit("email.failed", job_id=job_id, ref=AuditEventRef(draft_id=draft_id), error=err_dict)
+        return _make_dispatch_result(res_data, job_id=job_id)
+
+    except (
+        smtplib.SMTPAuthenticationError,
+        smtplib.SMTPRecipientsRefused,
+        smtplib.SMTPServerDisconnected,
+        OSError,
+        Exception,
+    ) as exc:
+        logger.error(f"Dispatch exception caught: {exc}")
+        err_code = "smtp_error" if "smtp" in provider_name else "provider_error"
+        if isinstance(exc, smtplib.SMTPAuthenticationError):
+            err_code = "auth_error"
+        err_dict = {"code": err_code, "message": str(exc), "retryable": True}
+        fresh_attempt_id = f"att_{secrets.token_hex(8)}"
+        res_data = record_attempt(
+            attempt_id=fresh_attempt_id,
+            draft_id=draft_id,
+            status="failed",
+            provider=provider_name,
+            dry_run=False,
+            sender_alignment=alignment.model_dump(),
+            error=err_dict,
+            idempotency_key=req.idempotency_key,
+            timestamp=now_iso,
+        )
+        emit("email.failed", job_id=job_id, ref=AuditEventRef(draft_id=draft_id), error=err_dict)
+        return _make_dispatch_result(res_data, job_id=job_id)
+
+
+# ── Opt-out Management Endpoints ──────────────────────────────────────
+
+@app.post("/v1/optouts")
+def add_optout_endpoint(req: OptoutRequest) -> Dict[str, str]:
+    """Add recipient email to optouts table."""
+    add_optout(req.email, reason=req.reason)
+    emit("contact.opted_out", payload={"email": req.email, "reason": req.reason})
+    return {"email": req.email, "status": "opted_out"}
+
+
+@app.get("/v1/optouts")
+def get_optouts_endpoint() -> List[Dict[str, Any]]:
+    """List all opt-out records."""
+    return list_optouts()
+
+
+# ── Audit Log & Telemetry Endpoints ────────────────────────────────────
+
+@app.get("/v1/logs/export")
+def export_logs_endpoint():
+    """Export dispatch attempts as a CSV attachment."""
+    csv_data = export_attempts_csv()
+    return Response(
+        content=csv_data,
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=outreach_log.csv"},
+    )
+
+
+@app.get("/healthz", summary="Health check endpoint")
+def healthz() -> Dict[str, Any]:
+    return {
+        "status": "ok",
+        "service": "outreach",
+    }
+
+
+@app.get("/v1/status")
+@app.get("/api/status")
+def get_service_status() -> Dict[str, Any]:
+    """Service telemetry and limits status."""
+    session_rem, daily_rem = get_remaining_sends()
+    return {
+        "status": "online",
+        "service": "outreach",
+        "version": "2.0.0",
+        "dry_run": settings.DRY_RUN,
+        "send_method": settings.SEND_METHOD,
+        "session_sends_remaining": session_rem,
+        "daily_sends_remaining": daily_rem,
+        "llm_enabled": settings.LLM_ENABLED,
+    }
+
+
+@app.get("/")
+def read_root():
+    return {
+        "service": "outreach",
+        "name": "The Closer API",
+        "status": "online",
+        "version": "2.0.0",
+        "endpoints": {
+            "compose": "POST /v1/emails/compose",
+            "dispatch": "POST /v1/emails/{draft_id}/dispatch",
+            "optouts": "POST /v1/optouts",
+            "status": "GET /v1/status",
+        },
+    }

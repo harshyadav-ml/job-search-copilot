@@ -1,0 +1,225 @@
+# ==============================================================================
+# docker-compose.local.yml — Local development stack (Mac)
+# Builds from repo root context (matches Phase 9 Dockerfiles)
+# Reads secrets from per-service .env files (never bakes them into images)
+#
+# Usage:
+#   docker compose -f docker-compose.local.yml up -d postgres
+#   docker compose -f docker-compose.local.yml run --rm migrate
+#   docker compose -f docker-compose.local.yml up -d
+#   docker compose -f docker-compose.local.yml logs -f
+#   docker compose -f docker-compose.local.yml down -v   # full teardown
+# ==============================================================================
+
+version: "3.9"
+
+volumes:
+  postgres_data:
+  tailoring_files:
+  outreach_state:
+
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "20m"
+    max-file: "3"
+
+services:
+
+  # ── PostgreSQL (local only — production uses managed Neon/Supabase) ──────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: copilot_postgres
+    environment:
+      POSTGRES_DB: job_pipeline
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgrespassword
+    ports:
+      - "5432:5432"            # exposed so psql / Prisma Studio work from host
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d job_pipeline"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    logging: *default-logging
+
+  # ── One-shot: apply all SQL migrations ───────────────────────────────────────
+  migrate:
+    image: postgres:16-alpine
+    container_name: copilot_migrate
+    environment:
+      DATABASE_URL_MIGRATOR: postgresql://postgres:postgrespassword@postgres:5432/job_pipeline
+    volumes:
+      - ./db/migrations:/migrations:ro
+    command:
+      - sh
+      - -c
+      - |
+        for f in $(ls /migrations/*.sql | sort); do
+          echo "Applying $$f …"
+          psql "$$DATABASE_URL_MIGRATOR" -f "$$f"
+        done
+        echo "All migrations applied successfully."
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    logging: *default-logging
+
+  # ── Discovery API ─────────────────────────────────────────────────────────────
+  discovery:
+    build:
+      context: .
+      dockerfile: services/discovery/Dockerfile
+    container_name: copilot_discovery
+    image: job-copilot/discovery:local
+    env_file:
+      - ./services/discovery/.env
+    environment:
+      # Override DATABASE_URL to use the compose postgres hostname
+      DATABASE_URL: postgresql://postgres:postgrespassword@postgres:5432/job_pipeline
+      CORS_ALLOWED_ORIGINS: "http://localhost:3000"
+    ports:
+      - "8001:8001"
+    # Chrome shared memory — required even by API for health-check startup
+    shm_size: "512m"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    logging: *default-logging
+
+  # ── Discovery Worker ──────────────────────────────────────────────────────────
+  # Chrome / Xvfb run here for Naukri scraping. The entrypoint sources
+  # /etc/chrome_env so CHROME_BIN points to the right binary for this arch.
+  discovery-worker:
+    build:
+      context: .
+      dockerfile: services/discovery/Dockerfile
+    container_name: copilot_discovery_worker
+    image: job-copilot/discovery:local
+    command: ["python", "-m", "src.worker"]
+    env_file:
+      - ./services/discovery/.env
+    environment:
+      DATABASE_URL: postgresql://postgres:postgrespassword@postgres:5432/job_pipeline
+    # Chrome requires at least 512 MB of /dev/shm; default Docker limit is 64 MB
+    shm_size: "512m"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    logging: *default-logging
+
+  # ── Tailoring API ─────────────────────────────────────────────────────────────
+  tailoring:
+    build:
+      context: .
+      dockerfile: services/tailoring/Dockerfile
+    container_name: copilot_tailoring
+    image: job-copilot/tailoring:local
+    env_file:
+      - ./services/tailoring/.env
+    environment:
+      DATABASE_URL: postgresql://postgres:postgrespassword@postgres:5432/job_pipeline
+      CORS_ALLOWED_ORIGINS: "http://localhost:3000"
+    volumes:
+      - tailoring_files:/var/lib/tailoring/files
+    ports:
+      - "8002:8002"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    logging: *default-logging
+
+  # ── Tailoring Worker ──────────────────────────────────────────────────────────
+  tailoring-worker:
+    build:
+      context: .
+      dockerfile: services/tailoring/Dockerfile
+    container_name: copilot_tailoring_worker
+    image: job-copilot/tailoring:local
+    command: ["npm", "run", "worker", "--workspace", "services/tailoring"]
+    env_file:
+      - ./services/tailoring/.env
+    environment:
+      DATABASE_URL: postgresql://postgres:postgrespassword@postgres:5432/job_pipeline
+    volumes:
+      - tailoring_files:/var/lib/tailoring/files
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    logging: *default-logging
+
+  # ── Outreach API ──────────────────────────────────────────────────────────────
+  # Exactly 1 replica — session counters and exactly-once send semantics
+  outreach:
+    build:
+      context: .
+      dockerfile: services/outreach/Dockerfile
+    container_name: copilot_outreach
+    image: job-copilot/outreach:local
+    env_file:
+      - ./services/outreach/.env
+    environment:
+      DATABASE_URL: postgresql://postgres:postgrespassword@postgres:5432/job_pipeline
+      CORS_ALLOWED_ORIGINS: "http://localhost:3000"
+    volumes:
+      - outreach_state:/var/lib/outreach
+    ports:
+      - "8003:8003"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    logging: *default-logging
+
+  # ── Outreach Worker ───────────────────────────────────────────────────────────
+  outreach-worker:
+    build:
+      context: .
+      dockerfile: services/outreach/Dockerfile
+    container_name: copilot_outreach_worker
+    image: job-copilot/outreach:local
+    command: ["python", "-m", "src.closer.worker"]
+    env_file:
+      - ./services/outreach/.env
+    environment:
+      DATABASE_URL: postgresql://postgres:postgrespassword@postgres:5432/job_pipeline
+    volumes:
+      - outreach_state:/var/lib/outreach
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    logging: *default-logging
+
+  # ── Web / Gateway (Next.js) ───────────────────────────────────────────────────
+  # In production this runs on Vercel. Included here for local full-stack testing.
+  web:
+    build:
+      context: .
+      dockerfile: apps/web/Dockerfile
+    container_name: copilot_web
+    image: job-copilot/web:local
+    env_file:
+      - ./apps/web/.env
+    environment:
+      DATABASE_URL: postgresql://postgres:postgrespassword@postgres:5432/job_pipeline
+      NEXT_PUBLIC_GATEWAY_URL: "http://localhost:3000"
+      # Internal Docker hostnames for service-to-service calls
+      DISCOVERY_URL: "http://discovery:8001"
+      TAILORING_URL: "http://tailoring:8002"
+      OUTREACH_URL:  "http://outreach:8003"
+    ports:
+      - "3000:3000"
+    depends_on:
+      - discovery
+      - tailoring
+      - outreach
+    restart: unless-stopped
+    logging: *default-logging

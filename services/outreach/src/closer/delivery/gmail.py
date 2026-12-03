@@ -32,24 +32,40 @@ SCOPES = [
 ]
 
 
-def _build_raw_message(to: str, subject: str, body: str) -> str:
-    """Build URL-safe base64-encoded MIME string for Gmail API."""
+def _build_raw_message(
+    to: str,
+    subject: str,
+    body: str,
+    sender_name: Optional[str] = None,
+    sender_email: Optional[str] = None,
+) -> str:
+    """Build URL-safe base64-encoded MIME string for Gmail API with deliverability headers."""
     cleaned_body = clean_email_body(body)
     msg = EmailMessage(policy=policy.SMTP)
-    sender_name = (settings.SENDER_NAME or "").strip()
-    sender_email = (settings.SMTP_USER or "").strip()
-    if sender_name and sender_email:
-        msg["From"] = formataddr((sender_name, sender_email))
-    elif sender_email:
-        msg["From"] = sender_email
+    s_name = (sender_name or settings.SENDER_NAME or "").strip()
+    s_email = (sender_email or settings.SMTP_USER or "").strip()
+    if s_name and s_email:
+        msg["From"] = formataddr((s_name, s_email))
+    elif s_email:
+        msg["From"] = s_email
 
     msg["To"] = to
     msg["Subject"] = subject
     msg["Date"] = format_datetime(datetime.now(timezone.utc))
-    sender_domain = sender_email.rpartition("@")[2] or None
+    sender_domain = s_email.rpartition("@")[2] or None
     msg["Message-ID"] = make_msgid(domain=sender_domain)
+
+    # Deliverability Headers (Step 4.5)
+    msg["Reply-To"] = s_email
+    msg["List-Unsubscribe"] = f"<mailto:{s_email}?subject=unsubscribe>"
+    msg["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
+    msg["X-Mailer"] = "The Closer / Job-Search-Copilot"
+
     msg.set_content(cleaned_body, subtype="plain", charset="utf-8")
     return base64.urlsafe_b64encode(msg.as_bytes(policy=policy.SMTP)).decode("ascii")
+
+
+build_raw_message = _build_raw_message
 
 
 def get_gmail_service(token_path: Optional[Path | str] = None) -> Any:
@@ -275,8 +291,7 @@ def create_gmail_draft(
         return {"status": "drafted", "draft_id": draft_id, "error_message": ""}
     except HttpError as exc:
         status_code = getattr(getattr(exc, "resp", None), "status", None)
-        if status_code == 429:
-            # 5G.4: Quota exceeded, fallback to SMTP
+        if status_code == 429 or status_code == "429":
             print("  [WARNING] Gmail API quota exceeded (HTTP 429). Falling back to SMTP (Criterion 5G.4).")
             from src.closer.delivery.smtp import create_draft as smtp_create_draft
             return smtp_create_draft(to, subject, body)
@@ -285,7 +300,7 @@ def create_gmail_draft(
     except Exception as exc:
         err_str = str(exc)
         if "429" in err_str:
-            print("  [WARNING] Gmail API rate limit hit (429). Falling back to SMTP.")
+            print("  [WARNING] Gmail API quota exceeded (HTTP 429). Falling back to SMTP.")
             from src.closer.delivery.smtp import create_draft as smtp_create_draft
             return smtp_create_draft(to, subject, body)
         print(f"  [ERROR] Gmail API draft exception: {exc}")
@@ -323,9 +338,8 @@ def send_gmail_message(
 
     srv = service or get_gmail_service()
     if not srv:
-        print("  [WARNING] Gmail API unavailable. Falling back to SMTP.")
-        from src.closer.delivery.smtp import send_email as smtp_send
-        return smtp_send(to, subject, body)
+        print("  [ERROR] Gmail API service unavailable.")
+        return {"status": "failed", "message_id": None, "error_message": "Gmail API service unavailable"}
 
     try:
         from googleapiclient.errors import HttpError
@@ -343,18 +357,10 @@ def send_gmail_message(
         print(f"  Sent via Gmail API to {to} (id={msg_id})")
         return {"status": "sent", "message_id": msg_id, "error_message": ""}
     except HttpError as exc:
-        status_code = getattr(getattr(exc, "resp", None), "status", None)
-        if status_code == 429:
-            print("  [WARNING] Gmail API quota exceeded (HTTP 429). Falling back to SMTP (Criterion 5G.4).")
-            from src.closer.delivery.smtp import send_email as smtp_send
-            return smtp_send(to, subject, body)
         print(f"  [ERROR] Gmail API send failed: {exc}")
         return {"status": "failed", "message_id": None, "error_message": str(exc)}
     except Exception as exc:
         err_str = str(exc)
-        if "429" in err_str:
-            print("  [WARNING] Gmail API rate limit hit (429). Falling back to SMTP.")
-            from src.closer.delivery.smtp import send_email as smtp_send
-            return smtp_send(to, subject, body)
         print(f"  [ERROR] Gmail API send exception: {exc}")
+        return {"status": "failed", "message_id": None, "error_message": err_str}
         return {"status": "failed", "message_id": None, "error_message": err_str}

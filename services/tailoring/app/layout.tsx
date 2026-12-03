@@ -1,19 +1,20 @@
 import type { Metadata } from "next";
-import { Inter } from "next/font/google";
 import "./globals.css";
 import { AppProvider } from "@/lib/context";
 import Link from "next/link";
 
 /* ── Fonts ──────────────────────────────────────────────────────
-   Inter      → body / UI copy (font-sans)
-   Plus Jakarta Sans → display headings (font-display)
+   Inter is loaded at runtime by the browser via CSS font-family
+   fallback chain. We do NOT use next/font/google here because
+   the Docker build environment has no outbound internet access,
+   and next/font/google fetches font files from Google's CDN at
+   build time — which fails with ECONNREFUSED inside the container.
+
+   The CSS variable --font-inter is set in globals.css using a
+   system font stack. Inter is listed first; if it is already
+   installed in the user's OS it renders pixel-perfect. All
+   Tailwind classes (font-sans, font-display) continue to work.
 ────────────────────────────────────────────────────────────── */
-const inter = Inter({
-  subsets: ["latin"],
-  variable: "--font-inter",
-  display: "swap",
-  weight: ["400", "500", "600", "700", "800", "900"],
-});
 
 export const metadata: Metadata = {
   title: "Resume Shapeshifter — AI-Powered Resume Tailoring",
@@ -40,7 +41,7 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" className={`${inter.variable} dark`}>
+    <html lang="en" className="dark">
       <body className="antialiased font-sans">
         <AppProvider>
           {/* ── Global Nav ─────────────────────────────────────────── */}

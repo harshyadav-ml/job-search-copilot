@@ -11,8 +11,8 @@ export const SeniorityLevelSchema = z.enum([
 ]);
 
 export const JobDescriptionProfileSchema = z.object({
-  jobTitle: z.string(),
-  company: z.string(),
+  jobTitle: z.string().default(""),
+  company: z.string().default(""),
   requiredSkills: z.array(z.string()).default([]),
   preferredSkills: z.array(z.string()).default([]),
   responsibilities: z.array(z.string()).default([]),
@@ -31,24 +31,24 @@ export const MatchScoreSchema = z.object({
   keywordScore: z.number().min(0).max(100),
   seniorityScore: z.number().min(0).max(100),
   criticalMissingRequirements: z.array(z.string()).default([]),
-  explanation: z.string(),
+  explanation: z.string().default(""),
 });
 
 export const ConfidenceLevelSchema = z.enum(["high", "medium", "low"]);
 
 export const RewrittenBulletSchema = z.object({
-  bullet_id: z.string().regex(BULLET_ID_REGEX),
-  original: z.string(),
-  tailored: z.string(),
-  changeReason: z.string(),
+  bullet_id: z.string().regex(BULLET_ID_REGEX).optional().default("b_0000"),
+  original: z.string().default(""),
+  tailored: z.string().default(""),
+  changeReason: z.string().default(""),
   keywordsAddressed: z.array(z.string()).default([]),
-  confidence: ConfidenceLevelSchema,
+  confidence: ConfidenceLevelSchema.default("medium"),
   riskFlag: z.string().default(""),
 });
 
 export const TailoredExperienceEntrySchema = z.object({
-  company: z.string(),
-  title: z.string(),
+  company: z.string().default(""),
+  title: z.string().default(""),
   bullets: z.array(RewrittenBulletSchema).default([]),
 });
 
@@ -67,6 +67,10 @@ export const ResumeGapSchema = z.object({
   resumeEvidence: z.string().default(""),
   suggestedAction: z.string(),
   canSafelyAdd: z.boolean(),
+});
+
+export const GapAnalysisResultSchema = z.object({
+  gaps: z.array(ResumeGapSchema).default([]),
 });
 
 export const TailorArtifactsSchema = z.object({
@@ -150,6 +154,7 @@ export type TailoredExperienceEntry = z.infer<typeof TailoredExperienceEntrySche
 export type TailoredResume = z.infer<typeof TailoredResumeSchema>;
 export type GapImportance = z.infer<typeof GapImportanceSchema>;
 export type ResumeGap = z.infer<typeof ResumeGapSchema>;
+export type GapAnalysisResult = z.infer<typeof GapAnalysisResultSchema>;
 export type TailorArtifacts = z.infer<typeof TailorArtifactsSchema>;
 export type TailorSteps = z.infer<typeof TailorStepsSchema>;
 export type TailoringRunStatus = z.infer<typeof TailoringRunStatusSchema>;

@@ -416,10 +416,12 @@
       "type": "object",
       "properties": {
         "name": {
-          "type": "string"
+          "type": "string",
+          "default": ""
         },
         "email": {
-          "type": "string"
+          "type": "string",
+          "default": ""
         },
         "phone": {
           "type": "string",
@@ -438,26 +440,26 @@
           "default": ""
         }
       },
-      "required": [
-        "name",
-        "email"
-      ],
       "additionalProperties": false
     },
     "ExperienceEntry": {
       "type": "object",
       "properties": {
         "company": {
-          "type": "string"
+          "type": "string",
+          "default": ""
         },
         "title": {
-          "type": "string"
+          "type": "string",
+          "default": ""
         },
         "startDate": {
-          "type": "string"
+          "type": "string",
+          "default": ""
         },
         "endDate": {
-          "type": "string"
+          "type": "string",
+          "default": ""
         },
         "bullets": {
           "type": "array",
@@ -467,12 +469,6 @@
           "default": []
         }
       },
-      "required": [
-        "company",
-        "title",
-        "startDate",
-        "endDate"
-      ],
       "additionalProperties": false
     },
     "ProjectEntry": {
@@ -789,10 +785,12 @@
       "type": "object",
       "properties": {
         "jobTitle": {
-          "type": "string"
+          "type": "string",
+          "default": ""
         },
         "company": {
-          "type": "string"
+          "type": "string",
+          "default": ""
         },
         "requiredSkills": {
           "type": "array",
@@ -855,10 +853,6 @@
           "default": []
         }
       },
-      "required": [
-        "jobTitle",
-        "company"
-      ],
       "additionalProperties": false
     },
     "MatchScore": {
@@ -897,7 +891,8 @@
           "default": []
         },
         "explanation": {
-          "type": "string"
+          "type": "string",
+          "default": ""
         }
       },
       "required": [
@@ -905,8 +900,7 @@
         "skillCoverageScore",
         "responsibilityAlignmentScore",
         "keywordScore",
-        "seniorityScore",
-        "explanation"
+        "seniorityScore"
       ],
       "additionalProperties": false
     },
@@ -923,16 +917,20 @@
       "properties": {
         "bullet_id": {
           "type": "string",
-          "pattern": "^b_[0-9]{4,}$"
+          "pattern": "^b_[0-9]{4,}$",
+          "default": "b_0000"
         },
         "original": {
-          "type": "string"
+          "type": "string",
+          "default": ""
         },
         "tailored": {
-          "type": "string"
+          "type": "string",
+          "default": ""
         },
         "changeReason": {
-          "type": "string"
+          "type": "string",
+          "default": ""
         },
         "keywordsAddressed": {
           "type": "array",
@@ -942,30 +940,26 @@
           "default": []
         },
         "confidence": {
-          "$ref": "#/definitions/ConfidenceLevel"
+          "$ref": "#/definitions/ConfidenceLevel",
+          "default": "medium"
         },
         "riskFlag": {
           "type": "string",
           "default": ""
         }
       },
-      "required": [
-        "bullet_id",
-        "original",
-        "tailored",
-        "changeReason",
-        "confidence"
-      ],
       "additionalProperties": false
     },
     "TailoredExperienceEntry": {
       "type": "object",
       "properties": {
         "company": {
-          "type": "string"
+          "type": "string",
+          "default": ""
         },
         "title": {
-          "type": "string"
+          "type": "string",
+          "default": ""
         },
         "bullets": {
           "type": "array",
@@ -975,10 +969,6 @@
           "default": []
         }
       },
-      "required": [
-        "company",
-        "title"
-      ],
       "additionalProperties": false
     },
     "TailoredResume": {
@@ -1795,6 +1785,10 @@
         },
         "approved_at": {
           "type": "string"
+        },
+        "dry_run": {
+          "type": "boolean",
+          "default": true
         }
       },
       "required": [

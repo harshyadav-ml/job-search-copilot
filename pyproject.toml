@@ -11,9 +11,28 @@ dependencies = [
     "uvicorn>=0.30.0",
     "datamodel-code-generator>=0.25.0",
     "pytest>=8.0.0",
-    "httpx>=0.27.0"
+    "httpx>=0.27.0",
+    "psycopg[binary]>=3.1.0"
 ]
 
 [tool.pytest.ini_options]
-testpaths = ["services", "packages/contracts/pydantic/tests"]
+pythonpath = [
+    ".",
+    "services/outreach",
+    "services/outreach/src",
+    "services/discovery",
+    "services/discovery/src",
+]
+testpaths = ["packages/contracts/pydantic/tests", "tests"]
 python_files = ["test_*.py", "*_test.py"]
+
+[tool.pyrefly]
+search_paths = [
+    ".",
+    "services/outreach/src",
+    "services/outreach",
+    "services/discovery/src",
+    "services/discovery",
+    "packages",
+]
+

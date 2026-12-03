@@ -1,0 +1,78 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+html {
+  color-scheme: light;
+}
+
+:root {
+  --font-serif: "Playfair Display", "Newsreader", Georgia, Cambria, "Times New Roman", serif;
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+
+  --background: 0 0% 100%;
+  --foreground: 0 0% 9%;
+
+  --card: 0 0% 100%;
+  --card-foreground: 0 0% 9%;
+
+  --popover: 0 0% 100%;
+  --popover-foreground: 0 0% 9%;
+
+  --primary: 142 71% 45%;
+  --primary-foreground: 0 0% 100%;
+
+  --secondary: 0 0% 96%;
+  --secondary-foreground: 0 0% 9%;
+
+  --muted: 0 0% 96%;
+  --muted-foreground: 0 0% 45%;
+
+  --accent: 142 71% 45%;
+  --accent-foreground: 0 0% 100%;
+
+  --destructive: 0 84% 60%;
+  --destructive-foreground: 0 0% 100%;
+
+  --border: 0 0% 89.8%;
+  --input: 0 0% 89.8%;
+  --ring: 142 71% 45%;
+
+  --radius: 0.75rem;
+}
+
+body {
+  background-color: #ffffff;
+  color: #111827;
+  font-family: var(--font-sans), -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  min-height: 100vh;
+}
+
+@layer utilities {
+  .neon-closer-glow {
+    color: #150305;
+    text-shadow:
+      0 0 10px rgba(255, 80, 80, 0.95),
+      0 0 30px rgba(239, 68, 68, 0.9),
+      0 0 75px rgba(220, 38, 38, 0.8),
+      0 0 130px rgba(185, 28, 28, 0.7),
+      0 0 190px rgba(153, 27, 27, 0.5);
+  }
+
+  /* Cinematic 3D block drop-shadow for "The Closer" footer text */
+  .closer-3d-shadow {
+    color: #3a0808;
+    text-shadow:
+      1px 2px 0px #4d0a0a,
+      2px 4px 0px #450909,
+      3px 6px 0px #3c0808,
+      4px 8px 0px #340707,
+      5px 10px 0px #2c0606,
+      6px 12px 0px #240505,
+      7px 14px 0px #1c0404,
+      8px 16px 0px #140303,
+      9px 18px 0px #0c0202,
+      12px 22px 30px rgba(0, 0, 0, 0.9),
+      16px 30px 50px rgba(0, 0, 0, 0.7);
+  }
+}

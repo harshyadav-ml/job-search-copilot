@@ -49,23 +49,39 @@ def _get_smtp_connection() -> smtplib.SMTP:
         raise
 
 
-def _build_message(to: str, subject: str, body: str) -> EmailMessage:
-    """Construct a MIME message ready for SMTP transmission."""
+def _build_message(
+    to: str,
+    subject: str,
+    body: str,
+    sender_name: Optional[str] = None,
+    sender_email: Optional[str] = None,
+) -> EmailMessage:
+    """Construct a MIME message ready for SMTP transmission with deliverability headers."""
     cleaned_body = clean_email_body(body)
     msg = EmailMessage(policy=policy.SMTP)
-    sender_name = (settings.SENDER_NAME or "").strip()
-    smtp_user = (settings.SMTP_USER or "").strip()
-    if sender_name:
-        msg["From"] = formataddr((sender_name, smtp_user))
+    s_name = (sender_name or settings.SENDER_NAME or "").strip()
+    s_email = (sender_email or settings.SMTP_USER or "").strip()
+    if s_name:
+        msg["From"] = formataddr((s_name, s_email))
     else:
-        msg["From"] = smtp_user
+        msg["From"] = s_email
     msg["To"] = to
     msg["Subject"] = subject
     msg["Date"] = format_datetime(datetime.now(timezone.utc))
-    sender_domain = smtp_user.rpartition("@")[2] or None
+    sender_domain = s_email.rpartition("@")[2] or None
     msg["Message-ID"] = make_msgid(domain=sender_domain)
+
+    # Deliverability Headers (Step 4.5)
+    msg["Reply-To"] = s_email
+    msg["List-Unsubscribe"] = f"<mailto:{s_email}?subject=unsubscribe>"
+    msg["List-Unsubscribe-Post"] = "List-Unsubscribe=One-Click"
+    msg["X-Mailer"] = "The Closer / Job-Search-Copilot"
+
     msg.set_content(cleaned_body, subtype="plain", charset="utf-8")
     return msg
+
+
+build_message = _build_message
 
 
 # ── Public API ────────────────────────────────────────────────────────

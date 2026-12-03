@@ -8,8 +8,15 @@ from pathlib import Path
 from typing import List, Optional
 from dotenv import load_dotenv
 
-# Load environment variables from .env file
-load_dotenv()
+# Load environment variables from .env file inside this service or repo root
+_service_env = Path(__file__).parent.parent.parent / ".env"
+_repo_env = Path(__file__).parent.parent.parent.parent.parent / ".env"
+if _service_env.exists():
+    load_dotenv(_service_env)
+elif _repo_env.exists():
+    load_dotenv(_repo_env)
+else:
+    load_dotenv()
 
 
 class Settings:
@@ -52,6 +59,13 @@ class Settings:
     TIMEOUT: int = int(os.getenv("TIMEOUT", "30"))
     BROWSER_TIMEOUT: int = int(os.getenv("BROWSER_TIMEOUT", "30"))  # Browser timeout in seconds (30s)
     
+    # Chrome / Naukri browser configuration
+    # CHROME_BIN: explicit path to the Chrome/Chromium binary.
+    # Leave blank for auto-detection (works on amd64 with google-chrome-stable).
+    # On arm64 (Apple Silicon) the Dockerfile sets this to /usr/bin/chromium via
+    # the CHROME_BIN env var in the container; override in .env for local dev.
+    CHROME_BIN: str = os.getenv("CHROME_BIN", "")
+
     # Naukri Configuration
     NAUKRI_USER_AGENT: str = os.getenv(
         "NAUKRI_USER_AGENT",

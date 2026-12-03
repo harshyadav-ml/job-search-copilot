@@ -9,8 +9,8 @@ export const CandidateSchema = z.object({
 });
 
 export const ContactInfoSchema = z.object({
-  name: z.string(),
-  email: z.string(),
+  name: z.string().default(""),
+  email: z.string().default(""),
   phone: z.string().optional().default(""),
   location: z.string().optional().default(""),
   linkedin: z.string().optional().default(""),
@@ -18,10 +18,10 @@ export const ContactInfoSchema = z.object({
 });
 
 export const ExperienceEntrySchema = z.object({
-  company: z.string(),
-  title: z.string(),
-  startDate: z.string(),
-  endDate: z.string(),
+  company: z.string().default(""),
+  title: z.string().default(""),
+  startDate: z.string().default(""),
+  endDate: z.string().default(""),
   bullets: z.array(z.string()).default([]),
 });
 

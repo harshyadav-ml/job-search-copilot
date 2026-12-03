@@ -13,6 +13,17 @@ import { ZodSchema, ZodError } from "zod";
 // ── Singleton ────────────────────────────────────────────────────────────────
 
 let _client: Groq | null = null;
+let _workingModel: string | null = null;
+const _failedModels = new Set<string>();
+
+// Only models that are ACTIVE on Groq as of Nov 2026.
+// All of llama3-8b-8192, llama3-70b-8192, mixtral-8x7b-32768, gemma2-9b-it
+// have been permanently decommissioned by Groq. Do NOT add them back.
+const FALLBACK_MODELS = [
+  "llama-3.3-70b-versatile",
+  "llama-3.1-8b-instant",
+  "llama-3.1-70b-versatile",
+];
 
 function getClient(): Groq {
   if (!_client) {
@@ -38,107 +49,143 @@ interface CallGroqOptions {
 
 // ── Main Function ────────────────────────────────────────────────────────────
 
+export type ZodLike<T> = { parse(data: unknown): T };
+
+function isModelNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const errorObj = err as Record<string, unknown>;
+  const status = errorObj.status || (errorObj.error as any)?.status;
+  if (status === 404) return true;
+  const msg = String(errorObj.message || (errorObj.error as any)?.message || "").toLowerCase();
+  return (
+    msg.includes("model_not_found") ||
+    msg.includes("does not exist") ||
+    msg.includes("do not have access to it") ||
+    msg.includes("model_decommissioned") ||
+    msg.includes("has been decommissioned") ||
+    msg.includes("not available on this api key")
+  );
+}
+
 /**
  * Call Groq with JSON mode + Zod validation.
  * Retries on parse/validation failures, injecting the error message.
+ * Automatically tries fallback models if the primary model is not accessible.
  */
 export async function callGroq<T>(
   systemPrompt: string,
   userPrompt: string,
-  schema: ZodSchema<T>,
+  schema: ZodLike<T>,
   opts: CallGroqOptions = {}
 ): Promise<T> {
+  const primaryModel =
+    _workingModel ??
+    opts.model ??
+    process.env.GROQ_MODEL ??
+    "llama-3.3-70b-versatile";
   const {
-    // openai/gpt-oss-20b: confirmed active on this Groq API key.
-    // Smaller and faster than qwen/qwen3.8-27b (20B vs 27B params).
-    // llama-3.1-8b-instant is NOT available on the free Groq tier.
-    model = "openai/gpt-oss-20b",
-    temperature = 0, // 0 = fully deterministic; same input always yields same output
-    maxRetries = 2,  // 2 attempts is enough for a fast model; 3 adds too much dead time
-    maxTokens = 2048, // JSON schemas never need 4096 tokens; 2048 shaves response time
+    temperature = 0,
+    maxRetries = 2,
+    maxTokens = 2048,
   } = opts;
 
+  const candidateModels = Array.from(
+    new Set([primaryModel, ...FALLBACK_MODELS])
+  );
 
   const client = getClient();
   let lastError: Error | null = null;
-  let currentUserPrompt = userPrompt;
 
-  for (let attempt = 1; attempt <= maxRetries; attempt++) {
-    try {
-      console.log(
-        `[Groq] Attempt ${attempt}/${maxRetries} — model=${model} temp=${temperature}`
-      );
+  for (const currentModel of candidateModels) {
+    if (_failedModels.has(currentModel)) {
+      continue; // Skip models previously confirmed unavailable
+    }
 
-      const response = await client.chat.completions.create({
-        model,
-        messages: [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: currentUserPrompt },
-        ],
-        response_format: { type: "json_object" },
-        temperature,
-        max_tokens: maxTokens,
-      });
+    let currentUserPrompt = userPrompt;
 
-      const rawContent = response.choices[0]?.message?.content ?? "";
-      console.log(
-        `[Groq] Response received (${rawContent.length} chars, attempt ${attempt})`
-      );
-
-      // Parse JSON
-      const parsed = JSON.parse(rawContent);
-
-      // Validate with Zod
-      const validated = schema.parse(parsed);
-      console.log(`[Groq] Validation passed on attempt ${attempt}`);
-      return validated;
-    } catch (err) {
-      lastError = err as Error;
-
-      if (err instanceof ZodError) {
-        // Inject validation error into next retry prompt
-        const errorSummary = err.issues
-          .map((e) => `Field "${e.path.join(".")}": ${e.message}`)
-          .join("; ");
-        console.warn(
-          `[Groq] Zod validation failed (attempt ${attempt}): ${errorSummary}`
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      try {
+        console.log(
+          `[Groq] Attempt ${attempt}/${maxRetries} — model=${currentModel} temp=${temperature}`
         );
-        currentUserPrompt =
-          userPrompt +
-          `\n\n[CORRECTION NEEDED — attempt ${attempt} produced invalid JSON: ${errorSummary}. Fix the output to match the required schema exactly.]`;
-      } else if (err instanceof SyntaxError) {
-        console.warn(
-          `[Groq] JSON parse failed (attempt ${attempt}): ${err.message}`
-        );
-        currentUserPrompt =
-          userPrompt +
-          `\n\n[CORRECTION NEEDED — attempt ${attempt} produced invalid JSON (parse error). Output ONLY valid JSON with no commentary.]`;
-      } else if (isRateLimitError(err)) {
-        const retryAfter = extractRetryAfter(err);
-        console.warn(
-          `[Groq] Rate limited (429). Waiting ${retryAfter}s before retry.`
-        );
-        await sleep(retryAfter * 1000);
-        continue; // Don't modify the prompt for rate limits
-      } else {
-        console.error(
-          `[Groq] Unexpected error (attempt ${attempt}):`,
-          (err as Error).message
-        );
-      }
 
-      // Short backoff — on a fast model (8b-instant) we want to retry quickly.
-      // 2^attempt * 500ms → 1s, 2s instead of the old 2s, 4s.
-      if (attempt < maxRetries) {
-        const wait = Math.pow(2, attempt) * 500; // 1s, 2s
-        console.log(`[Groq] Retrying in ${wait / 1000}s...`);
-        await sleep(wait);
+        const response = await client.chat.completions.create({
+          model: currentModel,
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: currentUserPrompt },
+          ],
+          response_format: { type: "json_object" },
+          temperature,
+          max_tokens: maxTokens,
+        });
+
+        const rawContent = response.choices[0]?.message?.content ?? "";
+        console.log(
+          `[Groq] Response received (${rawContent.length} chars, model=${currentModel}, attempt ${attempt})`
+        );
+
+        // Parse JSON
+        const parsed = JSON.parse(rawContent);
+
+        // Validate with Zod
+        const validated = schema.parse(parsed);
+        console.log(`[Groq] Validation passed on attempt ${attempt} with model ${currentModel}`);
+        _workingModel = currentModel;
+        return validated;
+      } catch (err) {
+        lastError = err as Error;
+
+        if (isModelNotFoundError(err)) {
+          _failedModels.add(currentModel);
+          const detail = (err as any)?.message || "";
+          console.warn(
+            `[Groq] Model ${currentModel} not available on this API key (${detail}). Trying next fallback model...`
+          );
+          break; // Break inner retry loop; immediately try next candidate model
+        }
+
+        if (err instanceof ZodError) {
+          const errorSummary = err.issues
+            .map((e) => `Field "${e.path.join(".")}": ${e.message}`)
+            .join("; ");
+          console.warn(
+            `[Groq] Zod validation failed (attempt ${attempt}): ${errorSummary}`
+          );
+          currentUserPrompt =
+            userPrompt +
+            `\n\n[CORRECTION NEEDED — attempt ${attempt} produced invalid JSON: ${errorSummary}. Fix the output to match the required schema exactly.]`;
+        } else if (err instanceof SyntaxError) {
+          console.warn(
+            `[Groq] JSON parse failed (attempt ${attempt}): ${err.message}`
+          );
+          currentUserPrompt =
+            userPrompt +
+            `\n\n[CORRECTION NEEDED — attempt ${attempt} produced invalid JSON (parse error). Output ONLY valid JSON with no commentary.]`;
+        } else if (isRateLimitError(err)) {
+          const retryAfter = extractRetryAfter(err);
+          console.warn(
+            `[Groq] Rate limited (429). Waiting ${retryAfter}s before retry.`
+          );
+          await sleep(retryAfter * 1000);
+          continue;
+        } else {
+          console.error(
+            `[Groq] Error on attempt ${attempt} (${currentModel}):`,
+            (err as Error).message
+          );
+        }
+
+        if (attempt < maxRetries) {
+          const wait = Math.pow(2, attempt) * 500;
+          await sleep(wait);
+        }
       }
     }
   }
 
   throw new Error(
-    `[Groq] Failed after ${maxRetries} attempts: ${lastError?.message ?? "unknown error"}`
+    `[Groq] Failed across all candidate models: ${lastError?.message ?? "unknown error"}`
   );
 }
 

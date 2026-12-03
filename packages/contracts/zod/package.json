@@ -5,6 +5,13 @@
   "description": "Authoritative Zod schemas and ID helpers for Job Search Copilot",
   "main": "dist/src/index.js",
   "types": "dist/src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "import": "./dist/src/index.js",
+      "default": "./dist/src/index.js"
+    }
+  },
   "scripts": {
     "build": "npm run jsonschema && npm run pydantic && tsc",
     "jsonschema": "tsx src/export-json-schemas.ts",

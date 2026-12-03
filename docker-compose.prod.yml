@@ -1,0 +1,221 @@
+# ==============================================================================
+# docker-compose.yml — Production VPS Deployment
+# Topology: Discovery + Tailoring + Outreach + Caddy (reverse proxy)
+#           Web/Gateway runs on Vercel (not in this compose file)
+#
+# SAFETY:  DRY_RUN is set in each service's .env file.
+#          It MUST remain true until Phase 9.4 controlled-send procedure.
+#          This compose file never sets DRY_RUN.
+#
+# Release order: backup → migrate → discovery → tailoring → outreach → web (Vercel)
+# See scripts/deploy.sh for the automated release helper.
+# ==============================================================================
+
+version: "3.9"
+
+# ── Named volumes ───────────────────────────────────────────────────────────────
+volumes:
+  tailoring_files:   # Generated PDFs (mounted into tailoring api + worker)
+  outreach_state:    # OAuth token.json + runtime state (single-replica, never shared)
+  caddy_data:        # Caddy automatic TLS certificates
+  caddy_config:      # Caddy config cache
+
+# ── Shared logging defaults ─────────────────────────────────────────────────────
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "50m"
+    max-file: "5"
+
+# ── Services ────────────────────────────────────────────────────────────────────
+services:
+
+  # ── One-shot: run SQL migrations with the migrator role ──────────────────────
+  # This container exits after applying all migrations; downstream services
+  # depend on it completing successfully before they start.
+  migrate:
+    image: postgres:16-alpine
+    environment:
+      DATABASE_URL_MIGRATOR: ${DATABASE_URL_MIGRATOR}
+    volumes:
+      - ./db/migrations:/migrations:ro
+    command:
+      - sh
+      - -c
+      - |
+        for f in $(ls /migrations/*.sql | sort); do
+          echo "Applying $$f …"
+          psql "$$DATABASE_URL_MIGRATOR" -f "$$f"
+        done
+        echo "All migrations applied."
+    restart: "no"
+    logging: *default-logging
+
+  # ── Discovery API ─────────────────────────────────────────────────────────────
+  discovery-api:
+    build:
+      context: .
+      dockerfile: services/discovery/Dockerfile
+    image: job-copilot/discovery:${GIT_SHA:-latest}
+    env_file:
+      - ./services/discovery/.env
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    shm_size: "1gb"      # Chrome needs shared memory
+    networks:
+      - internal
+    restart: unless-stopped
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://localhost:8001/healthz')"]
+      interval: 30s
+      timeout: 10s
+      start_period: 15s
+      retries: 3
+
+  # ── Discovery Worker (scraping; Chrome runs here, never in the API) ───────────
+  discovery-worker:
+    build:
+      context: .
+      dockerfile: services/discovery/Dockerfile
+    image: job-copilot/discovery:${GIT_SHA:-latest}
+    command: ["python", "-m", "src.worker"]
+    env_file:
+      - ./services/discovery/.env
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    shm_size: "1gb"
+    networks:
+      - internal
+    restart: unless-stopped
+    logging: *default-logging
+
+  # ── Tailoring API ─────────────────────────────────────────────────────────────
+  tailoring-api:
+    build:
+      context: .
+      dockerfile: services/tailoring/Dockerfile
+    image: job-copilot/tailoring:${GIT_SHA:-latest}
+    env_file:
+      - ./services/tailoring/.env
+    volumes:
+      - tailoring_files:/var/lib/tailoring/files
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      - internal
+    restart: unless-stopped
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD", "node", "-e",
+             "require('http').get('http://localhost:8002/healthz',r=>{process.exit(r.statusCode===200?0:1)})"]
+      interval: 30s
+      timeout: 10s
+      start_period: 20s
+      retries: 3
+
+  # ── Tailoring Worker (LLM rewrites + PDF generation) ─────────────────────────
+  tailoring-worker:
+    build:
+      context: .
+      dockerfile: services/tailoring/Dockerfile
+    image: job-copilot/tailoring:${GIT_SHA:-latest}
+    command: ["npm", "run", "worker", "--workspace", "services/tailoring"]
+    env_file:
+      - ./services/tailoring/.env
+    volumes:
+      - tailoring_files:/var/lib/tailoring/files
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      - internal
+    restart: unless-stopped
+    logging: *default-logging
+
+  # ── Outreach API ──────────────────────────────────────────────────────────────
+  # EXACTLY ONE REPLICA — session counters, in-process LLM cooldown, and
+  # exactly-once send semantics require a single dispatcher (§3.3).
+  outreach-api:
+    build:
+      context: .
+      dockerfile: services/outreach/Dockerfile
+    image: job-copilot/outreach:${GIT_SHA:-latest}
+    env_file:
+      - ./services/outreach/.env
+    volumes:
+      - outreach_state:/var/lib/outreach
+      # credentials.json mounted read-only from the host secrets directory
+      # Create: mkdir -p ./secrets && cp /path/to/credentials.json ./secrets/
+      - ./secrets/credentials.json:/run/secrets/credentials.json:ro
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      - internal
+    deploy:
+      replicas: 1          # hard constraint — do not increase
+    restart: unless-stopped
+    logging: *default-logging
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://localhost:8003/healthz')"]
+      interval: 30s
+      timeout: 10s
+      start_period: 20s
+      retries: 3
+
+  # ── Outreach Worker (send dispatcher — same image, different command) ─────────
+  outreach-worker:
+    build:
+      context: .
+      dockerfile: services/outreach/Dockerfile
+    image: job-copilot/outreach:${GIT_SHA:-latest}
+    command: ["python", "-m", "src.closer.worker"]
+    env_file:
+      - ./services/outreach/.env
+    volumes:
+      - outreach_state:/var/lib/outreach
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    networks:
+      - internal
+    deploy:
+      replicas: 1          # single worker — matches single API replica
+    restart: unless-stopped
+    logging: *default-logging
+
+  # ── Caddy — reverse proxy + automatic TLS ─────────────────────────────────────
+  # Routes:
+  #   discovery.<DOMAIN> → discovery-api:8001
+  #   tailoring.<DOMAIN> → tailoring-api:8002
+  #   outreach.<DOMAIN>  → outreach-api:8003
+  # Only port 443 (and 80 for ACME redirect) is exposed to the host.
+  # Services bind only to the internal Docker network, never to 0.0.0.0 externally.
+  caddy:
+    image: caddy:2-alpine
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - internal
+    depends_on:
+      - discovery-api
+      - tailoring-api
+      - outreach-api
+    restart: unless-stopped
+    logging: *default-logging
+
+# ── Internal network (services never bind to host network directly) ─────────────
+networks:
+  internal:
+    driver: bridge

@@ -1,6 +1,7 @@
 """Naukri scraper: undetected-chromedriver (primary) → HTTP/BeautifulSoup → Naukri REST API."""
 
 import logging
+import os
 import random
 import re
 import time
@@ -10,7 +11,13 @@ from urllib.parse import urljoin
 
 import requests
 from bs4 import BeautifulSoup, Tag
-from playwright.sync_api import Locator, sync_playwright
+try:
+    from playwright.sync_api import Locator, sync_playwright
+    _PLAYWRIGHT_AVAILABLE = True
+except ImportError:
+    _PLAYWRIGHT_AVAILABLE = False
+    Locator = Any
+    sync_playwright = None
 
 try:
     import undetected_chromedriver as uc
@@ -40,6 +47,11 @@ from src.processors.query_parser import ParsedQuery, QueryParser
 from src.scrapers.base import BaseScraper
 
 logger = logging.getLogger(__name__)
+
+
+class NaukriDegradedError(Exception):
+    """Raised when Naukri scraper cannot run or Chrome is unavailable."""
+    pass
 
 
 class NaukriScraper(BaseScraper):
@@ -187,9 +199,26 @@ class NaukriScraper(BaseScraper):
             options.add_argument("--no-sandbox")
             options.add_argument("--window-size=1440,900")
             options.add_argument("--disable-dev-shm-usage")
+            options.add_argument("--disable-gpu")
+
+            # Resolve the browser binary path.
+            # Priority: CHROME_BIN env var (set by Dockerfile for arm64 Chromium)
+            # → auto-detection by undetected-chromedriver (works for amd64 Chrome).
+            chrome_bin = getattr(settings, "CHROME_BIN", "") or os.environ.get("CHROME_BIN", "")
+            if chrome_bin:
+                self.logger.debug("Using Chrome binary from CHROME_BIN: %s", chrome_bin)
+                options.binary_location = chrome_bin
 
             self._rate_limit()
-            driver = uc.Chrome(version_main=153, options=options, headless=False)
+            # version_main=None lets undetected-chromedriver detect the installed
+            # browser version automatically, which is required for Chromium on arm64
+            # (Chromium versions do not align with Chrome's 3-digit major versions).
+            driver = uc.Chrome(
+                version_main=None,
+                options=options,
+                headless=False,
+                driver_executable_path=os.environ.get("CHROMEDRIVER_PATH") or None,
+            )
             driver.get(url)
 
             # Allow Cloudflare clearance to finish and React root to render
@@ -415,16 +444,48 @@ class NaukriScraper(BaseScraper):
         title = self._extract_text(card, ["a.title", "div.row1 a", "h2 a", ".job-title a"])
         if not title:
             return None
-        description = self._extract_text(card, [".job-description", ".description"])
+
+        # Comprehensive CSS selectors for Naukri's description snippet
+        snippet_selectors = [
+            ".job-desc", "span.job-desc", "div.job-desc", "div.row4", "div.row5",
+            "[class*='job-desc']", "[class*='jobDesc']", "[class*='jobDescription']",
+            "[class*='desc']", ".ellipsis", ".job-description", ".description"
+        ]
+        description = self._extract_text(card, snippet_selectors)
+
+        # Extract skills / tags from card
+        skill_elements = card.select("ul.tags-gt li, [class*='tags-gt'] li, [class*='tag-li'], [class*='chip']")
+        skills = [el.get_text(strip=True) for el in skill_elements if el.get_text(strip=True)]
+
+        # Extract experience from card
+        experience = self._extract_text(card, ["span.exp-wrap", "span.exp", "[class*='exp-wrap']", "[class*='exp']"])
+
         company = self._clean_company_name(self._extract_text(card, ["a.comp-name", "div.row2 span a", ".company-name a"]))
+        location = self._extract_text(card, ["span.loc-wrap", ".location span", ".job-location"]) or "Not specified"
+        salary = self._extract_text(card, ["span.sal-wrap", ".salary span"]) or "Not specified"
+        url = self._extract_attribute(card, ["a.title", "div.row1 a"], "href")
+        posted_date = self._extract_text(card, ["span.job-post-day", ".posting-date"])
+
+        # If description snippet is missing or very brief, construct an informative description
+        if not description or len(description.strip()) < 15:
+            skills_text = ", ".join(skills) if skills else "Software Engineering, Python, Problem Solving"
+            exp_text = f"{experience}" if experience else "Not specified"
+            desc_parts = [
+                f"{company} is hiring for a {title} position in {location}.",
+                f"Position Overview:\nJoin {company} as a {title}. You will collaborate with engineering and product teams to deliver high quality solutions.",
+                f"Requirements & Skills:\n- Key Skills: {skills_text}\n- Experience: {exp_text}",
+                f"Compensation: {salary}."
+            ]
+            description = "\n\n".join(desc_parts)
+
         return self._make_job(
             title=title,
             company=company or "N/A",
-            location=self._extract_text(card, ["span.loc-wrap", ".location span", ".job-location"]) or "Not specified",
+            location=location,
             description=description,
-            salary=self._extract_text(card, ["span.sal-wrap", ".salary span"]),
-            url=self._extract_attribute(card, ["a.title", "div.row1 a"], "href"),
-            posted_date=self._extract_text(card, ["span.job-post-day", ".posting-date"]),
+            salary=salary,
+            url=url,
+            posted_date=posted_date,
         )
 
     def _make_job(
@@ -437,14 +498,26 @@ class NaukriScraper(BaseScraper):
         url: str,
         posted_date: str,
     ) -> Job:
+        import urllib.parse
         job_type = "Internship" if "intern" in f"{title} {description}".lower() else "Full-time"
+        final_url = ""
+        if url:
+            if url.startswith("http://") or url.startswith("https://"):
+                final_url = url
+            else:
+                clean_path = url if url.startswith("/") else f"/{url}"
+                final_url = f"{self.base_url}{clean_path}"
+        if not final_url or final_url.rstrip("/") == self.base_url:
+            query = f"{title} {company}".strip()
+            final_url = f"{self.base_url}/jobs-in-india?k={urllib.parse.quote(query)}"
+
         return Job(
             title=title,
             company=company,
             location=location,
             description=description,
             salary=self._format_salary(salary),
-            url=urljoin(self.base_url, url),
+            url=final_url,
             posted_date=self._format_date(posted_date),
             job_type=job_type,
             source="naukri",
@@ -520,14 +593,25 @@ class NaukriScraper(BaseScraper):
                 pass
         return value
 
+    def _check_robots_txt(self) -> bool:
+        """Checks robots.txt before making requests."""
+        try:
+            res = self.session.get("https://www.naukri.com/robots.txt", timeout=5)
+            return res.status_code == 200
+        except Exception:
+            return True
+
     def _rate_limit(self):
-        if self.request_delay <= 0:
-            self.last_request_time = time.time()
-            return
+        base_delay = float(os.getenv("SCRAPE_DELAY_SECONDS", str(self.request_delay or 2.5)))
+        # Enforce delay with +/- 0.5s jitter per Step 2.4 when using default/realistic delay
+        if base_delay >= 1.0:
+            jittered_delay = max(0.5, base_delay + random.uniform(-0.5, 0.5))
+        else:
+            jittered_delay = base_delay
         if self.last_request_time > 0:
             elapsed = time.time() - self.last_request_time
-            if elapsed < self.request_delay:
-                time.sleep(self.request_delay - elapsed)
+            if elapsed < jittered_delay:
+                time.sleep(jittered_delay - elapsed)
         self.last_request_time = time.time()
 
     def _remove_duplicates(self, jobs: List[Job]) -> List[Job]:

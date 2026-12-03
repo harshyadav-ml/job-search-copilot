@@ -1,11 +1,13 @@
 """
+services/discovery/src/main.py
+
 Main entry point for the Job Agent application.
-Orchestrates all scrapers and coordinates data flow.
+Calls run_search from src.pipeline and writes the CSV export.
+Implements Step 2.1 of Phase 2.
 """
 
-import logging
 import argparse
-from typing import List, Dict, Any
+import logging
 import sys
 from pathlib import Path
 
@@ -13,93 +15,56 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from src.config import settings, setup_logging, get_logger
-from src.scrapers import NaukriScraper, RemoteOKScraper, WellfoundScraper
-from src.processors import DataNormalizer, Deduplicator, QueryParser
-from src.storage import CSVWriter
+from src.pipeline import run_search
 
 
 def main():
-    """Main function to run the job agent."""
+    """Main CLI function to run the job agent search."""
     argument_parser = argparse.ArgumentParser(description="Scrape jobs from configured platforms")
     argument_parser.add_argument(
-        '-q', '--query',
-        help='Natural-language job query, for example: find product manager roles in bangalore',
+        "-q", "--query",
+        help="Natural-language job query, for example: find product manager roles in bangalore",
+    )
+    argument_parser.add_argument(
+        "--sources",
+        nargs="+",
+        default=None,
+        help="Sources to scrape (naukri, remoteok, wellfound)",
+    )
+    argument_parser.add_argument(
+        "--limit",
+        type=int,
+        default=25,
+        help="Maximum jobs per source",
     )
     args = argument_parser.parse_args()
 
     # Set up logging
     setup_logging()
     logger = get_logger(__name__)
-    
-    logger.info("Starting Job Agent")
 
-    query_keywords = settings.SEARCH_KEYWORDS
-    query_locations = settings.LOCATIONS
-    if args.query:
-        parsed_query = QueryParser().parse(args.query)
-        query_keywords = [parsed_query.keywords] if parsed_query.keywords else settings.SEARCH_KEYWORDS
-        query_locations = parsed_query.locations or settings.LOCATIONS
-        logger.info(f"Extracted keyword: {parsed_query.keywords}")
-        logger.info(f"Extracted location: {', '.join(parsed_query.locations)}")
-    
-    # Validate configuration
-    if not settings.validate():
-        logger.error("Configuration validation failed")
-        return
-    
-    # Initialize components
-    naukri_scraper = NaukriScraper()
-    remoteok_scraper = RemoteOKScraper()
-    wellfound_scraper = WellfoundScraper()
-    
-    normalizer = DataNormalizer()
-    deduplicator = Deduplicator()
-    csv_writer = CSVWriter()
-    
-    # Scrape jobs from all platforms without letting one failed scraper stop the run.
-    all_jobs = []
-    scrapers = [
-        ("Naukri", naukri_scraper, query_keywords, query_locations),
-        ("RemoteOK", remoteok_scraper, query_keywords, query_locations),
-        ("Wellfound", wellfound_scraper, query_keywords, query_locations),
-    ]
+    logger.info("Starting Job Agent CLI")
 
-    for scraper_name, scraper, keywords, locations in scrapers:
-        try:
-            logger.info(f"Scraping jobs from {scraper_name}...")
-            jobs = scraper.scrape_jobs(keywords=keywords, locations=locations)
-            all_jobs.extend(jobs)
-        except Exception as exc:
-            logger.exception(f"Error during {scraper_name} scraping: {exc}")
-            continue
-    
-    logger.info(f"Total jobs scraped: {len(all_jobs)}")
-    
-    if not all_jobs:
-        logger.warning("No jobs found")
-        return
-    
-    # Convert to dictionaries for processing
-    jobs_dicts = [job.to_dict() for job in all_jobs]
-    
-    # Normalize data
-    logger.info("Normalizing job data...")
-    normalized_jobs = normalizer.normalize_jobs(jobs_dicts)
-    
-    # Deduplicate
-    logger.info("Deduplicating jobs...")
-    unique_jobs = deduplicator.deduplicate_jobs(normalized_jobs)
-    
-    # Write to CSV
-    logger.info("Writing jobs to CSV...")
-    csv_path = csv_writer.write_jobs(
-        unique_jobs,
-        keywords=query_keywords if args.query else None,
-        locations=query_locations if args.query else None,
-        query=args.query,
+    query = args.query
+    if not query:
+        # Fallback to configured search keywords
+        keywords = settings.SEARCH_KEYWORDS or ["developer"]
+        locations = settings.LOCATIONS or ["remote"]
+        query = f"find {' '.join(keywords)} jobs in {' '.join(locations)}"
+
+    outcome = run_search(
+        query=query,
+        sources=args.sources,
+        limit=args.limit,
     )
-    
-    logger.info(f"Job Agent completed successfully. Jobs saved to: {csv_path}")
+
+    logger.info("Found %d unique jobs.", len(outcome.jobs))
+    if outcome.export_csv:
+        logger.info("Jobs saved to CSV: %s", outcome.export_csv)
+    for source, status_info in outcome.source_status.items():
+        logger.info("Source [%s]: status=%s, count=%d, error=%s", source, status_info["status"], status_info["count"], status_info.get("error"))
+
+    return outcome
 
 
 if __name__ == "__main__":

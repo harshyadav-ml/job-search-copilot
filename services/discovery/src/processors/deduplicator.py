@@ -1,112 +1,170 @@
 """
-Deduplicator for removing duplicate job listings across platforms.
+services/discovery/src/processors/deduplicator.py
+
+Deduplicator for removing duplicate job listings and merging cross-platform sources.
+Implements Step 2.2 of Phase 2.
+
+Features:
+- Mint canonical job_id using packages.contracts.pydantic.id.mint_job_id.
+- Cross-platform deduplication based on canonical job_id and normalized title/company.
+- When duplicates are merged, keep the highest quality record and populate also_found_on.
 """
 
-import logging
-from typing import List, Dict, Any, Set
-import hashlib
+from __future__ import annotations
 
+import logging
+import re
+from typing import Any, Dict, List, Optional, Set
+
+from packages.contracts.pydantic.id import mint_job_id
 from ..config import get_logger
 
 logger = get_logger(__name__)
 
 
+def _compute_record_quality(job: Dict[str, Any]) -> int:
+    """Computes a quality score to select the best record when merging cross-platform duplicates."""
+    score = 0
+    desc = job.get("description") or ""
+    score += min(len(desc) // 100, 15)  # Longer description up to 15 pts
+
+    if job.get("apply_url") and job.get("apply_url") != job.get("url"):
+        score += 5
+    if job.get("listing_contacts"):
+        score += 5
+    if job.get("tags"):
+        score += min(len(job.get("tags")), 5)
+    if job.get("salary") and job.get("salary") != "Not specified":
+        score += 3
+    if job.get("posted_date"):
+        score += 2
+
+    return score
+
+
 class Deduplicator:
-    """Removes duplicate job listings from aggregated data."""
-    
+    """Removes duplicate job listings from aggregated data and populates canonical fields."""
+
     def __init__(self):
         """Initialize the deduplicator."""
         self.logger = get_logger(__name__)
         self.seen_job_ids: Set[str] = set()
-    
+
+    def mint_id_for_job(self, job: Dict[str, Any]) -> str:
+        """Mints canonical job_id for a job dictionary."""
+        url = job.get("url") or job.get("apply_url")
+        fallback = {
+            "company": job.get("company", ""),
+            "title": job.get("title", ""),
+            "source": job.get("source", ""),
+        }
+        return mint_job_id(
+            url=url,
+            company=fallback["company"],
+            title=fallback["title"],
+            source=fallback["source"],
+            fallback=fallback,
+        )
+
+    def _fuzzy_signature(self, job: Dict[str, Any]) -> str:
+        """Normalized title and company signature for matching across sources."""
+        title = re.sub(r"[^a-z0-9]+", "", (job.get("title") or "").lower())
+        company = re.sub(r"[^a-z0-9]+", "", (job.get("company") or "").lower())
+        return f"{company}|{title}"
+
     def deduplicate_jobs(self, jobs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """
-        Remove duplicate jobs from the list.
-        
-        Args:
-            jobs: List of job dictionaries
-        
-        Returns:
-            List of deduplicated job dictionaries
+        Deduplicates jobs, merging duplicates across platforms.
+        Sets job_id and also_found_on on each returned record.
         """
         self.logger.info(f"Deduplicating {len(jobs)} jobs")
-        
-        unique_jobs = []
-        duplicates_count = 0
-        
+
+        # Map by canonical job_id and by fuzzy signature
+        by_id: Dict[str, Dict[str, Any]] = {}
+        by_sig: Dict[str, str] = {}  # signature -> canonical job_id
+
         for job in jobs:
-            job_id = self._generate_job_id(job)
-            
-            if job_id not in self.seen_job_ids:
-                self.seen_job_ids.add(job_id)
-                unique_jobs.append(job)
+            job_copy = dict(job)
+
+            # Ensure job_id exists
+            if not job_copy.get("job_id"):
+                job_copy["job_id"] = self.mint_id_for_job(job_copy)
+
+            jid = job_copy["job_id"]
+            sig = self._fuzzy_signature(job_copy)
+
+            # Check if we have seen this job either by id or by fuzzy signature
+            existing_id = None
+            if jid in by_id:
+                existing_id = jid
+            elif sig and sig in by_sig:
+                existing_id = by_sig[sig]
+
+            if existing_id is None:
+                # New unique job
+                job_copy.setdefault("also_found_on", [])
+                by_id[jid] = job_copy
+                if sig:
+                    by_sig[sig] = jid
+                self.seen_job_ids.add(jid)
             else:
-                duplicates_count += 1
-                self.logger.debug(f"Duplicate job found: {job.get('title')} at {job.get('company')}")
-        
+                # Merge duplicate with existing record
+                existing = by_id[existing_id]
+                new_source = job_copy.get("source")
+                existing_source = existing.get("source")
+
+                existing_also = set(existing.get("also_found_on") or [])
+                new_also = set(job_copy.get("also_found_on") or [])
+
+                # Compare record quality
+                existing_quality = _compute_record_quality(existing)
+                new_quality = _compute_record_quality(job_copy)
+
+                if new_quality > existing_quality:
+                    # Upgrade to higher quality record but keep stable existing_id if already established
+                    merged = dict(job_copy)
+                    merged["job_id"] = existing_id
+                    if existing_source and existing_source != merged.get("source"):
+                        existing_also.add(existing_source)
+                    merged["also_found_on"] = sorted(list(existing_also.union(new_also) - {merged.get("source")}))
+
+                    # Merge contacts and tags
+                    existing_contacts = {c.get("value"): c for c in (existing.get("listing_contacts") or [])}
+                    for c in (job_copy.get("listing_contacts") or []):
+                        if c.get("value") not in existing_contacts:
+                            existing_contacts[c.get("value")] = c
+                    merged["listing_contacts"] = list(existing_contacts.values())
+
+                    merged_tags = sorted(list(set(existing.get("tags") or []).union(set(job_copy.get("tags") or []))))
+                    merged["tags"] = merged_tags
+
+                    by_id[existing_id] = merged
+                else:
+                    # Keep existing record and append new source
+                    if new_source and new_source != existing_source:
+                        existing_also.add(new_source)
+                    existing_also.update(new_also)
+                    existing["also_found_on"] = sorted(list(existing_also - {existing_source}))
+
+                    # Merge any additional contacts
+                    existing_contacts = {c.get("value"): c for c in (existing.get("listing_contacts") or [])}
+                    for c in (job_copy.get("listing_contacts") or []):
+                        if c.get("value") not in existing_contacts:
+                            existing_contacts[c.get("value")] = c
+                    existing["listing_contacts"] = list(existing_contacts.values())
+
+                    # Merge tags
+                    existing["tags"] = sorted(list(set(existing.get("tags") or []).union(set(job_copy.get("tags") or []))))
+
+        unique_jobs = list(by_id.values())
+        duplicates_count = len(jobs) - len(unique_jobs)
         self.logger.info(f"Removed {duplicates_count} duplicates, {len(unique_jobs)} unique jobs remain")
         return unique_jobs
-    
-    def _generate_job_id(self, job: Dict[str, Any]) -> str:
-        """
-        Generate a unique identifier for a job.
-        
-        Uses a combination of title, company, and location to identify duplicates.
-        
-        Args:
-            job: Job dictionary
-        
-        Returns:
-            Unique job identifier hash
-        """
-        # Create a string that represents the unique aspects of a job
-        job_signature = f"{job.get('title', '').lower()}|{job.get('company', '').lower()}|{job.get('location', '').lower()}"
-        
-        # Generate hash
-        return hashlib.md5(job_signature.encode()).hexdigest()
-    
-    def fuzzy_deduplicate(self, jobs: List[Dict[str, Any]], similarity_threshold: float = 0.8) -> List[Dict[str, Any]]:
-        """
-        Perform fuzzy deduplication for similar but not identical jobs.
-        
-        Args:
-            jobs: List of job dictionaries
-            similarity_threshold: Threshold for considering jobs as similar (0-1)
-        
-        Returns:
-            List of deduplicated job dictionaries
-        """
-        self.logger.info(f"Performing fuzzy deduplication on {len(jobs)} jobs")
-        
-        # TODO: Implement fuzzy matching logic
-        # This could use libraries like:
-        # - difflib for string similarity
-        # - fuzzywuzzy for fuzzy string matching
-        # - scikit-learn for more advanced similarity
-        
-        # For now, return jobs as-is
-        return jobs
-    
-    def cross_platform_deduplicate(self, jobs_by_platform: Dict[str, List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
-        """
-        Deduplicate jobs across multiple platforms.
-        
-        Args:
-            jobs_by_platform: Dictionary mapping platform names to job lists
-        
-        Returns:
-            List of deduplicated jobs from all platforms
-        """
-        self.logger.info(f"Cross-platform deduplication for {len(jobs_by_platform)} platforms")
-        
-        all_jobs = []
-        for platform, jobs in jobs_by_platform.items():
-            self.logger.info(f"Processing {len(jobs)} jobs from {platform}")
-            all_jobs.extend(jobs)
-        
-        return self.deduplicate_jobs(all_jobs)
-    
+
     def reset(self):
         """Reset the seen job IDs."""
         self.seen_job_ids.clear()
         self.logger.info("Deduplicator reset")
+
+
+__all__ = ["Deduplicator"]

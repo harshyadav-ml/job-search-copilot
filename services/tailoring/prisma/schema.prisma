@@ -1,22 +1,18 @@
-// This is your Prisma schema file,
-// learn more about it in the docs: https://pris.ly/d/prisma-schema
+// services/tailoring/prisma/schema.prisma
+// Unified Job Search & Outreach Pipeline — Tailoring Service Prisma Schema
 
 generator client {
   provider      = "prisma-client"
   output        = "../lib/generated/prisma"
-  // native               = local macOS binary (dev)
-  // linux-musl-openssl   = Vercel / Lambda / most Linux CI runtimes
   binaryTargets = ["native", "linux-musl-openssl-3.0.x"]
 }
 
-// NOTE (Prisma 7): datasource.url is no longer supported in schema.prisma.
-// Connection URLs for Migrate are configured in prisma.config.ts.
-// The PrismaClient receives its connection via the driver adapter in lib/db.ts.
 datasource db {
-  provider = "sqlite"
+  provider = "postgresql"
 }
 
-// Stores a complete tailoring run as JSON blob (fast, flexible)
+// ── Legacy Models (preserved for Shapeshifter backwards compatibility) ──────────
+
 model TailoringRunRecord {
   id            String   @id @default(cuid())
   createdAt     DateTime @default(now())
@@ -27,9 +23,10 @@ model TailoringRunRecord {
   runJson       String   // full TailoringRun serialized as JSON
 
   exports       ExportedDocumentRecord[]
+
+  @@map("legacy_tailoring_runs")
 }
 
-// Tracks exported PDFs
 model ExportedDocumentRecord {
   id        String   @id @default(cuid())
   createdAt DateTime @default(now())
@@ -38,4 +35,220 @@ model ExportedDocumentRecord {
   filename  String
 
   run       TailoringRunRecord @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@map("legacy_exported_documents")
+}
+
+// ── Unified Architecture Models (aligned with db/migrations/001_init.sql) ──────
+
+model SchemaVersion {
+  version   Int      @id
+  name      String
+  appliedAt DateTime @default(now()) @map("applied_at")
+
+  @@map("schema_version")
+}
+
+model Search {
+  searchId     String   @id @map("search_id")
+  query        String
+  parsedQuery  Json?    @map("parsed_query")
+  sourceStatus Json?    @map("source_status")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  jobs         Job[]
+
+  @@map("searches")
+}
+
+model Job {
+  jobId                  String   @id @map("job_id")
+  searchId               String?  @map("search_id")
+  title                  String
+  company                String
+  location               String
+  description            String
+  descriptionHtmlRemoved Boolean  @default(true) @map("description_html_removed")
+  salary                 String   @default("Not specified")
+  url                    String
+  applyUrl               String?  @map("apply_url")
+  postedDate             String?  @map("posted_date")
+  jobType                String   @default("unknown") @map("job_type")
+  tags                   Json     @default("[]")
+  source                 String
+  alsoFoundOn            Json     @default("[]") @map("also_found_on")
+  listingContacts        Json     @default("[]") @map("listing_contacts")
+  scrapedAt              DateTime @default(now()) @map("scraped_at")
+
+  search                 Search?  @relation(fields: [searchId], references: [searchId])
+  tailoringRuns          TailoringRun[]
+  outreachDrafts         OutreachDraft[]
+  pipelineJob            PipelineJob?
+
+  @@map("jobs")
+}
+
+model CandidateProfile {
+  profileId       String   @id @map("profile_id")
+  candidate       Json
+  resumeRaw       String   @map("resume_raw")
+  resumeFormat    String   @default("text") @map("resume_format")
+  resumeProfile   Json?    @map("resume_profile")
+  targetRoles     Json     @default("[]") @map("target_roles")
+  targetLocations Json     @default("[]") @map("target_locations")
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @default(now()) @map("updated_at")
+
+  tailoringRuns   TailoringRun[]
+  pipelineJobs    PipelineJob[]
+
+  @@map("candidate_profiles")
+}
+
+model TailoringRun {
+  runId          String   @id @map("run_id")
+  jobId          String   @map("job_id")
+  profileId      String   @map("profile_id")
+  status         String
+  steps          Json?
+  jdProfile      Json?    @map("jd_profile")
+  originalScore  Json?    @map("original_score")
+  tailoredResume Json?    @map("tailored_resume")
+  tailoredScore  Json?    @map("tailored_score")
+  gaps           Json     @default("[]")
+  artifacts      Json     @default("{\"tailored_pdf_url\": null, \"comparison_pdf_url\": null}")
+  createdAt      DateTime @default(now()) @map("created_at")
+  updatedAt      DateTime @default(now()) @map("updated_at")
+
+  job            Job              @relation(fields: [jobId], references: [jobId], onDelete: Cascade)
+  profile        CandidateProfile @relation(fields: [profileId], references: [profileId], onDelete: Cascade)
+  decisions      BulletDecision[]
+  evidenceLedger EvidenceLedger?
+
+  @@map("tailoring_runs")
+}
+
+model BulletDecision {
+  id        BigInt   @id @default(autoincrement())
+  runId     String   @map("run_id")
+  bulletId  String   @map("bullet_id")
+  action    String
+  finalText String?  @map("final_text")
+  decidedAt DateTime @default(now()) @map("decided_at")
+
+  run       TailoringRun @relation(fields: [runId], references: [runId], onDelete: Cascade)
+
+  @@unique([runId, bulletId])
+  @@map("bullet_decisions")
+}
+
+model EvidenceLedger {
+  runId     String   @id @map("run_id")
+  jobId     String   @map("job_id")
+  ledger    Json
+  createdAt DateTime @default(now()) @map("created_at")
+
+  run       TailoringRun    @relation(fields: [runId], references: [runId], onDelete: Cascade)
+  drafts    OutreachDraft[]
+
+  @@map("evidence_ledgers")
+}
+
+model OutreachDraft {
+  draftId         String   @id @map("draft_id")
+  jobId           String   @map("job_id")
+  runId           String   @map("run_id")
+  recipientEmail  String   @map("recipient_email")
+  recipientName   String?  @map("recipient_name")
+  recipientOrigin String   @map("recipient_origin")
+  subject         String
+  body            String
+  wordCount       Int      @default(0) @map("word_count")
+  generationMode  String   @default("llm") @map("generation_mode")
+  fallbackUsed    Boolean  @default(false) @map("fallback_used")
+  validation      Json
+  guards          Json?
+  generationCount Int      @default(1) @map("generation_count")
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @default(now()) @map("updated_at")
+
+  job             Job            @relation(fields: [jobId], references: [jobId], onDelete: Cascade)
+  evidenceLedger  EvidenceLedger @relation(fields: [runId], references: [runId], onDelete: Cascade)
+  attempts        OutreachAttempt[]
+
+  @@map("outreach_drafts")
+}
+
+model OutreachAttempt {
+  attemptId         String   @id @map("attempt_id")
+  draftId           String   @map("draft_id")
+  status            String
+  provider          String?
+  providerMessageId String?  @map("provider_message_id")
+  providerDraftId   String?  @map("provider_draft_id")
+  dryRun            Boolean  @default(true) @map("dry_run")
+  senderAlignment   Json?    @map("sender_alignment")
+  error             Json?
+  idempotencyKey    String?  @map("idempotency_key")
+  timestamp         DateTime @default(now())
+
+  draft             OutreachDraft @relation(fields: [draftId], references: [draftId], onDelete: Cascade)
+
+  @@map("outreach_attempts")
+}
+
+model Optout {
+  email   String   @id
+  reason  String?
+  addedAt DateTime @default(now()) @map("added_at")
+
+  @@map("optouts")
+}
+
+model AuditEventRecord {
+  eventId   String   @id @map("event_id")
+  ts        DateTime @default(now())
+  jobId     String?  @map("job_id")
+  profileId String?  @map("profile_id")
+  service   String
+  type      String
+  ref       Json?
+  actor     String
+  payload   Json     @default("{}")
+  error     Json?
+
+  @@map("events")
+}
+
+model Task {
+  taskId     String    @id @map("task_id")
+  service    String
+  kind       String
+  status     String
+  payload    Json?
+  result     Json?
+  error      Json?
+  attempts   Int       @default(0)
+  lockedUntil DateTime? @map("locked_until")
+  lockedBy   String?   @map("locked_by")
+  createdAt  DateTime  @default(now()) @map("created_at")
+  updatedAt  DateTime  @default(now()) @map("updated_at")
+
+  @@map("tasks")
+}
+
+model PipelineJob {
+  jobId      String            @id @map("job_id")
+  profileId  String?           @map("profile_id")
+  state      String
+  runId      String?           @map("run_id")
+  draftId    String?           @map("draft_id")
+  matchScore Int?              @map("match_score")
+  lastError  Json?             @map("last_error")
+  updatedAt  DateTime          @default(now()) @map("updated_at")
+
+  job        Job               @relation(fields: [jobId], references: [jobId], onDelete: Cascade)
+  profile    CandidateProfile? @relation(fields: [profileId], references: [profileId])
+
+  @@map("pipeline_jobs")
 }

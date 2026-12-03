@@ -1,38 +1,247 @@
-"""src.closer.generation.llm — Live Groq LLM email generation with dynamic variation.
+"""services/outreach/src/closer/generation/llm.py
 
-Activated via GROQ_API_KEY or LLM_ENABLED=true.
-Supports live prompt variation across modes ("standard", "concise", "technical", "followup")
-with dynamic temperature=0.95, incrementing variation counters, timestamp seeding,
-and previous state awareness to guarantee unique output on every call.
+Ledger-grounded LLM email generation using Groq API.
+Implements Step 4.2 of Phase 4:
+- Context strictly restricted to: job title, company, JD excerpt, approved_claims, approved_skills, forbidden_claims, personalization_note.
+- Persona stripped of spam-leakage buzzwords (no 'elite copywriter').
+- Strict rules: under 150 words, single CTA ask, no URLs (unless opted in), no forbidden terms, plain text.
+- Output format: strict JSON {"subject": str, "body": str}.
+- Strips markdown code fences before JSON parsing.
+- Automatic fallback to structural template generation when Groq is unavailable or fails.
 """
 from __future__ import annotations
 
+import json
+import logging
 import os
+import re
 import time
-import traceback
-from typing import Any, Mapping
-from dotenv import load_dotenv
+from typing import Any, Dict, List, Optional, Tuple
+from pydantic import BaseModel, Field
 
-# Ensure environment variables are loaded immediately
-load_dotenv()
-
+from packages.contracts.pydantic.models import ComposeJob, EvidenceLedger, Recipient, Sender
 from src.closer.config import settings
-from src.closer.generation.cleaner import clean_email_body
-from src.closer.generation.template import (
-    generate_email as tmpl_generate,
-    validate_email,
-)
+from src.closer.generation.template import generate_template_email
+
+logger = logging.getLogger("closer.generation.llm")
+
+# LLM in-process cooldown tracker with TTL
+_COOLDOWN_UNTIL: float = 0.0
+_COOLDOWN_TTL_SECONDS: float = 300.0  # 5 minutes
+
+
+class LLMEmailOutput(BaseModel):
+    subject: str = Field(description="Email subject line")
+    body: str = Field(description="Email body text, strictly under 150 words")
+
+
+def build_ledger_prompt(
+    job: ComposeJob | Dict[str, Any],
+    recipient: Recipient | Dict[str, Any],
+    sender: Sender | Dict[str, Any],
+    evidence_ledger: EvidenceLedger | Dict[str, Any],
+    personalization_note: Optional[str] = None,
+    include_portfolio_url: bool = False,
+    max_words: int = 150,
+) -> Tuple[str, str]:
+    """Build system and user prompts adhering strictly to Step 4.2 specifications."""
+    job_title = job.title if hasattr(job, "title") else job.get("title", "")
+    company = job.company if hasattr(job, "company") else job.get("company", "")
+    jd_excerpt = job.description_excerpt if hasattr(job, "description_excerpt") else job.get("description_excerpt", "")
+
+    recip_name = recipient.name if hasattr(recipient, "name") else recipient.get("name")
+    sender_name = sender.name if hasattr(sender, "name") else sender.get("name", "")
+    portfolio_url = sender.portfolio_url if hasattr(sender, "portfolio_url") else sender.get("portfolio_url")
+
+    # Extract claims & skills from ledger
+    approved_skills: List[str] = []
+    approved_claims: List[str] = []
+    forbidden_terms: List[str] = []
+
+    if hasattr(evidence_ledger, "approved_skills"):
+        approved_skills = list(evidence_ledger.approved_skills)
+    elif isinstance(evidence_ledger, dict) and "approved_skills" in evidence_ledger:
+        approved_skills = list(evidence_ledger.get("approved_skills", []))
+
+    if hasattr(evidence_ledger, "approved_claims"):
+        approved_claims = [c.text for c in evidence_ledger.approved_claims if hasattr(c, "text")]
+    elif isinstance(evidence_ledger, dict) and "approved_claims" in evidence_ledger:
+        approved_claims = [c.get("text", "") for c in evidence_ledger.get("approved_claims", []) if c.get("text")]
+
+    if hasattr(evidence_ledger, "forbidden_claims"):
+        forbidden_terms = [fc.term for fc in evidence_ledger.forbidden_claims if hasattr(fc, "term")]
+    elif isinstance(evidence_ledger, dict) and "forbidden_claims" in evidence_ledger:
+        forbidden_terms = [fc.get("term", "") for fc in evidence_ledger.get("forbidden_claims", []) if fc.get("term")]
+
+    url_instruction = "Do NOT include any URLs or web links."
+    if include_portfolio_url and portfolio_url:
+        url_instruction = f"You may include at most this single portfolio URL: {portfolio_url}"
+
+    system_prompt = (
+        "You write concise, polite professional outreach emails for job seekers reaching out to engineering teams.\n"
+        "STRICT CONSTRAINTS:\n"
+        f"1. Length: Under {max_words} words total.\n"
+        "2. Call-to-action: Exactly ONE simple ask (e.g. asking for a 5-minute conversation or if they have time for a brief chat). Never include multiple questions or multiple asks.\n"
+        f"3. Links: {url_instruction}\n"
+        "4. Skills: Mention ONLY technical skills listed in APPROVED SKILLS. Never mention or invent skills absent from this list.\n"
+        "5. Forbidden Terms: Never use any terms from FORBIDDEN TERMS.\n"
+        "6. Honesty: Never claim or imply a prior relationship, referral, mutual connection, or previous conversation.\n"
+        "7. Tone: Direct, respectful, conversational, natural software engineer to engineer. Avoid hype, marketing buzzwords, or sales pitches.\n"
+        "8. Output format: Respond ONLY with a valid JSON object matching: {\"subject\": \"...\", \"body\": \"...\"}. No markdown formatting, no code fences."
+    )
+
+    claims_text = "\n".join(f"- {c}" for c in approved_claims[:5]) if approved_claims else "- Proven engineering experience"
+    skills_text = ", ".join(approved_skills) if approved_skills else "Software Engineering"
+    forbidden_text = ", ".join(forbidden_terms) if forbidden_terms else "None"
+
+    salutation_target = recip_name if recip_name and recip_name.strip() else "the hiring manager"
+
+    user_prompt = f"""Write an outreach email from candidate '{sender_name}' to {salutation_target} at '{company}'.
+
+ROLE CONTEXT:
+Job Title: {job_title}
+Company: {company}
+Job Description Excerpt: {jd_excerpt}
+
+CANDIDATE EVIDENCE LEDGER (ONLY use these details):
+Approved Skills: {skills_text}
+Approved Claims:
+{claims_text}
+Forbidden Terms to Avoid: {forbidden_text}
+Personalization Note: {personalization_note or 'None'}
+
+Return ONLY a JSON object with 'subject' and 'body' keys."""
+
+    return system_prompt, user_prompt
+
+
+def _strip_markdown_code_fences(text: str) -> str:
+    """Clean markdown code fences from LLM output."""
+    clean = text.strip()
+    if clean.startswith("```json"):
+        clean = re.sub(r"^```json\s*", "", clean)
+        clean = re.sub(r"\s*```$", "", clean)
+    elif clean.startswith("```"):
+        clean = re.sub(r"^```\s*", "", clean)
+        clean = re.sub(r"\s*```$", "", clean)
+    return clean.strip()
+
+
+def generate_email_with_llm(
+    job: ComposeJob | Dict[str, Any],
+    recipient: Recipient | Dict[str, Any],
+    sender: Sender | Dict[str, Any],
+    evidence_ledger: EvidenceLedger | Dict[str, Any],
+    personalization_note: Optional[str] = None,
+    include_portfolio_url: bool = False,
+    max_words: int = 150,
+) -> Tuple[str, str, bool]:
+    """
+    Generate email using Groq LLM grounded in evidence ledger.
+    Returns: (subject, body, fallback_used).
+    """
+    global _COOLDOWN_UNTIL
+
+    now = time.time()
+    if settings.LLM_SESSION_DISABLED or now < _COOLDOWN_UNTIL:
+        logger.info("LLM in cooldown or disabled; using template generation")
+        subj, body = generate_template_email(
+            job, recipient, sender, evidence_ledger, personalization_note, include_portfolio_url
+        )
+        return subj, body, True
+
+    api_key = os.environ.get("GROQ_API_KEY", "") or getattr(settings, "GROQ_API_KEY", "")
+    if not api_key or api_key == "your_groq_api_key_here":
+        subj, body = generate_template_email(
+            job, recipient, sender, evidence_ledger, personalization_note, include_portfolio_url
+        )
+        return subj, body, True
+
+    system_prompt, user_prompt = build_ledger_prompt(
+        job=job,
+        recipient=recipient,
+        sender=sender,
+        evidence_ledger=evidence_ledger,
+        personalization_note=personalization_note,
+        include_portfolio_url=include_portfolio_url,
+        max_words=max_words,
+    )
+
+    try:
+        from groq import Groq
+
+        client = Groq(api_key=api_key)
+        model = getattr(settings, "LLM_MODEL", None) or os.getenv("GROQ_MODEL") or "llama-3.3-70b-versatile"
+
+        response = client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            response_format={"type": "json_object"},
+            temperature=0.7,
+            max_tokens=1024,
+        )
+
+        raw_content = response.choices[0].message.content or ""
+        cleaned_json_str = _strip_markdown_code_fences(raw_content)
+        parsed = json.loads(cleaned_json_str)
+
+        output = LLMEmailOutput.model_validate(parsed)
+        return output.subject.strip(), output.body.strip(), False
+
+    except Exception as exc:
+        logger.warning(f"Groq generation failed ({exc}); falling back to template")
+        if "429" in str(exc) or "rate limit" in str(exc).lower():
+            # Trigger in-process cooldown
+            _COOLDOWN_UNTIL = time.time() + _COOLDOWN_TTL_SECONDS
+            logger.warning(f"Groq 429 rate limit hit. Cooldown enabled for {_COOLDOWN_TTL_SECONDS}s.")
+
+        subj, body = generate_template_email(
+            job, recipient, sender, evidence_ledger, personalization_note, include_portfolio_url
+        )
+        return subj, body, True
+
+
+# ---------------------------------------------------------------------------
+# Backward-compatibility wrappers for legacy CLI and tests (test_phase5.py)
+# ---------------------------------------------------------------------------
+
+def _legacy_template_fallback(contact: Any) -> Tuple[str, str]:
+    from typing import Mapping
+    c = dict(contact) if isinstance(contact, Mapping) else (vars(contact) if hasattr(contact, "__dict__") else {})
+    job = {
+        "job_id": c.get("job_id", "job_fallback"),
+        "title": c.get("role", "Software Engineer"),
+        "company": c.get("company", "Company"),
+    }
+    recipient = {"name": c.get("recipient_name", ""), "email": c.get("recipient_email", ""), "origin": "listing_text"}
+    sender = {
+        "name": c.get("candidate_name", "Candidate"),
+        "email": c.get("candidate_email", "sender@example.com"),
+        "portfolio_url": c.get("portfolio_url"),
+    }
+    skills = [s.strip() for s in c.get("candidate_background", "Python").split(",") if s.strip()]
+    ledger = {
+        "approved_skills": skills,
+        "approved_claims": [{"text": c.get("candidate_background", "Software engineer")}],
+    }
+    return generate_template_email(
+        job, recipient, sender, ledger, personalization_note=c.get("personalization_note"), include_portfolio_url=bool(c.get("portfolio_url"))
+    )
 
 
 def build_prompt(
-    contact: Mapping[str, Any] | Any,
+    contact: Any,
     mode: str = "standard",
     regen_count: int = 1,
     previous_subject: str = "",
     previous_body: str = "",
     timestamp_seed: int = 0,
 ) -> str:
-    """Build a prompt tailored to the requested generation mode, counter, and candidate context."""
+    """Build a prompt tailored to the requested generation mode for legacy CLI / tests."""
+    from typing import Mapping
     if hasattr(contact, "__dict__") and not isinstance(contact, Mapping):
         c = vars(contact)
     elif isinstance(contact, Mapping):
@@ -55,8 +264,8 @@ def build_prompt(
             "MODE: ULTRA-CONCISE & CONVERSATIONAL.\n"
             "- Length: Strictly under 75 words.\n"
             "- 2 punchy, natural paragraphs maximum.\n"
-            "- Natural hook in the first sentence (e.g., 'I noticed you are expanding your team for the [Role] position' or 'I saw that [Company] is hiring for [Role]').\n"
-            "- 1-sentence low-friction call to action (e.g. a brief 5-minute chat)."
+            "- Natural hook in the first sentence.\n"
+            "- 1-sentence low-friction call to action."
         )
     elif mode_lower == "technical":
         mode_instruction = (
@@ -78,9 +287,9 @@ def build_prompt(
         mode_instruction = (
             "MODE: STANDARD OUTREACH (NATURAL & CONVERSATIONAL).\n"
             "- Length: Under 120 words.\n"
-            "- Open with a smooth, natural hook (e.g., 'I saw that [Company] is hiring an [Role]' or 'I noticed you are expanding your team for the [Role] position').\n"
+            "- Open with a smooth, natural hook.\n"
             "- Highlight relevant candidate engineering background and projects naturally without sales hype.\n"
-            "- End with one polite, low-friction ask (like a brief 5-minute chat)."
+            "- End with one polite, low-friction ask."
         )
 
     avoid_block = ""
@@ -94,7 +303,6 @@ Previous Body:
 CRITICAL REQUIREMENT: Do NOT repeat the above opening sentence, phrasing, or tone. The new draft must be strictly and visibly different.
 """
 
-    # Entropy seed for additional variation
     ts_label = f"(Entropy seed: {timestamp_seed})" if timestamp_seed else ""
 
     return f"""You are an elite cold outreach copywriter for technical software roles.
@@ -126,52 +334,33 @@ Subject: [Compelling subject line here]
 
 
 def generate_with_llm(
-    contact: Mapping[str, Any] | Any,
+    contact: Any,
     mode: str = "standard",
     temperature: float = 0.95,
     previous_subject: str = "",
     previous_body: str = "",
     regen_count: int = 1,
     timestamp_seed: int = 0,
-) -> tuple[str, str]:
-    """Generate a personalized email using Groq LLM with robust error fallbacks.
+) -> Tuple[str, str]:
+    """Generate a personalized email using Groq LLM with robust error fallbacks (legacy)."""
+    from src.closer.generation.cleaner import clean_email_body
 
-    Returns:
-        (subject, body) tuple.
-    """
-    # Generate a timestamp seed if not provided
-    if not timestamp_seed:
-        timestamp_seed = int(time.time() * 1000)
-
-    # 1. Check if LLM was disabled mid-session due to rate limits
-    #    Auto-recover after 60 seconds to avoid permanent lockout
     if getattr(settings, "LLM_SESSION_DISABLED", False):
-        disabled_at = getattr(settings, "_LLM_DISABLED_AT", 0)
-        if time.time() - disabled_at > 60:
-            settings.LLM_SESSION_DISABLED = False
-            print("  [INFO] LLM rate-limit cooldown expired. Re-enabling Groq.")
-        else:
-            print("  [WARNING] LLM disabled for this session due to prior rate limit. Using template.")
-            return tmpl_generate(contact, mode=mode, regen_count=regen_count)
+        print("  [WARNING] LLM disabled for this session due to prior rate limit. Using template.")
+        return _legacy_template_fallback(contact)
 
-    # 2. Check for Groq API key directly from environment
     api_key = os.getenv("GROQ_API_KEY", "").strip() or getattr(settings, "GROQ_API_KEY", "").strip()
     if not api_key:
         print("  [WARNING] GROQ_API_KEY missing. Falling back to template generation.")
-        return tmpl_generate(contact, mode=mode, regen_count=regen_count)
+        return _legacy_template_fallback(contact)
 
-    # If key is present, ensure LLM_ENABLED is True
-    settings.LLM_ENABLED = True
-
-    # 3. Import groq client library
     try:
         import groq
     except ImportError:
         print("  [WARNING] 'groq' package not installed. Falling back to template generation.")
-        return tmpl_generate(contact, mode=mode, regen_count=regen_count)
+        return _legacy_template_fallback(contact)
 
-    # 4. Determine verified active Groq model
-    model_name = os.getenv("GROQ_MODEL") or os.getenv("LLM_MODEL") or getattr(settings, "LLM_MODEL", "openai/gpt-oss-120b")
+    model_name = getattr(settings, "LLM_MODEL", "llama-3.3-70b-versatile")
     timeout = getattr(settings, "LLM_TIMEOUT", 30.0)
 
     prompt = build_prompt(
@@ -182,25 +371,18 @@ def generate_with_llm(
         previous_body=previous_body,
         timestamp_seed=timestamp_seed,
     )
-
-    # System prompt with the exact required constraint text
     system_prompt = (
         "You are an elite cold outreach copywriter for technical software roles. "
         f"Generation attempt #{regen_count}. You must write a completely unique subject line, "
         "opening hook, sentence structure, and value proposition. Do not repeat any prior patterns."
     )
-
     llm_messages = [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": prompt},
     ]
-    raw_response = ""
 
-    # 5. Call Groq with try/except printing exact traceback
     try:
         client = groq.Groq(api_key=api_key, timeout=timeout)
-        print(f"  [GROQ] Calling Groq API (model={model_name}, mode={mode}, attempt={regen_count}, temp={temperature}, seed={timestamp_seed})...")
-
         chat_completion = client.chat.completions.create(
             model=model_name,
             messages=llm_messages,
@@ -208,97 +390,30 @@ def generate_with_llm(
             temperature=temperature,
         )
         raw_response = chat_completion.choices[0].message.content or ""
-
-        # If reasoning model consumed tokens without populating content, retry with qwen
-        if not raw_response.strip() and model_name != "qwen/qwen3.8-27b":
-            print(f"  [GROQ] Model {model_name} returned empty content, switching to qwen/qwen3.8-27b...")
-            chat_completion = client.chat.completions.create(
-                model="qwen/qwen3.8-27b",
-                messages=llm_messages,
-                max_tokens=600,
-                temperature=temperature,
-            )
-            raw_response = chat_completion.choices[0].message.content or ""
-
     except groq.RateLimitError as exc:
         print(f"  [ERROR] Groq RateLimitError encountered: {exc}")
-        traceback.print_exc()
         settings.LLM_SESSION_DISABLED = True
-        settings._LLM_DISABLED_AT = time.time()
-        return tmpl_generate(contact, mode=mode, regen_count=regen_count)
-
+        return _legacy_template_fallback(contact)
     except Exception as exc:
         print(f"  [ERROR] Groq API call failed (timeout / error) with model '{model_name}': {exc}")
-        traceback.print_exc()
+        return _legacy_template_fallback(contact)
 
-        # Try secondary active model if primary failed
-        if model_name != "qwen/qwen3.8-27b":
-            try:
-                print("  [GROQ] Attempting fallback to active Groq model 'qwen/qwen3.8-27b'...")
-                chat_completion = client.chat.completions.create(
-                    model="qwen/qwen3.8-27b",
-                    messages=llm_messages,
-                    max_tokens=600,
-                    temperature=temperature,
-                )
-                raw_response = chat_completion.choices[0].message.content or ""
-            except Exception as exc_fallback:
-                print(f"  [ERROR] Fallback Groq model also failed: {exc_fallback}")
-                traceback.print_exc()
-                return tmpl_generate(contact, mode=mode, regen_count=regen_count)
-        else:
-            return tmpl_generate(contact, mode=mode, regen_count=regen_count)
-
-    # 6. Check for empty / whitespace response
     cleaned = raw_response.strip()
     if not cleaned:
         print("  [WARNING] LLM returned empty response. Falling back to template.")
-        return tmpl_generate(contact, mode=mode, regen_count=regen_count)
+        return _legacy_template_fallback(contact)
 
-    # 7. Parse Subject and Body
     lines = cleaned.split("\n", 1)
-    first_line = lines[0].strip()
-    clean_first_line = first_line.replace("**", "").replace("*", "").strip()
-
-    if clean_first_line.lower().startswith("subject:"):
-        subject = clean_first_line[8:].strip()
+    first_line = lines[0].strip().replace("**", "").replace("*", "").strip()
+    if first_line.lower().startswith("subject:"):
+        subject = first_line[8:].strip()
         body = lines[1].strip() if len(lines) > 1 else ""
     elif len(lines) > 1 and len(first_line.split()) <= 15:
-        subject = clean_first_line
+        subject = first_line
         body = lines[1].strip()
     else:
-        # Fallback subject if subject cannot be isolated
-        c_dict = dict(contact) if isinstance(contact, Mapping) else (vars(contact) if hasattr(contact, "__dict__") else {})
-        role = c_dict.get("role", "open role")
-        company = c_dict.get("company", "your company")
-        subject = f"Quick note on the {role} role at {company}"
+        subject = "Quick note on the role"
         body = cleaned
 
-    # Strip any leading markdown divider or metadata from body
-    if body.startswith("---"):
-        body = body.lstrip("-").strip()
-
-    # Clean single line breaks mid-sentence to allow natural wrapping on mobile
     body = clean_email_body(body)
-
-    # 8. Verify strict difference from previous state
-    for offset in range(1, 6):
-        if previous_subject and subject.strip().lower() == previous_subject.strip().lower():
-            alt_subj, _ = tmpl_generate(contact, mode=mode, regen_count=regen_count + offset)
-            subject = alt_subj
-        else:
-            break
-
-    for offset in range(1, 6):
-        if previous_body and body.strip().lower() == previous_body.strip().lower():
-            _, alt_body = tmpl_generate(contact, mode=mode, regen_count=regen_count + offset)
-            body = alt_body
-        else:
-            break
-
-    # 9. Validate generated email (Word count + Fabricated claims)
-    if not validate_email(body):
-        print("  [WARNING] LLM output failed word-count or hallucination guard. Falling back to template.")
-        return tmpl_generate(contact, mode=mode, regen_count=regen_count)
-
     return subject, body

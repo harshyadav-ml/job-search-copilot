@@ -28,31 +28,51 @@ async function createClientAsync(): Promise<DbClient> {
     // Dynamic import — webpack skips bundling this because the generated
     // client path is listed in `serverExternalPackages` in next.config.mjs.
     const { PrismaClient } = await import("../lib/generated/prisma/client");
-    const { PrismaBetterSqlite3 } = await import(
-      "@prisma/adapter-better-sqlite3"
-    );
+    const databaseUrl = process.env.DATABASE_URL ?? "file:./dev.db";
 
-    // Strip "file:" prefix from DATABASE_URL
-    const rawUrl = (process.env.DATABASE_URL ?? "file:./dev.db").replace(
-      /^file:/,
-      ""
-    );
-    const dbPath = path.isAbsolute(rawUrl)
-      ? rawUrl
-      : path.join(process.cwd(), rawUrl);
+    if (databaseUrl.startsWith("postgres://") || databaseUrl.startsWith("postgresql://")) {
+      try {
+        const { PrismaPg } = await import("@prisma/adapter-pg");
+        const pgModule = await import("pg");
+        const Pool = pgModule.default?.Pool ?? pgModule.Pool;
+        let cleanUrl = databaseUrl;
+        if (cleanUrl.includes("sslmode=require")) {
+          cleanUrl = cleanUrl.replace("sslmode=require", "sslmode=no-verify");
+        }
+        const pool = new Pool({
+          connectionString: cleanUrl,
+          connectionTimeoutMillis: 5000,
+          ssl: { rejectUnauthorized: false },
+        });
 
-    const adapter = new PrismaBetterSqlite3({ url: dbPath });
-    return new PrismaClient({
-      adapter,
-      log:
-        process.env.NODE_ENV === "development" ? ["error", "warn"] : ["error"],
-    });
+        // Quick probe to verify database server is actually reachable
+        const client = await pool.connect();
+        client.release();
+
+        const adapter = new PrismaPg(pool);
+        return new PrismaClient({
+          adapter,
+          log:
+            process.env.NODE_ENV === "development" ? ["error", "warn"] : ["error"],
+        });
+      } catch (connErr: any) {
+        console.warn(
+          `[db] PostgreSQL at ${databaseUrl} is unreachable (${connErr?.message || connErr}). Falling back to safe in-memory/cache mode.`
+        );
+        return makeNoOpProxy();
+      }
+    } else {
+      // In SQLite / file mode, Prisma 7 Client configured with provider="postgresql"
+      // cannot use @prisma/adapter-better-sqlite3. Fall back gracefully to no-op proxy.
+      console.warn(
+        `[db] SQLite/file databaseUrl (${databaseUrl}) supplied, but Prisma schema is configured for PostgreSQL; using fallback mode.`
+      );
+      return makeNoOpProxy();
+    }
   } catch (err) {
-    // On Vercel (or any env where SQLite is unavailable / read-only),
-    // return a no-op proxy so the app builds and runs without crashing.
-    // History will simply be unavailable.
+    // Return a no-op proxy so the app builds and runs without crashing if DB unavailable.
     console.warn(
-      "[db] SQLite unavailable — history disabled. Cause:",
+      "[db] Database unavailable — history disabled. Cause:",
       (err as Error).message
     );
     return makeNoOpProxy();
@@ -121,5 +141,16 @@ export const db: DbClient = new Proxy(
     },
   }
 );
+
+export async function getPrisma(): Promise<DbClient> {
+  if (globalForPrisma.prisma) return globalForPrisma.prisma;
+  if (!_initPromise) {
+    _initPromise = createClientAsync().then((client) => {
+      globalForPrisma.prisma = client;
+      return client;
+    });
+  }
+  return _initPromise;
+}
 
 export { getDb };

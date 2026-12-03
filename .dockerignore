@@ -1,0 +1,69 @@
+# ==============================================================================
+# .dockerignore — Excludes from Docker build context (repo root)
+#
+# SECURITY: Never bake secrets, tokens, local DBs, or large dev artifacts
+# into any image layer (deployment-plan.md §7.1).
+# ==============================================================================
+
+# ── Secrets & tokens — NEVER in an image ─────────────────────────────────────
+**/.env
+**/.env.local
+**/.env.*.local
+**/secrets/
+**/*token*.json
+**/*credentials*.json
+**/*.pem
+**/*.key
+
+# ── Local databases ───────────────────────────────────────────────────────────
+**/*.db
+**/*.sqlite
+**/*.sqlite3
+**/dev.db
+**/prisma/dev.db
+
+# ── Python artifacts ──────────────────────────────────────────────────────────
+**/__pycache__/
+**/*.pyc
+**/*.pyo
+**/*.pyd
+**/.venv/
+**/venv/
+**/.pytest_cache/
+**/*.egg-info/
+**/dist/
+!packages/contracts/zod/dist/
+**/build/
+
+# ── Node artifacts ────────────────────────────────────────────────────────────
+# node_modules are reinstalled inside the container by npm ci
+**/node_modules/
+**/.next/
+**/.nuxt/
+
+# ── Git ───────────────────────────────────────────────────────────────────────
+.git/
+.gitignore
+
+# ── Logs & runtime data ───────────────────────────────────────────────────────
+**/logs/
+**/data/*.csv
+**/data/*.json
+backups/
+
+# ── Dev tooling ───────────────────────────────────────────────────────────────
+.github/
+docs/
+tests/
+**/test/
+**/*.test.ts
+**/*.test.py
+**/pytest.ini
+**/pyproject.toml
+**/vitest.config.*
+**/.eslintrc*
+**/.prettierrc*
+
+# ── OS artifacts ──────────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db

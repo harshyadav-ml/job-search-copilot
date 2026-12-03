@@ -7,12 +7,18 @@ credentials.json
 
 # Database
 *.db
+*.db-shm
+*.db-wal
+*.db-journal
 *.sqlite
 *.sqlite3
 dev.db
 prisma/dev.db
 
-# Python
+# Generated local PDF exports
+services/tailoring/public/exports/
+
+# Python build & virtualenvs
 __pycache__/
 *.py[cod]
 *$py.class
@@ -28,8 +34,6 @@ dist/
 downloads/
 eggs/
 .eggs/
-lib/
-lib64/
 parts/
 sdist/
 var/
@@ -40,6 +44,10 @@ wheels/
 .pytest_cache/
 .coverage
 htmlcov/
+# Allow source lib/ directories in TS/JS workspaces
+!apps/**/lib/
+!services/**/lib/
+!packages/**/lib/
 
 # Node & Next.js
 node_modules/

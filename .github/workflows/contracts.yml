@@ -1,4 +1,4 @@
-name: Contracts & Lint CI
+name: Pipeline CI
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
     branches: [main, master]
 
 jobs:
-  check-contracts:
+  test-pipeline:
     runs-on: ubuntu-latest
 
     steps:
@@ -28,7 +28,7 @@ jobs:
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install "datamodel-code-generator[http]" "pydantic[email]" email-validator pytest
+          pip install "datamodel-code-generator[http]" "pydantic[email]" email-validator pytest fastapi httpx uvicorn python-dotenv groq google-api-python-client google-auth-oauthlib google-auth-httplib2 python-multipart beautifulsoup4 duckdb
 
       - name: Install npm dependencies
         run: npm ci
@@ -41,3 +41,30 @@ jobs:
 
       - name: Run Full Contract Tests (Python)
         run: pytest packages/contracts/pydantic/tests
+
+      - name: Run Phase 1 Tests (Shared DB & Events)
+        run: npm run test:phase1
+
+      - name: Run Phase 2 Tests (Discovery Service)
+        run: npm run test:phase2
+
+      - name: Run Phase 3 Tests (Tailoring Service)
+        run: npm run test:phase3
+
+      - name: Run Phase 4 Tests (Outreach Service)
+        run: npm run test:phase4
+
+      - name: Run Phase 5 Tests (Gateway Orchestrator)
+        run: npm run test:phase5
+
+      - name: Run Phase 6 Tests (User Interface)
+        run: npm run test:phase6
+
+      - name: Run Phase 7 Tests (Master Workflow Runner)
+        run: npm run test:phase7
+
+      - name: Run Phase 8 Tests (Mandatory Scenarios)
+        run: npm run test:phase8
+
+      - name: Build Web Application
+        run: npm run --workspace=apps/web build
