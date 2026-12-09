@@ -15,8 +15,10 @@ import { GatewayOrchestrator } from "./orchestrator";
 import {
   getPipelineJob,
   listPipelineJobs,
+  listPipelineJobsAsync,
   recordEvent,
   getJob,
+  getJobAsync,
   upsertJob,
   upsertPipelineJob,
   PipelineJobRecord,
@@ -124,6 +126,46 @@ export function buildInbox(profileId?: string): InboxItem[] {
 
     if (reason) {
       const canonical = getJob(j.job_id);
+      inbox.push({
+        job_id: j.job_id,
+        state: j.state,
+        match_score: j.match_score,
+        run_id: j.run_id,
+        draft_id: j.draft_id,
+        reason,
+        title: canonical?.title || "Software Engineer",
+        company: canonical?.company || "Company",
+        location: canonical?.location || "Remote",
+        source: canonical?.source || "direct",
+        url: canonical?.url || "",
+      });
+    }
+  }
+
+  return inbox;
+}
+
+/**
+ * Async inbox builder that reads from Postgres when configured (with SQLite fallback).
+ */
+export async function buildInboxAsync(profileId?: string): Promise<InboxItem[]> {
+  const jobs = await listPipelineJobsAsync(profileId ? { profileId } : undefined);
+  const inbox: InboxItem[] = [];
+
+  for (const j of jobs) {
+    let reason: InboxItem["reason"] | null = null;
+    if (j.state === "tailored") {
+      reason = "needs_resume_review";
+    } else if (j.state === "composed") {
+      reason = "needs_email_approval";
+    } else if (j.state === "compose_blocked") {
+      reason = "compose_blocked";
+    } else if (j.state === "tailoring") {
+      reason = "tailoring_in_progress";
+    }
+
+    if (reason) {
+      const canonical = await getJobAsync(j.job_id);
       inbox.push({
         job_id: j.job_id,
         state: j.state,

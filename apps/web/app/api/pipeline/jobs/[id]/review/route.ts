@@ -6,7 +6,7 @@
  */
 
 import { NextRequest } from "next/server";
-import { GatewayOrchestrator } from "@/lib/orchestrator";
+import { GatewayOrchestrator, IllegalTransitionError, GateError } from "@/lib/orchestrator";
 import { jsonError, jsonOk } from "@/lib/api-response";
 import { checkRateLimit } from "@/lib/rate-limit";
 
@@ -34,6 +34,9 @@ export async function POST(
 
     return jsonOk(response, 200);
   } catch (err) {
+    if (err instanceof IllegalTransitionError || err instanceof GateError) {
+      return jsonError("invalid_state", err.message, 409);
+    }
     const error = err as { code?: string; statusCode?: number; message?: string };
     const status = error.statusCode || 500;
     const code = error.code || "review_failed";

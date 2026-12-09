@@ -28,6 +28,33 @@ logger = logging.getLogger("closer.generation.llm")
 # LLM in-process cooldown tracker with TTL
 _COOLDOWN_UNTIL: float = 0.0
 _COOLDOWN_TTL_SECONDS: float = 300.0  # 5 minutes
+_DEFAULT_GROQ_MODEL: str = "openai/gpt-oss-120b"
+_FALLBACK_GROQ_MODELS: Tuple[str, ...] = (
+    "openai/gpt-oss-120b",
+    "qwen/qwen3.8-27b",
+    "openai/gpt-oss-20b",
+)
+
+
+def _is_model_not_found_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return (
+        "model_not_found" in msg
+        or "does not exist" in msg
+        or "do not have access to it" in msg
+        or "model_decommissioned" in msg
+    )
+
+
+def _candidate_models(primary: Optional[str]) -> List[str]:
+    ordered = [primary or _DEFAULT_GROQ_MODEL, *_FALLBACK_GROQ_MODELS]
+    seen: set[str] = set()
+    result: List[str] = []
+    for m in ordered:
+        if m and m not in seen:
+            seen.add(m)
+            result.append(m)
+    return result
 
 
 class LLMEmailOutput(BaseModel):
@@ -78,16 +105,19 @@ def build_ledger_prompt(
         url_instruction = f"You may include at most this single portfolio URL: {portfolio_url}"
 
     system_prompt = (
-        "You write concise, polite professional outreach emails for job seekers reaching out to engineering teams.\n"
+        "You write short, warm, genuinely human outreach notes for engineers reaching out directly to hiring teams.\n"
         "STRICT CONSTRAINTS:\n"
-        f"1. Length: Under {max_words} words total.\n"
-        "2. Call-to-action: Exactly ONE simple ask (e.g. asking for a 5-minute conversation or if they have time for a brief chat). Never include multiple questions or multiple asks.\n"
+        f"1. Length: Keep it crisp and scannable — ideally 75 to 120 words, and strictly under {max_words} words total.\n"
+        "2. Call-to-action: Exactly ONE natural, low-pressure ask (e.g. asking for a quick 10-minute chat or whether they're open to connecting). Never include multiple questions.\n"
         f"3. Links: {url_instruction}\n"
         "4. Skills: Mention ONLY technical skills listed in APPROVED SKILLS. Never mention or invent skills absent from this list.\n"
         "5. Forbidden Terms: Never use any terms from FORBIDDEN TERMS.\n"
         "6. Honesty: Never claim or imply a prior relationship, referral, mutual connection, or previous conversation.\n"
-        "7. Tone: Direct, respectful, conversational, natural software engineer to engineer. Avoid hype, marketing buzzwords, or sales pitches.\n"
-        "8. Output format: Respond ONLY with a valid JSON object matching: {\"subject\": \"...\", \"body\": \"...\"}. No markdown formatting, no code fences."
+        "7. Salutation: If recipient name is unknown, start warmly with 'Hi there,' or 'Hello,' (never 'Hi ,' or placeholders).\n"
+        "8. Humanized Tone: Sound like a real builder writing a personal note — natural rhythm, short clear sentences, zero corporate stiffness. "
+        "NEVER use stiff phrases like 'I am writing to express my interest', 'I am eager to apply my expertise', 'demonstrating rigorous practice', 'proven track record', or 'Dear Hiring Manager'. "
+        "If Personalization Note is provided, open naturally with it right after the greeting before connecting 1-2 concrete results from APPROVED CLAIMS. Always end with a brief sign-off (e.g. 'Thanks,' or 'Best,') and the candidate's name.\n"
+        "9. Output format: Respond ONLY with a valid JSON object matching: {\"subject\": \"...\", \"body\": \"...\"}. No markdown formatting, no code fences."
     )
 
     claims_text = "\n".join(f"- {c}" for c in approved_claims[:5]) if approved_claims else "- Proven engineering experience"
@@ -125,6 +155,16 @@ def _strip_markdown_code_fences(text: str) -> str:
         clean = re.sub(r"^```\s*", "", clean)
         clean = re.sub(r"\s*```$", "", clean)
     return clean.strip()
+
+
+def _extract_json_object(text: str) -> str:
+    """Extract clean JSON object from raw LLM response (strips fences and leading/trailing text)."""
+    clean = _strip_markdown_code_fences(text)
+    first = clean.find("{")
+    last = clean.rfind("}")
+    if first != -1 and last > first:
+        return clean[first : last + 1]
+    return clean
 
 
 def generate_email_with_llm(
@@ -171,25 +211,55 @@ def generate_email_with_llm(
         from groq import Groq
 
         client = Groq(api_key=api_key)
-        model = getattr(settings, "LLM_MODEL", None) or os.getenv("GROQ_MODEL") or "llama-3.3-70b-versatile"
-
-        response = client.chat.completions.create(
-            model=model,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            response_format={"type": "json_object"},
-            temperature=0.7,
-            max_tokens=1024,
+        configured_model = (
+            getattr(settings, "LLM_MODEL", None)
+            or os.getenv("GROQ_MODEL")
+            or _DEFAULT_GROQ_MODEL
         )
+        last_exc: Optional[Exception] = None
+        for model in _candidate_models(configured_model):
+            try:
+                try:
+                    response = client.chat.completions.create(
+                        model=model,
+                        messages=[
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                        response_format={"type": "json_object"},
+                        temperature=0.7,
+                        max_tokens=2048,
+                    )
+                except Exception as fmt_exc:
+                    if "json_validate_failed" in str(fmt_exc).lower():
+                        response = client.chat.completions.create(
+                            model=model,
+                            messages=[
+                                {"role": "system", "content": system_prompt},
+                                {"role": "user", "content": user_prompt},
+                            ],
+                            temperature=0.7,
+                            max_tokens=2048,
+                        )
+                    else:
+                        raise
+                raw_content = response.choices[0].message.content or ""
+                cleaned_json_str = _extract_json_object(raw_content)
+                parsed = json.loads(cleaned_json_str)
 
-        raw_content = response.choices[0].message.content or ""
-        cleaned_json_str = _strip_markdown_code_fences(raw_content)
-        parsed = json.loads(cleaned_json_str)
+                output = LLMEmailOutput.model_validate(parsed)
+                return output.subject.strip(), output.body.strip(), False
+            except Exception as model_exc:
+                last_exc = model_exc
+                err_lower = str(model_exc).lower()
+                if _is_model_not_found_error(model_exc) or "429" in err_lower or "rate_limit" in err_lower or "rate limit" in err_lower:
+                    logger.warning(f"Groq model '{model}' unavailable or rate-limited; trying fallback model")
+                    continue
+                raise
 
-        output = LLMEmailOutput.model_validate(parsed)
-        return output.subject.strip(), output.body.strip(), False
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError("No Groq models available")
 
     except Exception as exc:
         logger.warning(f"Groq generation failed ({exc}); falling back to template")
@@ -360,7 +430,7 @@ def generate_with_llm(
         print("  [WARNING] 'groq' package not installed. Falling back to template generation.")
         return _legacy_template_fallback(contact)
 
-    model_name = getattr(settings, "LLM_MODEL", "llama-3.3-70b-versatile")
+    model_name = getattr(settings, "LLM_MODEL", _DEFAULT_GROQ_MODEL)
     timeout = getattr(settings, "LLM_TIMEOUT", 30.0)
 
     prompt = build_prompt(

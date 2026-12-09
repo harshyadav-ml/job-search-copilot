@@ -22,13 +22,13 @@ def _get_job_hash_index(job_id: str, modulus: int = 3) -> int:
 
 
 def generate_subject(job_title: str, company: str, job_id: str) -> str:
-    """Generate subject line avoiding 'Quick note' pattern, rotating across 4 skeletons."""
+    """Generate natural human-sounding subject line rotating across 4 skeletons."""
     idx = _get_job_hash_index(job_id, modulus=4)
     skeletons = [
-        f"{job_title} at {company} — Introduction",
-        f"{job_title} role at {company}",
-        f"Inquiry regarding {company}'s {job_title} position",
-        f"{company} {job_title} opening — Background",
+        f"{job_title} at {company}",
+        f"{job_title} role — {company}",
+        f"Reaching out about {job_title} at {company}",
+        f"{company} / {job_title}",
     ]
     return skeletons[idx]
 
@@ -78,35 +78,35 @@ def generate_template_email(
     skeleton_idx = _get_job_hash_index(job_id, modulus=3)
 
     if skeleton_idx == 0:
-        # Structure A: 2 paragraphs, CTA at the end, concise sign-off
+        # Structure A: 2 short conversational paragraphs, CTA at the end
         note_snippet = f" {personalization_note.strip()}." if personalization_note and personalization_note.strip() else ""
         body = (
             f"{salutation}\n\n"
-            f"I noticed {company} is hiring for a {job_title}.{note_snippet} "
-            f"My technical background centers on {skills_highlight}, including hands-on experience {top_claim.lower().rstrip('.')}.\n\n"
-            f"Would you be open to a brief 5-minute chat this week to explore if my experience could be helpful to your team?{portfolio_line}\n\n"
-            f"Best regards,\n{sender_name}"
+            f"I came across the {job_title} opening at {company}.{note_snippet} "
+            f"Most of my recent work has centered on {skills_highlight}, including {top_claim.lower().rstrip('.')}.\n\n"
+            f"Would you have 10 minutes this week for a quick chat about how I could help the team?{portfolio_line}\n\n"
+            f"Best,\n{sender_name}"
         )
     elif skeleton_idx == 1:
-        # Structure B: 3 paragraphs, middle CTA question, warm sign-off
+        # Structure B: 3 warm human paragraphs, smooth personalization hook
         note_snippet = f"{personalization_note.strip()}\n\n" if personalization_note and personalization_note.strip() else ""
         body = (
             f"{salutation}\n\n"
-            f"{note_snippet}I am writing to express my interest in the {job_title} position at {company}. "
-            f"I have extensive experience working with {skills_highlight}.\n\n"
-            f"Recently, my focus has been on {top_claim.lower().rstrip('.')}.\n\n"
-            f"Could we schedule a quick 5-minute call sometime this week to discuss how I could contribute?{portfolio_line}\n\n"
-            f"Sincerely,\n{sender_name}"
+            f"{note_snippet}Saw the {job_title} role at {company} and wanted to reach out directly. "
+            f"I work primarily with {skills_highlight}.\n\n"
+            f"One relevant highlight from my recent projects: {top_claim.lower().rstrip('.')}.\n\n"
+            f"Open to a brief intro call sometime this week?{portfolio_line}\n\n"
+            f"Thanks,\n{sender_name}"
         )
     else:
-        # Structure C: 1 compact paragraph with direct single CTA, modern sign-off
-        note_snippet = f" Having followed {company}'s work," if not personalization_note else f" {personalization_note.strip()},"
+        # Structure C: 1 punchy direct paragraph, modern casual sign-off
+        note_snippet = f"{personalization_note.strip()} " if personalization_note and personalization_note.strip() else ""
         body = (
             f"{salutation}\n\n"
-            f"{note_snippet} I saw the {job_title} opening at {company}. "
-            f"My engineering background is grounded in {skills_highlight}, with proven experience in {top_claim.lower().rstrip('.')}. "
-            f"Would you be available for a brief introductory call over the next few days?{portfolio_line}\n\n"
-            f"Thanks,\n{sender_name}"
+            f"{note_snippet}I saw you're hiring for a {job_title} at {company}. "
+            f"With hands-on experience in {skills_highlight} — especially {top_claim.lower().rstrip('.')} — I'd love to see if there's a fit. "
+            f"Could we grab a brief chat over the next few days?{portfolio_line}\n\n"
+            f"Cheers,\n{sender_name}"
         )
 
     return subject, body.strip()

@@ -16,13 +16,13 @@ let _client: Groq | null = null;
 let _workingModel: string | null = null;
 const _failedModels = new Set<string>();
 
-// Only models that are ACTIVE on Groq as of Nov 2026.
-// All of llama3-8b-8192, llama3-70b-8192, mixtral-8x7b-32768, gemma2-9b-it
-// have been permanently decommissioned by Groq. Do NOT add them back.
+// Active JSON-capable models (automatically discovers from Groq /models if primary fails)
 const FALLBACK_MODELS = [
+  "openai/gpt-oss-120b",
+  "openai/gpt-oss-20b",
+  "qwen/qwen3.8-27b",
   "llama-3.3-70b-versatile",
   "llama-3.1-8b-instant",
-  "llama-3.1-70b-versatile",
 ];
 
 function getClient(): Groq {
@@ -67,6 +67,21 @@ function isModelNotFoundError(err: unknown): boolean {
   );
 }
 
+function extractCleanJson(raw: string): string {
+  // Edge-case §4.4: Strip markdown code fences (```json ... ```) and leading/trailing text
+  let cleaned = (raw || "")
+    .replace(/^\s*```(?:json)?\s*/i, "")
+    .replace(/\s*```\s*$/i, "")
+    .trim();
+
+  const firstBrace = cleaned.indexOf("{");
+  const lastBrace = cleaned.lastIndexOf("}");
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    cleaned = cleaned.slice(firstBrace, lastBrace + 1);
+  }
+  return cleaned;
+}
+
 /**
  * Call Groq with JSON mode + Zod validation.
  * Retries on parse/validation failures, injecting the error message.
@@ -82,7 +97,7 @@ export async function callGroq<T>(
     _workingModel ??
     opts.model ??
     process.env.GROQ_MODEL ??
-    "llama-3.3-70b-versatile";
+    "openai/gpt-oss-120b";
   const {
     temperature = 0,
     maxRetries = 2,
@@ -109,24 +124,45 @@ export async function callGroq<T>(
           `[Groq] Attempt ${attempt}/${maxRetries} — model=${currentModel} temp=${temperature}`
         );
 
-        const response = await client.chat.completions.create({
-          model: currentModel,
-          messages: [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: currentUserPrompt },
-          ],
-          response_format: { type: "json_object" },
-          temperature,
-          max_tokens: maxTokens,
-        });
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 55000);
+
+        let response;
+        try {
+          response = await client.chat.completions.create(
+            {
+              model: currentModel,
+              messages: [
+                { role: "system", content: systemPrompt },
+                { role: "user", content: currentUserPrompt },
+              ],
+              response_format: { type: "json_object" },
+              temperature,
+              max_tokens: maxTokens,
+            },
+            { signal: controller.signal }
+          );
+        } finally {
+          clearTimeout(timeoutId);
+        }
 
         const rawContent = response.choices[0]?.message?.content ?? "";
         console.log(
           `[Groq] Response received (${rawContent.length} chars, model=${currentModel}, attempt ${attempt})`
         );
 
-        // Parse JSON
-        const parsed = JSON.parse(rawContent);
+        // Parse JSON after stripping markdown fences
+        const parsed = JSON.parse(extractCleanJson(rawContent));
+
+        // Normalize string enums safely before Zod validation (edge-cases §2.6)
+        if (parsed && typeof parsed === "object" && typeof (parsed as any).confidence === "string") {
+          (parsed as any).confidence = (parsed as any).confidence.toLowerCase();
+        }
+        if (parsed && typeof parsed === "object" && Array.isArray((parsed as any).gaps)) {
+          for (const g of (parsed as any).gaps) {
+            if (g && typeof g.importance === "string") g.importance = g.importance.toLowerCase();
+          }
+        }
 
         // Validate with Zod
         const validated = schema.parse(parsed);
@@ -161,13 +197,21 @@ export async function callGroq<T>(
           );
           currentUserPrompt =
             userPrompt +
-            `\n\n[CORRECTION NEEDED — attempt ${attempt} produced invalid JSON (parse error). Output ONLY valid JSON with no commentary.]`;
+            `\n\n[CORRECTION NEEDED — attempt ${attempt} produced invalid JSON (parse error). Output ONLY valid JSON starting with { and ending with }, with no markdown or commentary.]`;
         } else if (isRateLimitError(err)) {
           const retryAfter = extractRetryAfter(err);
+          const msgLower = ((err as Error)?.message || "").toLowerCase();
+          if (msgLower.includes("per day") || msgLower.includes("tpd") || retryAfter > 10) {
+            console.warn(
+              `[Groq] Model ${currentModel} hit daily/long rate limit (${retryAfter}s). Switching immediately to next fallback model...`
+            );
+            break;
+          }
+          const jitter = Math.random() * 0.5;
           console.warn(
-            `[Groq] Rate limited (429). Waiting ${retryAfter}s before retry.`
+            `[Groq] Rate limited (429). Waiting ${(retryAfter + jitter).toFixed(1)}s before retry.`
           );
-          await sleep(retryAfter * 1000);
+          await sleep((retryAfter + jitter) * 1000);
           continue;
         } else {
           console.error(
@@ -177,7 +221,7 @@ export async function callGroq<T>(
         }
 
         if (attempt < maxRetries) {
-          const wait = Math.pow(2, attempt) * 500;
+          const wait = Math.pow(2, attempt) * 500 + Math.floor(Math.random() * 250);
           await sleep(wait);
         }
       }

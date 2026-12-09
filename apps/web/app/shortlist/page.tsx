@@ -3,7 +3,7 @@
 import React, { useEffect, useRef, useState, useCallback } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { ListFilter, Sparkles, Wand2, ArrowUpRight, CheckSquare, Square, Loader2, FileText, CheckCircle2, AlertCircle, X } from "lucide-react";
+import { ListFilter, SlidersHorizontal, ArrowUpRight, CheckSquare, Square, Loader2, FileText, CheckCircle2, AlertCircle, X, UploadCloud } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -12,6 +12,8 @@ import { getSafeJobUrl } from "@/lib/url-helper";
 
 interface JobRow {
   job_id: string;
+  search_id?: string | null;
+  scraped_at?: string | null;
   title: string;
   company: string;
   source: string;
@@ -22,29 +24,53 @@ interface JobRow {
   match_score?: number | null;
   top_matches?: string[];
   top_gaps?: string[];
+  explanation?: string;
 }
 
 export default function ShortlistPage() {
   const router = useRouter();
-  const { isSearching, searchStatus, progressText } = usePipeline();
+  const {
+    isSearching,
+    searchStatus,
+    progressText,
+    activeSearchId,
+    activeSearchQuery,
+    activeSearchJobIds,
+  } = usePipeline();
   const [jobs, setJobs] = useState<JobRow[]>([]);
+  const [latestSearch, setLatestSearch] = useState<{ search_id: string; query: string } | null>(null);
+  const [viewMode, setViewMode] = useState<"live" | "in_progress" | "all">("live");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(true);
   const [actionStatus, setActionStatus] = useState<string | null>(null);
   const liveRefreshRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const isFetchingJobsRef = useRef<boolean>(false);
+  const wasSearchingRef = useRef<boolean>(false);
 
   // Resume status
-  const [hasResume, setHasResume] = useState<boolean>(true);
-  const [showResumeInput, setShowResumeInput] = useState<boolean>(false);
+  const [hasResume, setHasResume] = useState<boolean>(false);
+  const [candidateName, setCandidateName] = useState<string | null>(null);
+  const [showResumeModal, setShowResumeModal] = useState<boolean>(false);
+  const [uploadTab, setUploadTab] = useState<"file" | "paste">("file");
+  const [isDragging, setIsDragging] = useState<boolean>(false);
   const [resumeText, setResumeText] = useState<string>("");
   const [resumeSaving, setResumeSaving] = useState<boolean>(false);
   const [resumeError, setResumeError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const fetchJobs = async () => {
+  const fetchJobs = useCallback(async () => {
+    if (isFetchingJobsRef.current) return;
+    isFetchingJobsRef.current = true;
     try {
-      const res = await fetch("/api/pipeline/jobs");
+      const res = await fetch("/api/pipeline/jobs", { cache: "no-store" });
       if (res.ok) {
         const data = await res.json();
+        if (typeof data.has_resume === "boolean") {
+          setHasResume(data.has_resume);
+        }
+        if (data.latest_search?.search_id) {
+          setLatestSearch(data.latest_search);
+        }
         if (Array.isArray(data.jobs)) {
           setJobs(data.jobs);
           setLoading(false);
@@ -52,8 +78,11 @@ export default function ShortlistPage() {
         }
       }
     } catch {}
+    finally {
+      isFetchingJobsRef.current = false;
+    }
     setLoading(false);
-  };
+  }, []);
 
   const checkProfile = useCallback(async () => {
     try {
@@ -61,6 +90,11 @@ export default function ShortlistPage() {
       if (res.ok) {
         const data = await res.json();
         setHasResume(Boolean(data.has_resume));
+        if (data.name && data.name !== "Candidate") {
+          setCandidateName(data.name);
+        } else {
+          setCandidateName(null);
+        }
       }
     } catch {}
   }, []);
@@ -69,25 +103,28 @@ export default function ShortlistPage() {
   useEffect(() => {
     fetchJobs();
     checkProfile();
-  }, [checkProfile]);
+  }, [fetchJobs, checkProfile]);
 
-  const saveResume = async () => {
-    if (!resumeText.trim() || resumeText.trim().length < 50) return;
+  const savePastedResume = async (textToSave: string) => {
+    if (!textToSave.trim() || textToSave.trim().length < 50) return;
     setResumeSaving(true);
     setResumeError(null);
     try {
       const res = await fetch("/api/pipeline/profile", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ resume_text: resumeText }),
+        body: JSON.stringify({ resume_text: textToSave }),
       });
-      if (res.ok) {
+      const data = await res.json().catch(() => null);
+      if (res.ok && data) {
         setHasResume(true);
-        setShowResumeInput(false);
-        setActionStatus("Resume saved! Tailoring will now be personalized to your actual experience.");
+        if (data.name && data.name !== "Candidate") setCandidateName(data.name);
+        setShowResumeModal(false);
+        setActionStatus("Resume uploaded — Match Scores updated for your skills & projects!");
+        setTimeout(() => setActionStatus(null), 4000);
+        await fetchJobs();
       } else {
-        const errData = await res.json().catch(() => null);
-        setResumeError(errData?.error?.message || "Failed to save resume.");
+        setResumeError(data?.error?.message || "Failed to save resume.");
       }
     } catch (err) {
       setResumeError((err as Error).message);
@@ -96,9 +133,97 @@ export default function ShortlistPage() {
     }
   };
 
+  const processResumeFile = async (file: File) => {
+    setResumeError(null);
+    const lowerName = file.name.toLowerCase();
+    if (file.type === "text/plain" || lowerName.endsWith(".txt")) {
+      const text = await file.text();
+      setResumeText(text);
+      await savePastedResume(text);
+      return;
+    }
+
+    if (file.type === "application/pdf" || lowerName.endsWith(".pdf")) {
+      setResumeSaving(true);
+      try {
+        const formData = new FormData();
+        formData.append("file", file);
+        const res = await fetch("/api/pipeline/profile", {
+          method: "POST",
+          body: formData,
+        });
+        const data = await res.json().catch(() => null);
+        if (res.ok && data) {
+          setResumeText(data.resume_text || data.resume_preview || "");
+          setHasResume(true);
+          if (data.name && data.name !== "Candidate") setCandidateName(data.name);
+          setShowResumeModal(false);
+          setActionStatus("Resume uploaded — Match Scores calculated from your actual resume!");
+          setTimeout(() => setActionStatus(null), 4000);
+          await fetchJobs();
+        } else {
+          setResumeError(data?.error?.message || "Could not extract text from PDF. Switch to Paste Text tab instead.");
+          setShowResumeModal(true);
+        }
+      } catch (err) {
+        setResumeError((err as Error).message || "Failed to upload PDF.");
+        setShowResumeModal(true);
+      } finally {
+        setResumeSaving(false);
+      }
+      return;
+    }
+
+    setResumeError("Please upload a .pdf or .txt file, or paste your resume text.");
+    setShowResumeModal(true);
+  };
+
+  const clearResume = async () => {
+    setResumeSaving(true);
+    setResumeError(null);
+    try {
+      const res = await fetch("/api/pipeline/profile", { method: "DELETE" });
+      if (res.ok) {
+        setHasResume(false);
+        setCandidateName(null);
+        setResumeText("");
+        setShowResumeModal(false);
+        setActionStatus("Resume cleared — upload a resume to calculate Match Scores.");
+        setTimeout(() => setActionStatus(null), 4000);
+        await fetchJobs();
+      }
+    } catch (err) {
+      setResumeError((err as Error).message);
+    } finally {
+      setResumeSaving(false);
+    }
+  };
+
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    await processResumeFile(file);
+    if (fileInputRef.current) fileInputRef.current.value = "";
+  };
+
+  const handleDropFile = async (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragging(false);
+    const file = e.dataTransfer.files?.[0];
+    if (file) await processResumeFile(file);
+  };
+
+  const saveResume = async () => {
+    await savePastedResume(resumeText);
+  };
+
   // Auto-refresh every 3s while a search is running so newly scraped jobs appear live
   useEffect(() => {
     if (isSearching) {
+      setViewMode("live");
+      setSelectedIds(new Set());
+      wasSearchingRef.current = true;
       liveRefreshRef.current = setInterval(() => {
         fetchJobs();
       }, 3000);
@@ -107,8 +232,10 @@ export default function ShortlistPage() {
         clearInterval(liveRefreshRef.current);
         liveRefreshRef.current = null;
       }
-      // One final refresh when search completes
-      fetchJobs();
+      if (wasSearchingRef.current) {
+        wasSearchingRef.current = false;
+        fetchJobs();
+      }
     }
     return () => {
       if (liveRefreshRef.current) {
@@ -116,7 +243,38 @@ export default function ShortlistPage() {
         liveRefreshRef.current = null;
       }
     };
-  }, [isSearching]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [isSearching, fetchJobs]);
+
+  const effectiveSearchId = activeSearchId || latestSearch?.search_id || null;
+  const effectiveSearchQuery = activeSearchQuery || latestSearch?.query || null;
+
+  const liveSearchJobs = React.useMemo(() => {
+    if (!effectiveSearchId && activeSearchJobIds.length === 0) return [];
+    const idSet = new Set(activeSearchJobIds);
+    return jobs.filter(
+      (j) =>
+        (effectiveSearchId && j.search_id === effectiveSearchId) ||
+        idSet.has(j.job_id)
+    );
+  }, [jobs, effectiveSearchId, activeSearchJobIds]);
+
+  const inProgressJobs = React.useMemo(
+    () => jobs.filter((j) => !["discovered", "matched", "skipped"].includes(j.state)),
+    [jobs]
+  );
+
+  // If user has never run a search and only history exists, fall back from "live" to "all"
+  useEffect(() => {
+    if (!loading && !isSearching && !effectiveSearchId && viewMode === "live" && liveSearchJobs.length === 0 && jobs.length > 0) {
+      setViewMode("all");
+    }
+  }, [loading, isSearching, effectiveSearchId, viewMode, liveSearchJobs.length, jobs.length]);
+
+  const displayedJobs = React.useMemo(() => {
+    if (viewMode === "live") return liveSearchJobs;
+    if (viewMode === "in_progress") return inProgressJobs;
+    return jobs;
+  }, [viewMode, liveSearchJobs, inProgressJobs, jobs]);
 
   const toggleSelect = (id: string) => {
     setSelectedIds((prev) => {
@@ -128,10 +286,10 @@ export default function ShortlistPage() {
   };
 
   const toggleAll = () => {
-    if (selectedIds.size === jobs.length) {
+    if (selectedIds.size === displayedJobs.length && displayedJobs.length > 0) {
       setSelectedIds(new Set());
     } else {
-      setSelectedIds(new Set(jobs.map((j) => j.job_id)));
+      setSelectedIds(new Set(displayedJobs.map((j) => j.job_id)));
     }
   };
 
@@ -139,38 +297,52 @@ export default function ShortlistPage() {
     if (selectedIds.size === 0) return;
 
     if (!hasResume) {
-      setShowResumeInput(true);
-      setActionStatus("Please drop your resume below first so tailoring uses your actual experience.");
+      setUploadTab("file");
+      setResumeError(null);
+      setShowResumeModal(true);
+      setActionStatus("Upload or paste your resume first to unlock personalized scoring & tailoring.");
+      setTimeout(() => setActionStatus(null), 4000);
       return;
     }
 
     setActionStatus(`Starting tailoring for ${selectedIds.size} opportunities...`);
 
+    let started = 0;
+    let firstError: string | null = null;
     for (const id of Array.from(selectedIds)) {
       try {
-        await fetch(`/api/pipeline/jobs/${id}`, {
-          method: "PATCH",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action: "shortlist" }),
-        });
         const tailorRes = await fetch(`/api/pipeline/jobs/${id}/tailor`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ profile_id: "prof_default" }),
         });
-        if (!tailorRes.ok) {
+        if (tailorRes.ok) {
+          started++;
+        } else {
           const errData = await tailorRes.json().catch(() => null);
+          const msg = errData?.error?.message || `HTTP ${tailorRes.status}`;
+          if (!firstError) firstError = msg;
           console.warn(`[shortlist] Tailor error for ${id}:`, errData);
         }
       } catch (err) {
+        if (!firstError) firstError = (err as Error).message;
         console.error(`[shortlist] Failed to tailor job ${id}:`, err);
       }
     }
 
-    setActionStatus("Tailoring runs initiated! Redirecting to Jobs workspace...");
+    if (started === 0 && firstError) {
+      setActionStatus(`Could not start tailoring: ${firstError}`);
+      return;
+    }
+
+    setActionStatus(
+      firstError
+        ? `Started tailoring for ${started}/${selectedIds.size} roles (${firstError}). Redirecting to Tailoring & Outreach...`
+        : `Tailoring started for ${started} role${started === 1 ? "" : "s"}! Redirecting to Tailoring & Outreach...`
+    );
     setTimeout(() => {
       router.push("/jobs");
-    }, 1500);
+    }, 1000);
   };
 
   return (
@@ -179,111 +351,322 @@ export default function ShortlistPage() {
         <div>
           <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-foreground flex items-center gap-2">
             <ListFilter className="h-6 w-6 text-primary" />
-            Opportunity Shortlist
+            Discovered Opportunities
           </h1>
           <p className="text-muted-foreground text-sm">
-            Opportunities pre-scored against your candidate profile. Select top matches to tailor.
+            Roles found across startup feeds. Upload your resume to calculate Match Scores, then select roles for tailoring.
           </p>
         </div>
 
-        <div className="flex items-center gap-3">
-          {hasResume ? (
-            <span className="inline-flex items-center gap-1.5 text-xs text-emerald-700 bg-emerald-50 px-3 py-1.5 rounded-full border border-emerald-200">
-              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
-              Resume connected
+        <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".pdf,.txt,application/pdf,text/plain"
+            className="hidden"
+            onChange={handleFileUpload}
+          />
+          <button
+            type="button"
+            title={
+              hasResume
+                ? `${candidateName ? `Uploaded (${candidateName})` : "Resume uploaded"} — drop a new file or click to replace`
+                : "Drop a PDF/TXT resume here or click to upload"
+            }
+            onClick={() => {
+              setUploadTab("file");
+              setResumeError(null);
+              setShowResumeModal(true);
+            }}
+            onDragOver={(e) => {
+              e.preventDefault();
+              setIsDragging(true);
+            }}
+            onDragLeave={() => setIsDragging(false)}
+            onDrop={handleDropFile}
+            className={`inline-flex h-9 items-center gap-1.5 rounded-full px-3.5 text-[13px] font-medium transition-all whitespace-nowrap cursor-pointer ${
+              isDragging
+                ? "bg-orange-50/80 text-gray-900 ring-2 ring-[#c2410c] shadow-xs"
+                : hasResume
+                ? "border border-emerald-200 bg-emerald-50/80 text-emerald-800 hover:bg-emerald-100/70 hover:border-emerald-300 shadow-xs"
+                : "bg-white text-gray-800 shadow-[inset_0_0_0_1px_rgba(0,0,0,0.09)] hover:shadow-[inset_0_0_0_1px_rgba(0,0,0,0.2)]"
+            }`}
+          >
+            {resumeSaving ? (
+              <Loader2 className="h-3.5 w-3.5 text-[#c2410c] animate-spin shrink-0" />
+            ) : isDragging ? (
+              <UploadCloud className="h-4 w-4 text-[#c2410c] shrink-0" />
+            ) : hasResume ? (
+              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 shrink-0" />
+            ) : (
+              <FileText className="h-4 w-4 text-[#c2410c] shrink-0" />
+            )}
+            <span>
+              {resumeSaving
+                ? "Uploading..."
+                : isDragging
+                ? "Drop file here"
+                : hasResume
+                ? "Uploaded"
+                : "Drop your resume"}
             </span>
-          ) : (
-            <button
-              type="button"
-              onClick={() => setShowResumeInput(!showResumeInput)}
-              className="inline-flex h-8 items-center gap-1.5 rounded-full bg-white/80 pr-3 pl-2 text-[13.5px] font-medium text-foreground/80 shadow-[inset_0_0_0_1px_rgba(0,0,0,0.08)] backdrop-blur transition-colors hover:text-foreground cursor-pointer"
-            >
-              <FileText className="h-4 w-4 text-[#c2410c]" />
-              <span>Drop your resume</span>
-            </button>
-          )}
+          </button>
 
           <Button
             variant="default"
             disabled={selectedIds.size === 0}
             onClick={handleTailorSelected}
-            className="gap-2 font-medium"
+            className="h-9 px-4 gap-2 font-medium whitespace-nowrap shrink-0"
           >
-            <Wand2 className="h-4 w-4" />
-            Tailor Selected ({selectedIds.size})
+            <SlidersHorizontal className="h-4 w-4 shrink-0" />
+            <span>Tailor Selected ({selectedIds.size})</span>
           </Button>
         </div>
       </div>
 
-      {/* Expandable resume input if user hasn't uploaded or wants to update */}
-      {showResumeInput && (
-        <div className="rounded-xl border border-gray-200 bg-white shadow-sm p-4 space-y-3 animate-in fade-in duration-150">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <FileText className="h-4 w-4 text-[#c2410c]" />
-              <span className="text-sm font-semibold text-gray-900">Your Resume</span>
-              <span className="text-xs text-gray-500">(required for personalized tailoring)</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setShowResumeInput(false)}
-              className="text-gray-400 hover:text-gray-600 cursor-pointer"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
-
-          <p className="text-xs text-gray-500 leading-relaxed">
-            Paste your resume text below. The AI rewrites bullets truthfully from your actual experience without fabricating claims.
-          </p>
-
-          <textarea
-            className="w-full min-h-[140px] max-h-[300px] bg-gray-50 rounded-lg border border-gray-200 px-3 py-2 text-xs font-mono text-gray-800 placeholder-gray-400 focus:outline-none focus:border-gray-400 focus:ring-1 focus:ring-gray-300 resize-y"
-            placeholder="Paste your full resume text here..."
-            value={resumeText}
-            onChange={(e) => setResumeText(e.target.value)}
-          />
-
-          <div className="flex items-center justify-between">
-            <span className="text-xs text-gray-400">
-              {resumeText.trim().length < 50 && resumeText.trim().length > 0 && "Minimum 50 characters required"}
+      {/* Prompt banner when jobs exist but resume is not yet uploaded */}
+      {!hasResume && !loading && (
+        <div className="rounded-xl border border-amber-200/80 bg-amber-50/60 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 text-xs text-amber-900">
+            <FileText className="h-4 w-4 text-[#c2410c] shrink-0" />
+            <span>
+              <strong>Match Score pending:</strong> Upload a PDF/TXT or paste your resume to calculate Match Scores from your skills &amp; projects.
             </span>
-            <div className="flex items-center gap-2">
-              {resumeSaving && <span className="text-xs text-gray-500 flex items-center gap-1"><Loader2 className="h-3 w-3 animate-spin" /> Saving...</span>}
-              <button
-                type="button"
-                disabled={resumeSaving || resumeText.trim().length < 50}
-                onClick={saveResume}
-                className="px-4 py-1.5 rounded-full bg-gray-900 text-white text-xs font-medium hover:bg-gray-800 transition-colors disabled:opacity-50 cursor-pointer"
-              >
-                Save &amp; Continue
-              </button>
-            </div>
           </div>
-
-          {resumeError && (
-            <div className="text-xs text-red-600 flex items-center gap-1 bg-red-50 rounded-lg px-3 py-2">
-              <AlertCircle className="h-3 w-3 shrink-0" />
-              {resumeError}
-            </div>
-          )}
+          <button
+            type="button"
+            onClick={() => {
+              setUploadTab("file");
+              setResumeError(null);
+              setShowResumeModal(true);
+            }}
+            className="shrink-0 px-3.5 py-1.5 rounded-full bg-gray-900 text-white text-xs font-medium hover:bg-gray-800 transition-colors cursor-pointer whitespace-nowrap"
+          >
+            Upload or Paste Resume
+          </button>
         </div>
       )}
 
-      {/* Live search banner while scraping is active */}
-      {isSearching && (
-        <div className="p-3.5 rounded-lg bg-blue-50 border border-blue-200 text-xs font-mono text-blue-700 flex items-center gap-2">
-          <Loader2 className="h-4 w-4 animate-spin shrink-0" />
-          <span>{progressText || searchStatus || "Scraping sources... Jobs will appear as each source completes."}</span>
+      {/* Centered Resume Upload Modal */}
+      {showResumeModal && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 backdrop-blur-xs px-4 animate-in fade-in duration-150"
+          onClick={() => setShowResumeModal(false)}
+        >
+          <div
+            className="w-full max-w-lg rounded-2xl bg-white border border-gray-200 shadow-2xl p-6 text-left space-y-5"
+            onClick={(e) => e.stopPropagation()}
+            onDragOver={(e) => e.preventDefault()}
+            onDrop={handleDropFile}
+          >
+            <div className="flex items-start justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="h-9 w-9 rounded-xl bg-orange-50 border border-orange-100 flex items-center justify-center">
+                  <FileText className="h-4 w-4 text-[#c2410c]" />
+                </div>
+                <div>
+                  <h3 className="text-base font-semibold text-gray-900">Upload your resume</h3>
+                  <p className="text-xs text-gray-500">Match scores &amp; bullet tailoring are computed from your resume</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowResumeModal(false)}
+                className="p-1 rounded-lg text-gray-400 hover:text-gray-700 hover:bg-gray-100 cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 p-1 rounded-xl bg-gray-100 text-xs font-medium">
+              <button
+                type="button"
+                onClick={() => setUploadTab("file")}
+                className={`py-2 rounded-lg transition-all cursor-pointer ${
+                  uploadTab === "file"
+                    ? "bg-white text-gray-900 shadow-xs"
+                    : "text-gray-500 hover:text-gray-800"
+                }`}
+              >
+                Upload PDF / TXT
+              </button>
+              <button
+                type="button"
+                onClick={() => setUploadTab("paste")}
+                className={`py-2 rounded-lg transition-all cursor-pointer ${
+                  uploadTab === "paste"
+                    ? "bg-white text-gray-900 shadow-xs"
+                    : "text-gray-500 hover:text-gray-800"
+                }`}
+              >
+                Paste Text
+              </button>
+            </div>
+
+            {uploadTab === "file" ? (
+              <div
+                role="button"
+                tabIndex={0}
+                onClick={() => !resumeSaving && fileInputRef.current?.click()}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") fileInputRef.current?.click();
+                }}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setIsDragging(true);
+                }}
+                onDragLeave={() => setIsDragging(false)}
+                onDrop={handleDropFile}
+                className={`group rounded-2xl border-2 border-dashed px-6 py-10 text-center transition-all cursor-pointer ${
+                  isDragging
+                    ? "border-[#c2410c] bg-orange-50/70"
+                    : "border-gray-200 hover:border-gray-400 hover:bg-gray-50/70"
+                }`}
+              >
+                <div className="mx-auto mb-3 h-11 w-11 rounded-full bg-gray-100 group-hover:bg-white border border-gray-200 flex items-center justify-center transition-colors">
+                  {resumeSaving ? (
+                    <Loader2 className="h-5 w-5 text-[#c2410c] animate-spin" />
+                  ) : (
+                    <UploadCloud className="h-5 w-5 text-gray-700" />
+                  )}
+                </div>
+                <div className="text-sm font-medium text-gray-900">
+                  {resumeSaving
+                    ? "Extracting resume & scoring roles..."
+                    : isDragging
+                    ? "Release to upload your resume"
+                    : "Click to upload or drag & drop"}
+                </div>
+                <div className="mt-1 text-xs text-gray-500">
+                  Supports PDF (.pdf) or plain text (.txt)
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <textarea
+                  className="w-full min-h-[180px] max-h-[320px] bg-gray-50 rounded-xl border border-gray-200 px-3.5 py-3 text-xs font-sans text-gray-800 placeholder-gray-400 focus:outline-none focus:border-gray-400 focus:ring-1 focus:ring-gray-300 resize-y"
+                  placeholder="Paste your resume content here (education, skills, projects, experience)..."
+                  value={resumeText}
+                  onChange={(e) => {
+                    setResumeText(e.target.value);
+                    setResumeError(null);
+                  }}
+                />
+                <div className="flex items-center justify-between">
+                  <span className="text-xs text-gray-500">
+                    {resumeText.trim().length > 0 && resumeText.trim().length < 50
+                      ? "Minimum 50 characters required"
+                      : `${resumeText.trim().length} characters`}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={resumeSaving || resumeText.trim().length < 50}
+                    onClick={saveResume}
+                    className="px-5 py-2 rounded-full bg-gray-900 text-white text-xs font-medium hover:bg-gray-800 transition-colors disabled:opacity-50 cursor-pointer flex items-center gap-1.5"
+                  >
+                    {resumeSaving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    <span>Save &amp; Score Roles</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {resumeError && (
+              <div className="text-xs text-red-600 flex items-center gap-1.5 bg-red-50 border border-red-100 rounded-xl px-3.5 py-2.5">
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                <span>{resumeError}</span>
+              </div>
+            )}
+
+            {hasResume && (
+              <div className="flex items-center justify-between pt-2 border-t border-gray-100 text-xs text-gray-500">
+                <span>
+                  Current status: <strong className="text-emerald-700">Uploaded</strong>
+                  {candidateName ? ` (${candidateName})` : ""}
+                </span>
+                <button
+                  type="button"
+                  disabled={resumeSaving}
+                  onClick={clearResume}
+                  className="text-red-600 hover:underline font-medium cursor-pointer"
+                >
+                  Remove resume
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       )}
 
       {actionStatus && (
         <div className="p-3.5 rounded-lg bg-primary/10 border border-primary/30 text-xs font-mono text-primary flex items-center gap-2">
-          <Sparkles className="h-4 w-4 animate-spin" />
+          <CheckCircle2 className="h-4 w-4 shrink-0" />
           <span>{actionStatus}</span>
         </div>
       )}
+
+      {/* View Mode Filter Bar: separates Live Search Results from Past History */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex flex-wrap items-center gap-1.5 bg-secondary/40 p-1 rounded-xl border border-border/50">
+          <button
+            type="button"
+            onClick={() => {
+              setViewMode("live");
+              setSelectedIds(new Set());
+            }}
+            className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+              viewMode === "live"
+                ? "bg-white text-gray-900 shadow-xs font-semibold"
+                : "text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            Live Search ({liveSearchJobs.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setViewMode("in_progress");
+              setSelectedIds(new Set());
+            }}
+            className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+              viewMode === "in_progress"
+                ? "bg-white text-gray-900 shadow-xs font-semibold"
+                : "text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            In Progress ({inProgressJobs.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setViewMode("all");
+              setSelectedIds(new Set());
+            }}
+            className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
+              viewMode === "all"
+                ? "bg-white text-gray-900 shadow-xs font-semibold"
+                : "text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            All History ({jobs.length})
+          </button>
+        </div>
+
+        <div className="flex items-center gap-2.5">
+          {isSearching ? (
+            <div className="inline-flex items-center gap-2 rounded-full border border-emerald-200 bg-emerald-50/80 px-3 py-1 text-xs font-sans text-emerald-900">
+              <span className="h-2 w-2 rounded-full bg-[#25D366] animate-pulse shrink-0" />
+              <span className="truncate max-w-sm">
+                {progressText || searchStatus || "Fetching live roles..."}
+              </span>
+            </div>
+          ) : viewMode === "live" && effectiveSearchQuery ? (
+            <div className="text-xs text-muted-foreground font-mono truncate max-w-md">
+              Query: <span className="text-foreground font-semibold">&quot;{effectiveSearchQuery}&quot;</span>
+            </div>
+          ) : null}
+        </div>
+      </div>
 
       <Card className="border-border/60 bg-card/60 backdrop-blur overflow-hidden">
         <div className="overflow-x-auto">
@@ -292,7 +675,7 @@ export default function ShortlistPage() {
               <tr className="border-b border-border/50 bg-secondary/30 text-xs text-muted-foreground font-semibold uppercase tracking-wider">
                 <th className="p-4 w-12 text-center">
                   <button onClick={toggleAll} className="text-muted-foreground hover:text-foreground">
-                    {selectedIds.size > 0 && selectedIds.size === jobs.length ? (
+                    {selectedIds.size > 0 && selectedIds.size === displayedJobs.length ? (
                       <CheckSquare className="h-4 w-4 text-primary" />
                     ) : (
                       <Square className="h-4 w-4" />
@@ -304,29 +687,44 @@ export default function ShortlistPage() {
                 <th className="p-4">Posted</th>
                 <th className="p-4">Match Score</th>
                 <th className="p-4">Top Matches &amp; Gaps</th>
-                <th className="p-4 text-right">Action</th>
+                <th className="p-4 text-right">Listing</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-border/40">
-              {loading && jobs.length === 0 ? (
+              {loading && displayedJobs.length === 0 ? (
                 <tr>
                   <td colSpan={7} className="p-8 text-center text-muted-foreground text-sm">
                     <Loader2 className="h-5 w-5 animate-spin mx-auto mb-2" />
                     Loading opportunities...
                   </td>
                 </tr>
-              ) : jobs.length === 0 ? (
+              ) : displayedJobs.length === 0 ? (
                 <tr>
-                  <td colSpan={7} className="p-8 text-center text-muted-foreground text-sm">
-                    {isSearching
-                      ? "Scraping in progress — first jobs will appear here shortly..."
-                      : "No opportunities yet. Run a search to discover jobs."}
+                  <td colSpan={7} className="p-8 text-center text-muted-foreground text-sm space-y-2">
+                    <div>
+                      {isSearching
+                        ? "Fetching live results — roles will appear here momentarily."
+                        : viewMode === "live"
+                        ? "No live jobs found for this search yet. Try broadening your query or switch to All History."
+                        : viewMode === "in_progress"
+                        ? "No tailored or in-progress jobs yet."
+                        : "No opportunities yet. Run a search to discover jobs."}
+                    </div>
+                    {!isSearching && viewMode === "live" && jobs.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setViewMode("all")}
+                        className="text-xs font-medium text-primary hover:underline cursor-pointer"
+                      >
+                        View All History ({jobs.length} past roles) →
+                      </button>
+                    )}
                   </td>
                 </tr>
               ) : (
-                jobs.map((job) => {
+                displayedJobs.map((job) => {
                   const isSelected = selectedIds.has(job.job_id);
-                  const score = job.match_score ?? 70;
+                  const score = hasResume ? job.match_score : null;
 
                   return (
                     <tr
@@ -349,12 +747,13 @@ export default function ShortlistPage() {
                       </td>
 
                       <td className="p-4 font-medium text-foreground">
-                        <Link
-                          href={`/job/${job.job_id}`}
-                          className="font-semibold text-base text-gray-900 hover:text-primary hover:underline transition-colors block"
+                        <button
+                          type="button"
+                          onClick={() => toggleSelect(job.job_id)}
+                          className="text-left font-semibold text-base text-gray-900 hover:text-primary transition-colors block cursor-pointer"
                         >
                           {job.title}
-                        </Link>
+                        </button>
                         <div className="text-xs text-muted-foreground">{job.company}</div>
                       </td>
 
@@ -369,22 +768,41 @@ export default function ShortlistPage() {
                       </td>
 
                       <td className="p-4">
-                        <span
-                          className={`inline-flex items-center px-2.5 py-1 rounded-md text-xs font-mono font-semibold ${
-                            score >= 80
-                              ? "bg-emerald-500/10 text-emerald-600 border border-emerald-500/20"
-                              : score >= 60
-                              ? "bg-amber-500/10 text-amber-600 border border-amber-500/20"
-                              : "bg-gray-100 text-gray-600 border border-gray-200"
-                          }`}
-                        >
-                          {score}%
-                        </span>
+                        {score === null || score === undefined ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setUploadTab("file");
+                              setResumeError(null);
+                              setShowResumeModal(true);
+                            }}
+                            className="inline-flex items-center px-2.5 py-1 rounded-md text-xs font-mono text-gray-500 bg-gray-100 hover:bg-gray-200 border border-gray-200 cursor-pointer whitespace-nowrap"
+                          >
+                            Add resume
+                          </button>
+                        ) : (
+                          <span
+                            title={job.explanation || ""}
+                            className={`inline-flex items-center px-2.5 py-1 rounded-md text-xs font-mono font-semibold ${
+                              score >= 75
+                                ? "bg-emerald-500/10 text-emerald-600 border border-emerald-500/20"
+                                : score >= 50
+                                ? "bg-amber-500/10 text-amber-600 border border-amber-500/20"
+                                : "bg-gray-100 text-gray-600 border border-gray-200"
+                            }`}
+                          >
+                            {score}%
+                          </span>
+                        )}
                       </td>
 
                       <td className="p-4 space-y-1">
                         <div className="flex flex-wrap gap-1">
-                          {job.top_matches && job.top_matches.length > 0 ? (
+                          {score === null || score === undefined ? (
+                            <span className="text-[11px] text-muted-foreground font-mono">
+                              Awaiting resume
+                            </span>
+                          ) : job.top_matches && job.top_matches.length > 0 ? (
                             job.top_matches.map((m) => (
                               <span
                                 key={m}
@@ -394,9 +812,11 @@ export default function ShortlistPage() {
                               </span>
                             ))
                           ) : (
-                            <span className="text-[11px] text-muted-foreground font-mono">No direct overlap</span>
+                            <span className="text-[11px] text-muted-foreground font-mono">No direct skill overlap</span>
                           )}
-                          {job.top_gaps &&
+                          {score !== null &&
+                            score !== undefined &&
+                            job.top_gaps &&
                             job.top_gaps.map((g) => (
                               <span
                                 key={g}
@@ -409,12 +829,18 @@ export default function ShortlistPage() {
                       </td>
 
                       <td className="p-4 text-right">
-                        <Link
-                          href={`/job/${job.job_id}`}
-                          className="inline-flex items-center gap-1 text-xs font-semibold text-primary hover:underline"
-                        >
-                          Workspace <ArrowUpRight className="h-3.5 w-3.5" />
-                        </Link>
+                        {getSafeJobUrl(job) ? (
+                          <a
+                            href={getSafeJobUrl(job)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-xs font-medium text-gray-600 hover:text-primary hover:underline whitespace-nowrap"
+                          >
+                            View Post <ArrowUpRight className="h-3.5 w-3.5" />
+                          </a>
+                        ) : (
+                          <span className="text-xs text-muted-foreground font-mono">—</span>
+                        )}
                       </td>
                     </tr>
                   );

@@ -46,12 +46,13 @@ def get_remaining_sends() -> Tuple[int, int]:
 
 def sleep_jitter(dry_run: bool = True) -> float:
     """
-    Random 3-8 s sleep before each real send to prevent burst spam flags.
-    No-op during dry run or automated testing.
+    Optional delay before each real send (default 0.0s for low-latency interactive dispatch).
+    Configure OUTREACH_SEND_DELAY_SECONDS > 0 for batch pacing if desired.
     """
     if dry_run or os.environ.get("TEST_MODE") == "1" or os.environ.get("PYTEST_CURRENT_TEST"):
         return 0.0
 
-    duration = random.uniform(3.0, 8.0)
-    time.sleep(duration)
+    duration = float(os.environ.get("OUTREACH_SEND_DELAY_SECONDS", "0.0") or 0.0)
+    if duration > 0:
+        time.sleep(duration)
     return duration

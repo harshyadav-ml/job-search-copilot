@@ -65,7 +65,7 @@ PLACEHOLDER_PATTERNS: List[str] = [
     r"\bNone\b",                  # Literal "None"
     r"\bnull\b",                  # Literal "null"
     r"\bundefined\b",             # Literal "undefined"
-    r"^(hi|hello|dear)\s*,",       # Empty salutation "Hi ,"
+    r"^(hi|hello|dear)\s+,",      # Dangling salutation like "Hi ," (missing name substitution)
 ]
 
 
@@ -146,12 +146,24 @@ def validate_email_content(
 
     # Normalize ledger data
     approved_skills: Set[str] = set()
+    approved_claims_text_parts: List[str] = []
     forbidden_terms: List[Dict[str, str]] = []
     if evidence_ledger:
         if hasattr(evidence_ledger, "approved_skills"):
             approved_skills = {s.lower().strip() for s in evidence_ledger.approved_skills if s}
         elif isinstance(evidence_ledger, dict) and "approved_skills" in evidence_ledger:
             approved_skills = {s.lower().strip() for s in evidence_ledger["approved_skills"] if s}
+
+        if hasattr(evidence_ledger, "approved_claims"):
+            for ac in evidence_ledger.approved_claims:
+                txt = ac.text if hasattr(ac, "text") else (ac.get("text", "") if isinstance(ac, dict) else "")
+                if txt:
+                    approved_claims_text_parts.append(txt.lower())
+        elif isinstance(evidence_ledger, dict) and "approved_claims" in evidence_ledger:
+            for ac in evidence_ledger["approved_claims"]:
+                txt = ac.get("text", "") if isinstance(ac, dict) else ""
+                if txt:
+                    approved_claims_text_parts.append(txt.lower())
 
         if hasattr(evidence_ledger, "forbidden_claims"):
             for fc in evidence_ledger.forbidden_claims:
@@ -167,6 +179,7 @@ def validate_email_content(
                     forbidden_terms.append({"term": term, "reason": reason})
 
     jd_lower = (jd_text or "").lower()
+    claims_lower = " ".join(approved_claims_text_parts)
 
     # 4. claims_in_ledger
     # Extract technical tokens in body
@@ -174,8 +187,8 @@ def validate_email_content(
     unsupported_tech = []
     for tech in TECH_LEXICON:
         if tech in body_tokens or re.search(rf"\b{re.escape(tech)}\b", cleaned_body, re.IGNORECASE):
-            # Must appear in approved_skills OR JD text
-            if tech not in approved_skills and tech not in jd_lower:
+            # Must appear in approved_skills, approved_claims text, OR JD text
+            if tech not in approved_skills and tech not in claims_lower and tech not in jd_lower:
                 unsupported_tech.append(tech)
 
     if not unsupported_tech:

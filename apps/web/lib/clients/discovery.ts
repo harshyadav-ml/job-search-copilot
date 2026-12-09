@@ -75,6 +75,6 @@ export class DiscoveryClient extends BaseServiceClient {
   }
 
   async healthz(): Promise<{ status: string }> {
-    return this.request("/healthz", { method: "GET" });
+    return this.request("/healthz", { method: "GET", maxRetries: 0, timeoutMs: 3000 });
   }
 }

@@ -86,6 +86,8 @@ def _persist_to_sqlite(raw_path: str, search_id: str, query: str, parsed_json: s
                     job_type, tags, source, also_found_on, listing_contacts, scraped_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (job_id) DO UPDATE SET
+                    search_id = COALESCE(excluded.search_id, jobs.search_id),
+                    scraped_at = COALESCE(excluded.scraped_at, jobs.scraped_at),
                     also_found_on = excluded.also_found_on,
                     listing_contacts = excluded.listing_contacts;
                 """,
@@ -159,7 +161,8 @@ def persist_search_and_jobs(
                             ON CONFLICT (job_id) DO UPDATE SET
                                 also_found_on = EXCLUDED.also_found_on,
                                 listing_contacts = EXCLUDED.listing_contacts,
-                                search_id = COALESCE(jobs.search_id, EXCLUDED.search_id);
+                                search_id = COALESCE(EXCLUDED.search_id, jobs.search_id),
+                                scraped_at = COALESCE(EXCLUDED.scraped_at, jobs.scraped_at);
                             """,
                             (
                                 job_dict["job_id"],
@@ -181,6 +184,11 @@ def persist_search_and_jobs(
                                 job_dict.get("scraped_at"),
                             ),
                         )
+            try:
+                sqlite_path = _resolve_sqlite_path(db_url)
+                _persist_to_sqlite(sqlite_path, search_id, query, parsed_json, status_json, jobs)
+            except Exception:
+                pass
             return
         except Exception as pg_err:
             logger.info("PostgreSQL unavailable (%s); persisting to local SQLite storage.", pg_err)
@@ -201,82 +209,82 @@ def get_job_by_id(job_id: str) -> Optional[Dict[str, Any]]:
 
     try:
         if db_url.startswith("postgres://") or db_url.startswith("postgresql://"):
-            import psycopg
+            try:
+                import psycopg
 
-            with psycopg.connect(db_url) as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        """
-                        SELECT job_id, search_id, title, company, location, description,
-                               description_html_removed, salary, url, apply_url, posted_date,
-                               job_type, tags, source, also_found_on, listing_contacts, scraped_at
-                        FROM jobs WHERE job_id = %s;
-                        """,
-                        (job_id,),
-                    )
-                    row = cur.fetchone()
-                    if not row:
-                        return None
-                    return {
-                        "job_id": row[0],
-                        "search_id": row[1],
-                        "title": row[2],
-                        "company": row[3],
-                        "location": row[4],
-                        "description": row[5],
-                        "description_html_removed": row[6],
-                        "salary": row[7],
-                        "url": row[8],
-                        "apply_url": row[9],
-                        "posted_date": row[10],
-                        "job_type": row[11],
-                        "tags": row[12] if isinstance(row[12], list) else json.loads(row[12] or "[]"),
-                        "source": row[13],
-                        "also_found_on": row[14] if isinstance(row[14], list) else json.loads(row[14] or "[]"),
-                        "listing_contacts": row[15] if isinstance(row[15], list) else json.loads(row[15] or "[]"),
-                        "scraped_at": str(row[16]),
-                    }
-        else:
-            raw_path = db_url.replace("file:", "").replace("sqlite:///", "").replace("sqlite://", "")
-            if not raw_path:
-                raw_path = "dev.db"
-            if not os.path.isabs(raw_path):
-                raw_path = os.path.abspath(raw_path)
+                with psycopg.connect(db_url, connect_timeout=5) as conn:
+                    with conn.cursor() as cur:
+                        cur.execute(
+                            """
+                            SELECT job_id, search_id, title, company, location, description,
+                                   description_html_removed, salary, url, apply_url, posted_date,
+                                   job_type, tags, source, also_found_on, listing_contacts, scraped_at
+                            FROM jobs WHERE job_id = %s;
+                            """,
+                            (job_id,),
+                        )
+                        row = cur.fetchone()
+                        if row:
+                            return {
+                                "job_id": row[0],
+                                "search_id": row[1],
+                                "title": row[2],
+                                "company": row[3],
+                                "location": row[4],
+                                "description": row[5],
+                                "description_html_removed": row[6],
+                                "salary": row[7],
+                                "url": row[8],
+                                "apply_url": row[9],
+                                "posted_date": row[10],
+                                "job_type": row[11],
+                                "tags": row[12] if isinstance(row[12], list) else json.loads(row[12] or "[]"),
+                                "source": row[13],
+                                "also_found_on": row[14] if isinstance(row[14], list) else json.loads(row[14] or "[]"),
+                                "listing_contacts": row[15] if isinstance(row[15], list) else json.loads(row[15] or "[]"),
+                                "scraped_at": str(row[16]),
+                            }
+            except Exception as pg_err:
+                logger.info("PostgreSQL unavailable for job lookup (%s); checking SQLite.", pg_err)
 
-            conn = sqlite3.connect(raw_path)
-            cur = conn.cursor()
-            cur.execute(
-                """
-                SELECT job_id, search_id, title, company, location, description,
-                       description_html_removed, salary, url, apply_url, posted_date,
-                       job_type, tags, source, also_found_on, listing_contacts, scraped_at
-                FROM jobs WHERE job_id = ?;
-                """,
-                (job_id,),
-            )
-            row = cur.fetchone()
-            conn.close()
-            if not row:
-                return None
-            return {
-                "job_id": row[0],
-                "search_id": row[1],
-                "title": row[2],
-                "company": row[3],
-                "location": row[4],
-                "description": row[5],
-                "description_html_removed": bool(row[6]),
-                "salary": row[7],
-                "url": row[8],
-                "apply_url": row[9],
-                "posted_date": row[10],
-                "job_type": row[11],
-                "tags": json.loads(row[12] or "[]"),
-                "source": row[13],
-                "also_found_on": json.loads(row[14] or "[]"),
-                "listing_contacts": json.loads(row[15] or "[]"),
-                "scraped_at": str(row[16]),
-            }
+        raw_path = _resolve_sqlite_path(db_url)
+        if not os.path.exists(raw_path):
+            return None
+
+        conn = sqlite3.connect(raw_path)
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT job_id, search_id, title, company, location, description,
+                   description_html_removed, salary, url, apply_url, posted_date,
+                   job_type, tags, source, also_found_on, listing_contacts, scraped_at
+            FROM jobs WHERE job_id = ?;
+            """,
+            (job_id,),
+        )
+        row = cur.fetchone()
+        conn.close()
+        if not row:
+            return None
+        return {
+            "job_id": row[0],
+            "search_id": row[1],
+            "title": row[2],
+            "company": row[3],
+            "location": row[4],
+            "description": row[5],
+            "description_html_removed": bool(row[6]),
+            "salary": row[7],
+            "url": row[8],
+            "apply_url": row[9],
+            "posted_date": row[10],
+            "job_type": row[11],
+            "tags": json.loads(row[12] or "[]"),
+            "source": row[13],
+            "also_found_on": json.loads(row[14] or "[]"),
+            "listing_contacts": json.loads(row[15] or "[]"),
+            "scraped_at": str(row[16]),
+        }
     except Exception as exc:
         logger.warning("Error fetching job %s: %s", job_id, exc)
         return None

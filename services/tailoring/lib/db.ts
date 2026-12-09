@@ -41,8 +41,17 @@ async function createClientAsync(): Promise<DbClient> {
         }
         const pool = new Pool({
           connectionString: cleanUrl,
-          connectionTimeoutMillis: 5000,
+          connectionTimeoutMillis: 15000,
+          query_timeout: 15000,
+          statement_timeout: 15000,
+          idleTimeoutMillis: 20000,
+          max: 5,
+          keepAlive: true,
+          keepAliveInitialDelayMillis: 10000,
           ssl: { rejectUnauthorized: false },
+        });
+        pool.on("error", (err: Error) => {
+          console.warn("[db] Unexpected idle PostgreSQL pool error:", err.message);
         });
 
         // Quick probe to verify database server is actually reachable

@@ -182,6 +182,6 @@ export class TailoringClient extends BaseServiceClient {
   }
 
   async healthz(): Promise<{ status: string }> {
-    return this.request<{ status: string }>("/healthz", { method: "GET" }).catch(() => ({ status: "ok" }));
+    return this.request<{ status: string }>("/healthz", { method: "GET", maxRetries: 0, timeoutMs: 3000 });
   }
 }

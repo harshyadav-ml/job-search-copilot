@@ -32,7 +32,7 @@ export interface DetailedPipelineJob extends PipelineJobRecord {
 }
 
 let _db: Database.Database | null = null;
-let _pgPool: pg.Pool | null = null;
+const globalForPg = globalThis as typeof globalThis & { __pipelinePgPool?: pg.Pool };
 
 export function isPostgresConfigured(): boolean {
   if (_db) return false; // If test DB was explicitly set via setTestDatabase, stay in SQLite test mode
@@ -41,19 +41,26 @@ export function isPostgresConfigured(): boolean {
 }
 
 export function getPgPool(): pg.Pool {
-  if (_pgPool) return _pgPool;
+  if (globalForPg.__pipelinePgPool) return globalForPg.__pipelinePgPool;
   let databaseUrl = process.env.DATABASE_URL || "";
   if (databaseUrl.includes("sslmode=require")) {
     databaseUrl = databaseUrl.replace("sslmode=require", "sslmode=no-verify");
   }
-  _pgPool = new pg.Pool({
+  globalForPg.__pipelinePgPool = new pg.Pool({
     connectionString: databaseUrl,
     ssl: { rejectUnauthorized: false },
-    connectionTimeoutMillis: 5000,
-    max: 10,
-    idleTimeoutMillis: 30000,
+    connectionTimeoutMillis: 15000,
+    query_timeout: 15000,
+    statement_timeout: 15000,
+    max: 5,
+    idleTimeoutMillis: 20000,
+    keepAlive: true,
+    keepAliveInitialDelayMillis: 10000,
   });
-  return _pgPool;
+  globalForPg.__pipelinePgPool.on("error", (err: Error) => {
+    console.warn("[pipeline-db-pg] Unexpected idle PostgreSQL pool error:", err.message);
+  });
+  return globalForPg.__pipelinePgPool;
 }
 
 export function resolveDbPath(): string {
@@ -379,6 +386,8 @@ export function upsertJob(job: Job): void {
           job_type, tags, source, also_found_on, listing_contacts, scraped_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(job_id) DO UPDATE SET
+          search_id=COALESCE(excluded.search_id, jobs.search_id),
+          scraped_at=COALESCE(excluded.scraped_at, jobs.scraped_at),
           title=excluded.title,
           company=excluded.company,
           location=excluded.location,
@@ -585,6 +594,8 @@ async function upsertJobPg(job: Job): Promise<void> {
       job_type, tags, source, also_found_on, listing_contacts, scraped_at
     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
     ON CONFLICT (job_id) DO UPDATE SET
+      search_id = COALESCE(EXCLUDED.search_id, jobs.search_id),
+      scraped_at = COALESCE(EXCLUDED.scraped_at, jobs.scraped_at),
       title = EXCLUDED.title,
       company = EXCLUDED.company,
       location = EXCLUDED.location,
@@ -621,6 +632,19 @@ async function upsertJobPg(job: Job): Promise<void> {
   ]);
 }
 
+function safePgJsonb(val: unknown): string | null {
+  if (val === null || val === undefined) return null;
+  if (typeof val === "string") {
+    try {
+      JSON.parse(val);
+      return val;
+    } catch {
+      return JSON.stringify(val);
+    }
+  }
+  return JSON.stringify(val);
+}
+
 async function upsertPipelineJobPg(data: Partial<PipelineJobRecord> & { job_id: string }): Promise<PipelineJobRecord> {
   const pool = getPgPool();
   const now = new Date().toISOString();
@@ -651,14 +675,14 @@ async function upsertPipelineJobPg(data: Partial<PipelineJobRecord> & { job_id: 
 
   const query = `
     INSERT INTO pipeline_jobs (job_id, profile_id, state, run_id, draft_id, match_score, last_error, updated_at)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+    VALUES ($1, $2, COALESCE($3, 'discovered'), $4, $5, $6, $7, $8)
     ON CONFLICT (job_id) DO UPDATE SET
       profile_id = COALESCE(EXCLUDED.profile_id, pipeline_jobs.profile_id),
-      state = EXCLUDED.state,
+      state = COALESCE($3, pipeline_jobs.state),
       run_id = COALESCE(EXCLUDED.run_id, pipeline_jobs.run_id),
       draft_id = COALESCE(EXCLUDED.draft_id, pipeline_jobs.draft_id),
       match_score = COALESCE(EXCLUDED.match_score, pipeline_jobs.match_score),
-      last_error = EXCLUDED.last_error,
+      last_error = COALESCE(EXCLUDED.last_error, pipeline_jobs.last_error),
       updated_at = EXCLUDED.updated_at
     RETURNING *;
   `;
@@ -666,11 +690,11 @@ async function upsertPipelineJobPg(data: Partial<PipelineJobRecord> & { job_id: 
   const res = await pool.query(query, [
     data.job_id,
     data.profile_id ?? null,
-    data.state || "discovered",
+    data.state ?? null,
     data.run_id ?? null,
     data.draft_id ?? null,
     data.match_score ?? null,
-    data.last_error ?? null,
+    safePgJsonb(data.last_error),
     now,
   ]);
 
@@ -682,7 +706,7 @@ async function upsertPipelineJobPg(data: Partial<PipelineJobRecord> & { job_id: 
     run_id: row.run_id,
     draft_id: row.draft_id,
     match_score: row.match_score,
-    last_error: row.last_error,
+    last_error: typeof row.last_error === "string" ? row.last_error : (row.last_error ? JSON.stringify(row.last_error) : null),
     updated_at: row.updated_at ? new Date(row.updated_at).toISOString() : now,
   };
 }
@@ -746,66 +770,116 @@ export async function listPipelineJobsAsync(filter?: { state?: string; profileId
   if (!isPostgresConfigured()) {
     return listPipelineJobs(filter);
   }
-  const pool = getPgPool();
-  let query = "SELECT * FROM pipeline_jobs";
-  const conditions: string[] = [];
-  const params: unknown[] = [];
+  try {
+    const pool = getPgPool();
+    let query = "SELECT * FROM pipeline_jobs";
+    const conditions: string[] = [];
+    const params: unknown[] = [];
 
-  if (filter?.state) {
-    params.push(filter.state);
-    conditions.push(`state = $${params.length}`);
-  }
-  if (filter?.profileId) {
-    params.push(filter.profileId);
-    conditions.push(`profile_id = $${params.length}`);
-  }
+    if (filter?.state) {
+      params.push(filter.state);
+      conditions.push(`state = $${params.length}`);
+    }
+    if (filter?.profileId) {
+      params.push(filter.profileId);
+      conditions.push(`profile_id = $${params.length}`);
+    }
 
-  if (conditions.length > 0) {
-    query += " WHERE " + conditions.join(" AND ");
-  }
-  query += " ORDER BY updated_at DESC";
+    if (conditions.length > 0) {
+      query += " WHERE " + conditions.join(" AND ");
+    }
+    query += " ORDER BY updated_at DESC";
 
-  const res = await pool.query(query, params);
-  return res.rows.map((row) => ({
-    job_id: row.job_id,
-    profile_id: row.profile_id,
-    state: row.state,
-    run_id: row.run_id,
-    draft_id: row.draft_id,
-    match_score: row.match_score,
-    last_error: row.last_error,
-    updated_at: row.updated_at ? new Date(row.updated_at).toISOString() : undefined,
-  }));
+    const res = await pool.query(query, params);
+    return res.rows.map((row) => ({
+      job_id: row.job_id,
+      profile_id: row.profile_id,
+      state: row.state,
+      run_id: row.run_id,
+      draft_id: row.draft_id,
+      match_score: row.match_score,
+      last_error: typeof row.last_error === "string" ? row.last_error : (row.last_error ? JSON.stringify(row.last_error) : null),
+      updated_at: row.updated_at ? new Date(row.updated_at).toISOString() : undefined,
+    }));
+  } catch (err) {
+    console.warn("[pipeline-db-pg] listPipelineJobsAsync fallback to SQLite:", (err as Error).message);
+    return listPipelineJobs(filter);
+  }
 }
 
 export async function getPipelineJobAsync(jobId: string): Promise<PipelineJobRecord | null> {
+  const local = getPipelineJob(jobId);
   if (!isPostgresConfigured()) {
-    return getPipelineJob(jobId);
+    return local;
   }
-  const pool = getPgPool();
-  const res = await pool.query("SELECT * FROM pipeline_jobs WHERE job_id = $1 LIMIT 1;", [jobId]);
-  if (!res.rows[0]) return null;
-  const row = res.rows[0];
-  return {
-    job_id: row.job_id,
-    profile_id: row.profile_id,
-    state: row.state,
-    run_id: row.run_id,
-    draft_id: row.draft_id,
-    match_score: row.match_score,
-    last_error: row.last_error,
-    updated_at: row.updated_at ? new Date(row.updated_at).toISOString() : undefined,
-  };
+  try {
+    const pool = getPgPool();
+    const res = await pool.query("SELECT * FROM pipeline_jobs WHERE job_id = $1 LIMIT 1;", [jobId]);
+    if (!res.rows[0]) return local;
+    const row = res.rows[0];
+    const pgRecord: PipelineJobRecord = {
+      job_id: row.job_id,
+      profile_id: row.profile_id,
+      state: row.state,
+      run_id: row.run_id,
+      draft_id: row.draft_id,
+      match_score: row.match_score,
+      last_error: typeof row.last_error === "string" ? row.last_error : (row.last_error ? JSON.stringify(row.last_error) : null),
+      updated_at: row.updated_at ? new Date(row.updated_at).toISOString() : undefined,
+    };
+    const localTs = local?.updated_at ? Date.parse(local.updated_at) : 0;
+    const pgTs = pgRecord.updated_at ? Date.parse(pgRecord.updated_at) : 0;
+    if (local && localTs > pgTs) {
+      return local;
+    }
+    return pgRecord;
+  } catch (err) {
+    console.warn("[pipeline-db-pg] getPipelineJobAsync fallback to SQLite:", (err as Error).message);
+    return local;
+  }
 }
 
 export async function getJobAsync(jobId: string): Promise<Job | null> {
   if (!isPostgresConfigured()) {
     return getJob(jobId);
   }
-  const pool = getPgPool();
-  const res = await pool.query("SELECT * FROM jobs WHERE job_id = $1 LIMIT 1;", [jobId]);
-  const row = res.rows[0];
-  if (!row) return null;
+  try {
+    const pool = getPgPool();
+    const res = await pool.query("SELECT * FROM jobs WHERE job_id = $1 LIMIT 1;", [jobId]);
+    const row = res.rows[0];
+    if (!row) return getJob(jobId);
+    return {
+      job_id: row.job_id,
+      search_id: row.search_id || undefined,
+      title: row.title,
+      company: row.company,
+      location: row.location,
+      description: row.description,
+      description_html_removed: Boolean(row.description_html_removed),
+      salary: row.salary || "Not specified",
+      url: getSafeJobUrl({
+        url: row.url,
+        apply_url: row.apply_url || null,
+        source: row.source,
+        title: row.title,
+        company: row.company,
+      }),
+      apply_url: row.apply_url || null,
+      posted_date: row.posted_date || null,
+      job_type: row.job_type || "unknown",
+      tags: Array.isArray(row.tags) ? row.tags : (typeof row.tags === "string" ? JSON.parse(row.tags) : []),
+      source: row.source,
+      also_found_on: Array.isArray(row.also_found_on) ? row.also_found_on : (typeof row.also_found_on === "string" ? JSON.parse(row.also_found_on) : []),
+      scraped_at: row.scraped_at ? new Date(row.scraped_at).toISOString() : new Date().toISOString(),
+      listing_contacts: Array.isArray(row.listing_contacts) ? row.listing_contacts : (typeof row.listing_contacts === "string" ? JSON.parse(row.listing_contacts) : []),
+    };
+  } catch (err) {
+    console.warn("[pipeline-db-pg] getJobAsync fallback to SQLite:", (err as Error).message);
+    return getJob(jobId);
+  }
+}
+
+function mapJobRow(row: Record<string, any>): Job {
   return {
     job_id: row.job_id,
     search_id: row.search_id || undefined,
@@ -833,34 +907,479 @@ export async function getJobAsync(jobId: string): Promise<Job | null> {
   };
 }
 
+export async function getJobsMapAsync(jobIds: string[]): Promise<Map<string, Job>> {
+  const result = new Map<string, Job>();
+  const cleanIds = Array.from(new Set(jobIds.filter(Boolean)));
+  if (cleanIds.length === 0) return result;
+
+  if (isPostgresConfigured()) {
+    try {
+      const pool = getPgPool();
+      const res = await pool.query("SELECT * FROM jobs WHERE job_id = ANY($1::text[]);", [cleanIds]);
+      for (const row of res.rows) {
+        result.set(row.job_id, mapJobRow(row));
+      }
+    } catch (err) {
+      console.warn("[pipeline-db-pg] getJobsMapAsync error:", (err as Error).message);
+    }
+  }
+
+  const missing = cleanIds.filter((id) => !result.has(id));
+  if (missing.length > 0) {
+    try {
+      const db = getDatabase();
+      const placeholders = missing.map(() => "?").join(",");
+      const rows = db
+        .prepare(`SELECT * FROM jobs WHERE job_id IN (${placeholders})`)
+        .all(...missing) as Array<Record<string, any>>;
+      for (const row of rows) {
+        result.set(row.job_id, mapJobRow(row));
+      }
+    } catch {
+      // Safe fallback
+    }
+  }
+
+  return result;
+}
+
+export async function upsertSearchRecordAsync(searchId: string, query: string): Promise<void> {
+  const cleanId = searchId?.trim();
+  if (!cleanId) return;
+  const now = new Date().toISOString();
+  try {
+    const db = getDatabase();
+    db.prepare(
+      `INSERT INTO searches (search_id, query, created_at)
+       VALUES (?, ?, ?)
+       ON CONFLICT(search_id) DO UPDATE SET query = excluded.query, created_at = excluded.created_at;`
+    ).run(cleanId, query, now);
+  } catch {
+    // Safe fallback
+  }
+
+  if (isPostgresConfigured()) {
+    try {
+      const pool = getPgPool();
+      await pool.query(
+        `INSERT INTO searches (search_id, query, created_at)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (search_id) DO UPDATE SET query = EXCLUDED.query, created_at = EXCLUDED.created_at;`,
+        [cleanId, query, now]
+      );
+    } catch {
+      // Safe fallback
+    }
+  }
+}
+
+export async function getLatestSearchAsync(): Promise<{
+  search_id: string;
+  query: string;
+  created_at: string | null;
+} | null> {
+  if (isPostgresConfigured()) {
+    try {
+      const pool = getPgPool();
+      const res = await pool.query(
+        "SELECT search_id, query, created_at FROM searches ORDER BY created_at DESC LIMIT 1;"
+      );
+      const row = res.rows[0];
+      if (row) {
+        return {
+          search_id: row.search_id,
+          query: row.query,
+          created_at: row.created_at ? new Date(row.created_at).toISOString() : null,
+        };
+      }
+    } catch {
+      // Fall back to SQLite
+    }
+  }
+
+  try {
+    const db = getDatabase();
+    const row = db
+      .prepare("SELECT search_id, query, created_at FROM searches ORDER BY created_at DESC LIMIT 1;")
+      .get() as { search_id: string; query: string; created_at?: string } | undefined;
+    if (!row) return null;
+    return {
+      search_id: row.search_id,
+      query: row.query,
+      created_at: row.created_at || null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function ingestDiscoveredJobsAsync(
+  jobs: Job[],
+  searchId: string,
+  profileId?: string
+): Promise<string[]> {
+  if (!jobs || jobs.length === 0) return [];
+  const now = new Date().toISOString();
+  const newlyAddedIds: string[] = [];
+
+  // 1. Local SQLite batch transaction
+  try {
+    const db = getDatabase();
+    try {
+      db.prepare("INSERT OR IGNORE INTO searches (search_id, query, created_at) VALUES (?, ?, ?)").run(
+        searchId,
+        jobs[0]?.title || "Job Search",
+        now
+      );
+    } catch {}
+    const upsertJobStmt = db.prepare(`
+      INSERT INTO jobs (
+        job_id, search_id, title, company, location, description,
+        description_html_removed, salary, url, apply_url, posted_date,
+        job_type, tags, source, also_found_on, listing_contacts, scraped_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(job_id) DO UPDATE SET
+        search_id = COALESCE(excluded.search_id, jobs.search_id),
+        scraped_at = COALESCE(excluded.scraped_at, jobs.scraped_at),
+        title = excluded.title,
+        company = excluded.company,
+        location = excluded.location,
+        description = excluded.description,
+        salary = excluded.salary,
+        url = excluded.url,
+        apply_url = excluded.apply_url,
+        posted_date = excluded.posted_date,
+        job_type = excluded.job_type,
+        tags = excluded.tags,
+        source = excluded.source,
+        also_found_on = excluded.also_found_on,
+        listing_contacts = excluded.listing_contacts
+    `);
+    const checkPjStmt = db.prepare("SELECT job_id FROM pipeline_jobs WHERE job_id = ?");
+    const insertPjStmt = db.prepare(
+      "INSERT OR IGNORE INTO pipeline_jobs (job_id, profile_id, state, updated_at) VALUES (?, ?, 'discovered', ?)"
+    );
+
+    const tx = db.transaction((batch: Job[]) => {
+      for (const rawJob of batch) {
+        const sId = rawJob.search_id || searchId;
+        upsertJobStmt.run(
+          rawJob.job_id,
+          sId,
+          rawJob.title,
+          rawJob.company,
+          rawJob.location,
+          rawJob.description,
+          rawJob.description_html_removed ? 1 : 0,
+          rawJob.salary || "Not specified",
+          rawJob.url,
+          rawJob.apply_url ?? null,
+          rawJob.posted_date ?? null,
+          rawJob.job_type || "unknown",
+          JSON.stringify(rawJob.tags || []),
+          rawJob.source,
+          JSON.stringify(rawJob.also_found_on || []),
+          JSON.stringify(rawJob.listing_contacts || []),
+          rawJob.scraped_at || now
+        );
+        const existing = checkPjStmt.get(rawJob.job_id);
+        if (!existing) {
+          insertPjStmt.run(rawJob.job_id, profileId ?? null, now);
+          newlyAddedIds.push(rawJob.job_id);
+        }
+      }
+    });
+    tx(jobs);
+  } catch (err) {
+    console.warn("[pipeline-db] ingestDiscoveredJobsAsync SQLite error:", (err as Error).message);
+  }
+
+  // 2. PostgreSQL batch upsert (2 queries instead of 4N queries)
+  if (isPostgresConfigured()) {
+    try {
+      const pool = getPgPool();
+      await pool.query(
+        `INSERT INTO searches (search_id, query, created_at) VALUES ($1, $2, $3) ON CONFLICT (search_id) DO NOTHING;`,
+        [searchId, jobs[0]?.title || "Job Search", now]
+      ).catch(() => {});
+
+      const jobIds = jobs.map((j) => j.job_id);
+      const searchIds = jobs.map((j) => j.search_id || searchId);
+      const titles = jobs.map((j) => j.title);
+      const companies = jobs.map((j) => j.company);
+      const locations = jobs.map((j) => j.location);
+      const descriptions = jobs.map((j) => j.description);
+      const htmlRemoved = jobs.map((j) => j.description_html_removed ?? true);
+      const salaries = jobs.map((j) => j.salary || "Not specified");
+      const urls = jobs.map((j) => j.url);
+      const applyUrls = jobs.map((j) => j.apply_url ?? null);
+      const postedDates = jobs.map((j) => j.posted_date ?? null);
+      const jobTypes = jobs.map((j) => j.job_type || "unknown");
+      const tagsJson = jobs.map((j) => JSON.stringify(j.tags || []));
+      const sources = jobs.map((j) => j.source);
+      const alsoFoundOnJson = jobs.map((j) => JSON.stringify(j.also_found_on || []));
+      const contactsJson = jobs.map((j) => JSON.stringify(j.listing_contacts || []));
+      const scrapedAts = jobs.map((j) => j.scraped_at || now);
+
+      await pool.query(
+        `INSERT INTO jobs (
+          job_id, search_id, title, company, location, description,
+          description_html_removed, salary, url, apply_url, posted_date,
+          job_type, tags, source, also_found_on, listing_contacts, scraped_at
+        )
+        SELECT * FROM unnest(
+          $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[],
+          $7::boolean[], $8::text[], $9::text[], $10::text[], $11::text[],
+          $12::text[], $13::jsonb[], $14::text[], $15::jsonb[], $16::jsonb[], $17::timestamptz[]
+        )
+        ON CONFLICT (job_id) DO UPDATE SET
+          search_id = COALESCE(EXCLUDED.search_id, jobs.search_id),
+          scraped_at = COALESCE(EXCLUDED.scraped_at, jobs.scraped_at),
+          title = EXCLUDED.title,
+          company = EXCLUDED.company,
+          location = EXCLUDED.location,
+          description = EXCLUDED.description,
+          salary = EXCLUDED.salary,
+          url = EXCLUDED.url,
+          apply_url = EXCLUDED.apply_url,
+          posted_date = EXCLUDED.posted_date,
+          job_type = EXCLUDED.job_type,
+          tags = EXCLUDED.tags,
+          source = EXCLUDED.source,
+          also_found_on = EXCLUDED.also_found_on,
+          listing_contacts = EXCLUDED.listing_contacts;`,
+        [
+          jobIds, searchIds, titles, companies, locations, descriptions,
+          htmlRemoved, salaries, urls, applyUrls, postedDates,
+          jobTypes, tagsJson, sources, alsoFoundOnJson, contactsJson, scrapedAts,
+        ]
+      );
+
+      if (profileId) {
+        await pool.query(
+          `INSERT INTO candidate_profiles (profile_id, candidate, resume_raw)
+           VALUES ($1, $2, $3) ON CONFLICT (profile_id) DO NOTHING;`,
+          [profileId, JSON.stringify({ name: "Candidate" }), ""]
+        ).catch(() => {});
+      }
+
+      await pool.query(
+        `INSERT INTO pipeline_jobs (job_id, profile_id, state, updated_at)
+         SELECT jid, $2::text, 'discovered', $3::timestamptz
+         FROM unnest($1::text[]) AS jid
+         ON CONFLICT (job_id) DO NOTHING;`,
+        [jobIds, profileId ?? null, now]
+      );
+    } catch (err) {
+      console.warn("[pipeline-db-pg] ingestDiscoveredJobsAsync error:", (err as Error).message);
+    }
+  }
+
+  return newlyAddedIds;
+}
+
+export async function syncSearchJobsToPipelineAsync(searchId?: string): Promise<void> {
+  if (!searchId) return;
+  const now = new Date().toISOString();
+  try {
+    const db = getDatabase();
+    db.prepare(
+      `INSERT OR IGNORE INTO pipeline_jobs (job_id, state, updated_at)
+       SELECT job_id, 'discovered', ? FROM jobs WHERE search_id = ?;`
+    ).run(now, searchId);
+  } catch {}
+
+  if (isPostgresConfigured()) {
+    try {
+      const pool = getPgPool();
+      await pool.query(
+        `INSERT INTO pipeline_jobs (job_id, state, updated_at)
+         SELECT job_id, 'discovered', $2::timestamptz FROM jobs WHERE search_id = $1
+         ON CONFLICT (job_id) DO NOTHING;`,
+        [searchId, now]
+      );
+    } catch {}
+  }
+}
+
+export async function batchUpdateMatchScoresAsync(
+  updates: Array<{ job_id: string; match_score: number }>
+): Promise<void> {
+  if (updates.length === 0) return;
+
+  try {
+    const db = getDatabase();
+    const stmt = db.prepare("UPDATE pipeline_jobs SET match_score = ?, updated_at = ? WHERE job_id = ?");
+    const now = new Date().toISOString();
+    const tx = db.transaction((items: Array<{ job_id: string; match_score: number }>) => {
+      for (const item of items) {
+        stmt.run(item.match_score, now, item.job_id);
+      }
+    });
+    tx(updates);
+  } catch {
+    // Safe ignore
+  }
+
+  if (isPostgresConfigured()) {
+    try {
+      const pool = getPgPool();
+      const ids = updates.map((u) => u.job_id);
+      const scores = updates.map((u) => Math.round(u.match_score));
+      await pool.query(
+        `UPDATE pipeline_jobs AS pj
+         SET match_score = v.score, updated_at = CURRENT_TIMESTAMP
+         FROM UNNEST($1::text[], $2::int[]) AS v(job_id, score)
+         WHERE pj.job_id = v.job_id;`,
+        [ids, scores]
+      );
+    } catch (err) {
+      console.warn("[pipeline-db-pg] batchUpdateMatchScoresAsync error:", (err as Error).message);
+    }
+  }
+}
+
+export async function getJobsMetaMapAsync(
+  jobIds: string[]
+): Promise<Map<string, { title: string; company: string; location: string; source: string }>> {
+  const result = new Map<string, { title: string; company: string; location: string; source: string }>();
+  const cleanIds = Array.from(new Set(jobIds.filter(Boolean)));
+  if (cleanIds.length === 0) return result;
+
+  if (isPostgresConfigured()) {
+    try {
+      const pool = getPgPool();
+      const res = await pool.query(
+        "SELECT job_id, title, company, location, source FROM jobs WHERE job_id = ANY($1::text[]);",
+        [cleanIds]
+      );
+      for (const row of res.rows) {
+        result.set(row.job_id, {
+          title: row.title,
+          company: row.company,
+          location: row.location,
+          source: row.source,
+        });
+      }
+    } catch (err) {
+      console.warn("[pipeline-db-pg] getJobsMetaMapAsync error:", (err as Error).message);
+    }
+  }
+
+  // Fill any missing entries from local SQLite
+  const missing = cleanIds.filter((id) => !result.has(id));
+  if (missing.length > 0) {
+    try {
+      const db = getDatabase();
+      const placeholders = missing.map(() => "?").join(",");
+      const rows = db
+        .prepare(`SELECT job_id, title, company, location, source FROM jobs WHERE job_id IN (${placeholders})`)
+        .all(...missing) as Array<{ job_id: string; title: string; company: string; location: string; source: string }>;
+      for (const row of rows) {
+        result.set(row.job_id, {
+          title: row.title,
+          company: row.company,
+          location: row.location,
+          source: row.source,
+        });
+      }
+    } catch {
+      // Safe fallback
+    }
+  }
+
+  return result;
+}
+
+export async function deleteJobPermanentlyAsync(jobId: string): Promise<void> {
+  const db = getDatabase();
+  try {
+    db.prepare("DELETE FROM events WHERE job_id = ?").run(jobId);
+  } catch {}
+  try {
+    db.prepare("DELETE FROM outreach_drafts WHERE job_id = ?").run(jobId);
+  } catch {}
+  try {
+    db.prepare("DELETE FROM evidence_ledgers WHERE job_id = ?").run(jobId);
+  } catch {}
+  try {
+    db.prepare("DELETE FROM tailoring_runs WHERE job_id = ?").run(jobId);
+  } catch {}
+  try {
+    db.prepare("DELETE FROM pipeline_jobs WHERE job_id = ?").run(jobId);
+  } catch {}
+  try {
+    db.prepare("DELETE FROM jobs WHERE job_id = ?").run(jobId);
+  } catch {}
+
+  if (isPostgresConfigured()) {
+    try {
+      const pool = getPgPool();
+      await pool.query("DELETE FROM events WHERE job_id = $1;", [jobId]);
+      await pool.query("DELETE FROM outreach_drafts WHERE job_id = $1;", [jobId]).catch(() => {});
+      await pool.query("DELETE FROM evidence_ledgers WHERE job_id = $1;", [jobId]).catch(() => {});
+      await pool.query("DELETE FROM tailoring_runs WHERE job_id = $1;", [jobId]).catch(() => {});
+      await pool.query("DELETE FROM pipeline_jobs WHERE job_id = $1;", [jobId]);
+      await pool.query("DELETE FROM jobs WHERE job_id = $1;", [jobId]);
+    } catch (err) {
+      console.warn("[pipeline-db-pg] deleteJobPermanentlyAsync error:", (err as Error).message);
+    }
+  }
+}
+
+export async function deleteEventsAsync(eventIds: string[]): Promise<void> {
+  const cleanIds = Array.from(new Set(eventIds.filter(Boolean)));
+  if (cleanIds.length === 0) return;
+
+  try {
+    const db = getDatabase();
+    const placeholders = cleanIds.map(() => "?").join(",");
+    db.prepare(`DELETE FROM events WHERE event_id IN (${placeholders})`).run(...cleanIds);
+  } catch {}
+
+  if (isPostgresConfigured()) {
+    try {
+      const pool = getPgPool();
+      await pool.query("DELETE FROM events WHERE event_id = ANY($1::text[]);", [cleanIds]);
+    } catch (err) {
+      console.warn("[pipeline-db-pg] deleteEventsAsync error:", (err as Error).message);
+    }
+  }
+}
+
 export async function getEventsAsync(jobId?: string, limit = 100): Promise<AuditEvent[]> {
   if (!isPostgresConfigured()) {
     return getEvents(jobId, limit);
   }
-  const pool = getPgPool();
-  let query = "SELECT * FROM events";
-  const params: unknown[] = [];
-  if (jobId) {
-    params.push(jobId);
-    query += ` WHERE job_id = $${params.length}`;
-  }
-  params.push(limit);
-  query += ` ORDER BY ts DESC LIMIT $${params.length};`;
+  try {
+    const pool = getPgPool();
+    let query = "SELECT * FROM events";
+    const params: unknown[] = [];
+    if (jobId) {
+      params.push(jobId);
+      query += ` WHERE job_id = $${params.length}`;
+    }
+    params.push(limit);
+    query += ` ORDER BY ts DESC LIMIT $${params.length};`;
 
-  const res = await pool.query(query, params);
-  return res.rows.map((r) => ({
-    schema_version: "1.0",
-    event_id: r.event_id,
-    ts: r.ts ? new Date(r.ts).toISOString() : new Date().toISOString(),
-    job_id: r.job_id || undefined,
-    profile_id: r.profile_id || undefined,
-    service: r.service,
-    type: r.type,
-    ref: typeof r.ref === "string" ? JSON.parse(r.ref) : (r.ref || undefined),
-    actor: r.actor,
-    payload: typeof r.payload === "string" ? JSON.parse(r.payload) : (r.payload || {}),
-    error: typeof r.error === "string" ? JSON.parse(r.error) : (r.error || undefined),
-  }));
+    const res = await pool.query(query, params);
+    return res.rows.map((r) => ({
+      schema_version: "1.0",
+      event_id: r.event_id,
+      ts: r.ts ? new Date(r.ts).toISOString() : new Date().toISOString(),
+      job_id: r.job_id || undefined,
+      profile_id: r.profile_id || undefined,
+      service: r.service,
+      type: r.type,
+      ref: typeof r.ref === "string" ? JSON.parse(r.ref) : (r.ref || undefined),
+      actor: r.actor,
+      payload: typeof r.payload === "string" ? JSON.parse(r.payload) : (r.payload || {}),
+      error: typeof r.error === "string" ? JSON.parse(r.error) : (r.error || undefined),
+    }));
+  } catch (err) {
+    console.warn("[pipeline-db-pg] getEventsAsync fallback to SQLite:", (err as Error).message);
+    return getEvents(jobId, limit);
+  }
 }
 
 export async function getDetailedJobAsync(jobId: string): Promise<DetailedPipelineJob | null> {
@@ -870,67 +1389,281 @@ export async function getDetailedJobAsync(jobId: string): Promise<DetailedPipeli
   const pJob = await getPipelineJobAsync(jobId);
   if (!pJob) return null;
 
-  const job = await getJobAsync(jobId);
-  const events = await getEventsAsync(jobId);
-
   const pool = getPgPool();
-  let run: Record<string, unknown> | undefined;
-  let draft: Record<string, unknown> | undefined;
-  let ledger: Record<string, unknown> | undefined;
+  const [job, events, run, ledger, draft] = await Promise.all([
+    getJobAsync(jobId),
+    getEventsAsync(jobId),
+    pJob.run_id
+      ? pool
+          .query("SELECT * FROM tailoring_runs WHERE run_id = $1 LIMIT 1;", [pJob.run_id])
+          .then((runRes) => {
+            const runRow = runRes.rows[0];
+            if (!runRow) return undefined;
+            return {
+              ...runRow,
+              steps: typeof runRow.steps === "string" ? JSON.parse(runRow.steps) : runRow.steps,
+              jd_profile: typeof runRow.jd_profile === "string" ? JSON.parse(runRow.jd_profile) : runRow.jd_profile,
+              original_score: typeof runRow.original_score === "string" ? JSON.parse(runRow.original_score) : runRow.original_score,
+              tailored_resume: typeof runRow.tailored_resume === "string" ? JSON.parse(runRow.tailored_resume) : runRow.tailored_resume,
+              tailored_score: typeof runRow.tailored_score === "string" ? JSON.parse(runRow.tailored_score) : runRow.tailored_score,
+              gaps: typeof runRow.gaps === "string" ? JSON.parse(runRow.gaps) : runRow.gaps,
+              artifacts: typeof runRow.artifacts === "string" ? JSON.parse(runRow.artifacts) : runRow.artifacts,
+            } as Record<string, unknown>;
+          })
+          .catch(() => undefined)
+      : Promise.resolve(undefined),
+    pJob.run_id
+      ? pool
+          .query("SELECT ledger FROM evidence_ledgers WHERE run_id = $1 LIMIT 1;", [pJob.run_id])
+          .then((ledgerRes) => {
+            const ledgerRow = ledgerRes.rows[0];
+            if (!ledgerRow) return undefined;
+            return (
+              typeof ledgerRow.ledger === "string" ? JSON.parse(ledgerRow.ledger) : ledgerRow.ledger
+            ) as Record<string, unknown>;
+          })
+          .catch(() => undefined)
+      : Promise.resolve(undefined),
+    pJob.draft_id
+      ? pool
+          .query("SELECT * FROM outreach_drafts WHERE draft_id = $1 LIMIT 1;", [pJob.draft_id])
+          .then((draftRes) => {
+            const draftRow = draftRes.rows[0];
+            if (!draftRow) return undefined;
+            return {
+              ...draftRow,
+              validation: typeof draftRow.validation === "string" ? JSON.parse(draftRow.validation) : draftRow.validation,
+              guards: typeof draftRow.guards === "string" ? JSON.parse(draftRow.guards) : draftRow.guards,
+            } as Record<string, unknown>;
+          })
+          .catch(() => undefined)
+      : Promise.resolve(undefined),
+  ]);
 
-  if (pJob.run_id) {
-    try {
-      const runRes = await pool.query("SELECT * FROM tailoring_runs WHERE run_id = $1 LIMIT 1;", [pJob.run_id]);
-      const runRow = runRes.rows[0];
-      if (runRow) {
-        run = {
-          ...runRow,
-          steps: typeof runRow.steps === "string" ? JSON.parse(runRow.steps) : runRow.steps,
-          jd_profile: typeof runRow.jd_profile === "string" ? JSON.parse(runRow.jd_profile) : runRow.jd_profile,
-          original_score: typeof runRow.original_score === "string" ? JSON.parse(runRow.original_score) : runRow.original_score,
-          tailored_resume: typeof runRow.tailored_resume === "string" ? JSON.parse(runRow.tailored_resume) : runRow.tailored_resume,
-          tailored_score: typeof runRow.tailored_score === "string" ? JSON.parse(runRow.tailored_score) : runRow.tailored_score,
-          gaps: typeof runRow.gaps === "string" ? JSON.parse(runRow.gaps) : runRow.gaps,
-          artifacts: typeof runRow.artifacts === "string" ? JSON.parse(runRow.artifacts) : runRow.artifacts,
-        };
-      }
-    } catch {
-      // Safe ignore
-    }
-
-    try {
-      const ledgerRes = await pool.query("SELECT ledger FROM evidence_ledgers WHERE run_id = $1 LIMIT 1;", [pJob.run_id]);
-      const ledgerRow = ledgerRes.rows[0];
-      if (ledgerRow) {
-        ledger = typeof ledgerRow.ledger === "string" ? JSON.parse(ledgerRow.ledger) : ledgerRow.ledger;
-      }
-    } catch {
-      // Safe ignore
-    }
-  }
-
-  if (pJob.draft_id) {
-    try {
-      const draftRes = await pool.query("SELECT * FROM outreach_drafts WHERE draft_id = $1 LIMIT 1;", [pJob.draft_id]);
-      const draftRow = draftRes.rows[0];
-      if (draftRow) {
-        draft = {
-          ...draftRow,
-          validation: typeof draftRow.validation === "string" ? JSON.parse(draftRow.validation) : draftRow.validation,
-          guards: typeof draftRow.guards === "string" ? JSON.parse(draftRow.guards) : draftRow.guards,
-        };
-      }
-    } catch {
-      // Safe ignore
-    }
-  }
-
+  // Merge SQLite run/ledger/draft if Postgres lacked them (e.g. local hybrid runs)
+  const localDetailed = getDetailedJob(jobId);
+  const resolvedLedger =
+    ledger ||
+    localDetailed?.ledger ||
+    (await getEvidenceLedgerAsync(pJob.run_id, jobId).catch(() => null)) ||
+    undefined;
   return {
     ...pJob,
-    job: job || undefined,
-    run,
-    draft,
-    ledger,
-    events,
+    job: job || localDetailed?.job || undefined,
+    run: run || localDetailed?.run,
+    draft: draft || localDetailed?.draft,
+    ledger: resolvedLedger,
+    events: events.length > 0 ? events : localDetailed?.events || [],
   };
+}
+
+export interface StoredCandidateProfile {
+  profile_id: string;
+  candidate: { name?: string; email?: string; portfolio_url?: string | null; linkedin_url?: string | null };
+  resume_raw: string;
+  resume_format: string;
+  resume_profile?: Record<string, unknown> | null;
+  target_roles: string[];
+  target_locations: string[];
+}
+
+export function getCandidateProfileSync(profileId = "prof_default"): StoredCandidateProfile | null {
+  try {
+    const db = getDatabase();
+    const row = db.prepare(
+      "SELECT profile_id, candidate, resume_raw, resume_format, resume_profile, target_roles, target_locations FROM candidate_profiles WHERE profile_id = ?"
+    ).get(profileId) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const parseJson = (v: unknown, fallback: any) => {
+      if (!v) return fallback;
+      if (typeof v !== "string") return v;
+      try { return JSON.parse(v); } catch { return fallback; }
+    };
+    return {
+      profile_id: row.profile_id as string,
+      candidate: parseJson(row.candidate, {}),
+      resume_raw: (row.resume_raw as string) || "",
+      resume_format: (row.resume_format as string) || "text",
+      resume_profile: parseJson(row.resume_profile, null),
+      target_roles: parseJson(row.target_roles, []),
+      target_locations: parseJson(row.target_locations, []),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function getCandidateProfileAsync(profileId = "prof_default"): Promise<StoredCandidateProfile | null> {
+  if (!isPostgresConfigured()) {
+    return getCandidateProfileSync(profileId);
+  }
+  try {
+    const pool = getPgPool();
+    const res = await pool.query(
+      "SELECT profile_id, candidate, resume_raw, resume_format, resume_profile, target_roles, target_locations FROM candidate_profiles WHERE profile_id = $1 LIMIT 1;",
+      [profileId]
+    );
+    const row = res.rows[0];
+    if (!row) {
+      return getCandidateProfileSync(profileId);
+    }
+    const parseJson = (v: unknown, fallback: any) => {
+      if (!v) return fallback;
+      if (typeof v !== "string") return v;
+      try { return JSON.parse(v); } catch { return fallback; }
+    };
+    return {
+      profile_id: row.profile_id,
+      candidate: parseJson(row.candidate, {}),
+      resume_raw: row.resume_raw || "",
+      resume_format: row.resume_format || "text",
+      resume_profile: parseJson(row.resume_profile, null),
+      target_roles: parseJson(row.target_roles, []),
+      target_locations: parseJson(row.target_locations, []),
+    };
+  } catch (err) {
+    console.warn("[pipeline-db-pg] getCandidateProfileAsync fallback to SQLite:", (err as Error).message);
+    return getCandidateProfileSync(profileId);
+  }
+}
+
+export async function upsertCandidateProfileAsync(params: {
+  profile_id: string;
+  candidate: { name: string; email: string };
+  resume_raw: string;
+  target_roles?: string[];
+}): Promise<void> {
+  const db = getDatabase();
+  const rolesJson = JSON.stringify(params.target_roles || []);
+  const candJson = JSON.stringify(params.candidate);
+
+  db.prepare(`
+    INSERT INTO candidate_profiles (profile_id, candidate, resume_raw, resume_format, resume_profile, target_roles, target_locations, updated_at)
+    VALUES (?, ?, ?, 'text', NULL, ?, '[]', CURRENT_TIMESTAMP)
+    ON CONFLICT(profile_id) DO UPDATE SET
+      candidate = excluded.candidate,
+      resume_raw = excluded.resume_raw,
+      resume_format = excluded.resume_format,
+      resume_profile = NULL,
+      target_roles = excluded.target_roles,
+      updated_at = CURRENT_TIMESTAMP
+  `).run(params.profile_id, candJson, params.resume_raw, rolesJson);
+
+  if (isPostgresConfigured()) {
+    try {
+      const pool = getPgPool();
+      await pool.query(
+        `INSERT INTO candidate_profiles (profile_id, candidate, resume_raw, resume_format, resume_profile, target_roles, target_locations, updated_at)
+         VALUES ($1, $2::jsonb, $3, 'text', NULL, $4::jsonb, '[]'::jsonb, CURRENT_TIMESTAMP)
+         ON CONFLICT (profile_id) DO UPDATE SET
+           candidate = EXCLUDED.candidate,
+           resume_raw = EXCLUDED.resume_raw,
+           resume_format = EXCLUDED.resume_format,
+           resume_profile = NULL,
+           target_roles = EXCLUDED.target_roles,
+           updated_at = CURRENT_TIMESTAMP;`,
+        [params.profile_id, candJson, params.resume_raw, rolesJson]
+      );
+    } catch (err) {
+      console.warn("[pipeline-db-pg] upsertCandidateProfileAsync error:", (err as Error).message);
+    }
+  }
+}
+
+export async function resetUnreviewedMatchScoresAsync(): Promise<void> {
+  try {
+    const db = getDatabase();
+    db.prepare(`UPDATE pipeline_jobs SET match_score = NULL WHERE state IN ('discovered', 'matched', 'shortlisted')`).run();
+  } catch {}
+
+  if (isPostgresConfigured()) {
+    try {
+      const pool = getPgPool();
+      await pool.query(`UPDATE pipeline_jobs SET match_score = NULL WHERE state IN ('discovered', 'matched', 'shortlisted');`);
+    } catch (err) {
+      console.warn("[pipeline-db-pg] resetUnreviewedMatchScoresAsync error:", (err as Error).message);
+    }
+  }
+}
+
+export async function upsertEvidenceLedgerAsync(runId: string, jobId: string, ledger: unknown): Promise<void> {
+  const ledgerJson = JSON.stringify(ledger);
+  try {
+    getDatabase().prepare(`
+      INSERT INTO evidence_ledgers (run_id, job_id, ledger)
+      VALUES (?, ?, ?)
+      ON CONFLICT(run_id) DO UPDATE SET ledger = excluded.ledger
+    `).run(runId, jobId, ledgerJson);
+  } catch (err) {
+    console.warn("[pipeline-db-sqlite] upsertEvidenceLedgerAsync error:", (err as Error).message);
+  }
+
+  if (isPostgresConfigured()) {
+    try {
+      const pool = getPgPool();
+      await pool.query(
+        `INSERT INTO evidence_ledgers (run_id, job_id, ledger)
+         VALUES ($1, $2, $3::jsonb)
+         ON CONFLICT (run_id) DO UPDATE SET ledger = EXCLUDED.ledger;`,
+        [runId, jobId, ledgerJson]
+      );
+    } catch (err) {
+      console.warn("[pipeline-db-pg] upsertEvidenceLedgerAsync error:", (err as Error).message);
+    }
+  }
+}
+
+export async function getEvidenceLedgerAsync(
+  runId?: string | null,
+  jobId?: string | null
+): Promise<any | null> {
+  const parseLedger = (val: unknown) => {
+    if (!val) return null;
+    if (typeof val === "string") {
+      try { return JSON.parse(val); } catch { return null; }
+    }
+    return val;
+  };
+
+  // 1. Check SQLite by run_id
+  if (runId) {
+    try {
+      const row = getDatabase()
+        .prepare("SELECT ledger FROM evidence_ledgers WHERE run_id = ?")
+        .get(runId) as { ledger: string } | undefined;
+      if (row?.ledger) return parseLedger(row.ledger);
+    } catch {}
+  }
+
+  // 2. Check Postgres by run_id
+  if (runId && isPostgresConfigured()) {
+    try {
+      const pool = getPgPool();
+      const res = await pool.query("SELECT ledger FROM evidence_ledgers WHERE run_id = $1 LIMIT 1;", [runId]);
+      if (res.rows[0]?.ledger) return parseLedger(res.rows[0].ledger);
+    } catch {}
+  }
+
+  // 3. Fallback: latest ledger for this job_id (in case run_id drifted between PG and SQLite)
+  if (jobId) {
+    try {
+      const row = getDatabase()
+        .prepare("SELECT ledger FROM evidence_ledgers WHERE job_id = ? ORDER BY created_at DESC LIMIT 1")
+        .get(jobId) as { ledger: string } | undefined;
+      if (row?.ledger) return parseLedger(row.ledger);
+    } catch {}
+
+    if (isPostgresConfigured()) {
+      try {
+        const pool = getPgPool();
+        const res = await pool.query(
+          "SELECT ledger FROM evidence_ledgers WHERE job_id = $1 ORDER BY created_at DESC LIMIT 1;",
+          [jobId]
+        );
+        if (res.rows[0]?.ledger) return parseLedger(res.rows[0].ledger);
+      } catch {}
+    }
+  }
+
+  return null;
 }

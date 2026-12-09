@@ -7,7 +7,7 @@
 
 import { NextRequest } from "next/server";
 import { GatewayOrchestrator } from "@/lib/orchestrator";
-import { getDetailedJobAsync } from "@/lib/storage/pipeline-db";
+import { getDetailedJobAsync, deleteJobPermanentlyAsync } from "@/lib/storage/pipeline-db";
 import { jsonError, jsonOk } from "@/lib/api-response";
 import { getSafeJobUrl } from "@/lib/url-helper";
 
@@ -25,9 +25,9 @@ export async function GET(
       return jsonError("not_found", `Job '${jobId}' not found in pipeline`, 404);
     }
 
-    // If job was orphaned in tailoring state without an active run_id, safely reset to shortlisted
+    // If job was orphaned in tailoring or tailored state without an active run_id, safely reset to shortlisted
     // A GET route must be idempotent and NEVER start a new LLM tailoring run
-    if (detailed.state === "tailoring" && !detailed.run_id) {
+    if ((detailed.state === "tailoring" || detailed.state === "tailored") && !detailed.run_id) {
       await orchestrator.transition(jobId, "shortlisted").catch(() => {});
       detailed.state = "shortlisted";
     }
@@ -38,11 +38,16 @@ export async function GET(
         const liveRun = await orchestrator.tailoring.getTailorRun(detailed.run_id);
         if (liveRun) {
           detailed = { ...detailed, run: liveRun as any };
-          if (liveRun.status === "success" && detailed.state === "tailoring") {
+          if ((liveRun.status === "success" || liveRun.status === "partial") && detailed.state === "tailoring") {
             await orchestrator.transition(jobId, "tailored", {
               run_id: liveRun.run_id,
             });
             detailed.state = "tailored";
+          } else if (liveRun.status === "failed" && detailed.state === "tailoring") {
+            await orchestrator.transition(jobId, "tailor_failed", {
+              last_error: "Tailoring run failed",
+            });
+            detailed.state = "tailor_failed";
           }
         }
       } catch {
@@ -83,5 +88,19 @@ export async function PATCH(
   } catch (err) {
     const message = (err as Error).message || "Failed to update job";
     return jsonError("update_failed", message, 400);
+  }
+}
+
+export async function DELETE(
+  _req: NextRequest,
+  { params }: { params: { id: string } }
+) {
+  try {
+    const jobId = params.id;
+    await deleteJobPermanentlyAsync(jobId);
+    return jsonOk({ job_id: jobId, deleted: true }, 200);
+  } catch (err) {
+    const message = (err as Error).message || "Failed to delete job";
+    return jsonError("delete_failed", message, 500);
   }
 }

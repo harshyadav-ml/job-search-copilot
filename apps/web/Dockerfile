@@ -27,6 +27,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Copy workspace manifests
 COPY package.json package-lock.json ./
 COPY packages/ ./packages/
+COPY db/ ./db/
 COPY apps/web/ ./apps/web/
 
 # Install workspace deps (node-gyp compiles better-sqlite3 here)

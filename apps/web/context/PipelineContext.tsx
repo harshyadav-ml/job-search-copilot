@@ -54,8 +54,12 @@ export interface PipelineJob {
 interface PipelineContextValue {
   /** Whether a search is currently running (queued or running). */
   isSearching: boolean;
-  /** Active search ID, or null if none. */
+  /** Active or most recent search ID, or null if none. */
   activeSearchId: string | null;
+  /** Query string for the active/most recent search. */
+  activeSearchQuery: string | null;
+  /** Job IDs returned by the current/most recent search. */
+  activeSearchJobIds: string[];
   /** Human-readable status string shown in the UI. */
   searchStatus: string | null;
   /** Per-source status (remoteok, naukri, wellfound). */
@@ -64,6 +68,17 @@ interface PipelineContextValue {
   progressText: string;
   /** All jobs discovered so far (partial while scraping). */
   jobs: PipelineJob[];
+  /** Whether outreach dispatch runs in simulation (DRY RUN) or live send mode. */
+  isDryRun: boolean;
+  setIsDryRun: (value: boolean) => void;
+  toggleDryRun: () => void;
+  /** Live remaining outreach quota from outreach service. */
+  outreachLimits: {
+    dailyRemaining: number;
+    sessionRemaining: number;
+    outreachOnline: boolean;
+  };
+  refreshOutreachStatus: () => Promise<void>;
   /** Start a new search — delegates lifecycle management to the context. */
   startSearch: (
     query: string,
@@ -77,10 +92,17 @@ interface PipelineContextValue {
 const PipelineContext = createContext<PipelineContextValue>({
   isSearching: false,
   activeSearchId: null,
+  activeSearchQuery: null,
+  activeSearchJobIds: [],
   searchStatus: null,
   sourceStatus: {},
   progressText: "",
   jobs: [],
+  isDryRun: true,
+  setIsDryRun: () => {},
+  toggleDryRun: () => {},
+  outreachLimits: { dailyRemaining: 10, sessionRemaining: 5, outreachOnline: false },
+  refreshOutreachStatus: async () => {},
   startSearch: async () => {},
   refreshJobs: async () => {},
 });
@@ -97,10 +119,56 @@ const MAX_POLL_ATTEMPTS = 60;  // 60 × 2.5s = 2.5 minutes max
 export function PipelineProvider({ children }: { children: React.ReactNode }) {
   const [isSearching, setIsSearching] = useState(false);
   const [activeSearchId, setActiveSearchId] = useState<string | null>(null);
+  const [activeSearchQuery, setActiveSearchQuery] = useState<string | null>(null);
+  const [activeSearchJobIds, setActiveSearchJobIds] = useState<string[]>([]);
   const [searchStatus, setSearchStatus] = useState<string | null>(null);
   const [sourceStatus, setSourceStatus] = useState<Record<string, SourceStatus>>({});
   const [progressText, setProgressText] = useState("");
   const [jobs, setJobs] = useState<PipelineJob[]>([]);
+  const [isDryRun, setIsDryRunState] = useState(true);
+  const [outreachLimits, setOutreachLimits] = useState({
+    dailyRemaining: 10,
+    sessionRemaining: 5,
+    outreachOnline: false,
+  });
+
+  const setIsDryRun = useCallback((value: boolean) => {
+    setIsDryRunState(value);
+    try {
+      window.localStorage.setItem("closer_dry_run", value ? "true" : "false");
+    } catch {}
+  }, []);
+
+  const toggleDryRun = useCallback(() => {
+    setIsDryRunState((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem("closer_dry_run", next ? "true" : "false");
+      } catch {}
+      return next;
+    });
+  }, []);
+
+  const refreshOutreachStatus = useCallback(async () => {
+    try {
+      const res = await fetch("/api/pipeline/status", { cache: "no-store" });
+      if (res.ok) {
+        const data = await res.json();
+        const isOnline = Boolean(data.outreach_online);
+        setOutreachLimits((prev) => ({
+          dailyRemaining:
+            isOnline && typeof data.daily_sends_remaining === "number"
+              ? data.daily_sends_remaining
+              : prev.dailyRemaining,
+          sessionRemaining:
+            isOnline && typeof data.session_sends_remaining === "number"
+              ? data.session_sends_remaining
+              : prev.sessionRemaining,
+          outreachOnline: isOnline,
+        }));
+      }
+    } catch {}
+  }, []);
 
   // Refs for the polling interval — not stored in state so they don't cause re-renders
   const pollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -162,6 +230,8 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
 
         // Merge any partial jobs returned mid-search into local state
         if (Array.isArray(data.jobs) && data.jobs.length > 0) {
+          const incomingIds = (data.jobs as PipelineJob[]).map((j) => j.job_id);
+          setActiveSearchJobIds((prev) => Array.from(new Set([...prev, ...incomingIds])));
           setJobs((prev) => {
             const existingIds = new Set(prev.map((j) => j.job_id));
             const newJobs = (data.jobs as PipelineJob[]).filter(
@@ -169,6 +239,7 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
             );
             return newJobs.length > 0 ? [...prev, ...newJobs] : prev;
           });
+          await refreshJobs();
         }
 
         if (data.status === "completed") {
@@ -199,6 +270,8 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
       stopPolling();
 
       setIsSearching(true);
+      setActiveSearchQuery(query);
+      setActiveSearchJobIds([]);
       setSearchStatus("Scraping live startup feeds across platforms...");
       setProgressText("");
       setSourceStatus(
@@ -225,6 +298,12 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
         const data = await res.json();
         searchId = data.search_id;
         setActiveSearchId(searchId);
+        try {
+          window.localStorage.setItem(
+            "closer_last_search",
+            JSON.stringify({ searchId, query })
+          );
+        } catch {}
         setSearchStatus("Searching live startup feeds across platforms...");
       } catch (err) {
         setSearchStatus(`Error: ${(err as Error).message}`);
@@ -245,10 +324,19 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
   // ── Rehydrate on mount ────────────────────────────────────────────────────
 
   useEffect(() => {
-    // Load any existing pipeline jobs from Supabase/DB on initial mount
-    // so the Shortlist and Jobs tabs are populated immediately
+    try {
+      const saved = window.localStorage.getItem("closer_dry_run");
+      if (saved === "false") setIsDryRunState(false);
+      const lastSearchRaw = window.localStorage.getItem("closer_last_search");
+      if (lastSearchRaw) {
+        const parsed = JSON.parse(lastSearchRaw);
+        if (parsed?.searchId) setActiveSearchId(parsed.searchId);
+        if (parsed?.query) setActiveSearchQuery(parsed.query);
+      }
+    } catch {}
     refreshJobs();
-  }, [refreshJobs]);
+    refreshOutreachStatus();
+  }, [refreshJobs, refreshOutreachStatus]);
 
   // ── Cleanup on unmount (page navigation outside the app won't trigger this) ──
 
@@ -265,10 +353,17 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
       value={{
         isSearching,
         activeSearchId,
+        activeSearchQuery,
+        activeSearchJobIds,
         searchStatus,
         sourceStatus,
         progressText,
         jobs,
+        isDryRun,
+        setIsDryRun,
+        toggleDryRun,
+        outreachLimits,
+        refreshOutreachStatus,
         startSearch,
         refreshJobs,
       }}

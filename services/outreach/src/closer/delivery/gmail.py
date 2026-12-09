@@ -332,8 +332,8 @@ def send_gmail_message(
         print("  DRY_RUN=true — email not sent (simulated Gmail API send)")
         return {"status": "dry_run", "message_id": None, "error_message": ""}
 
-    # Throttle: random human-like delay (60–180s) to avoid burst-detection spam triggers
-    delay = random.uniform(60.0, 180.0)
+    # Throttle: brief human-like delay (2–5s) without exceeding HTTP gateway timeouts
+    delay = random.uniform(2.0, 5.0) if not os.getenv("PYTEST_CURRENT_TEST") else 0.01
     time.sleep(delay)
 
     srv = service or get_gmail_service()

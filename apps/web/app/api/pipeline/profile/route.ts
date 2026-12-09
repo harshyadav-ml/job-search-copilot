@@ -11,48 +11,134 @@
 
 import { NextRequest } from "next/server";
 import { jsonError, jsonOk } from "@/lib/api-response";
-import { getDatabase } from "@/lib/storage/pipeline-db";
+import {
+  getCandidateProfileAsync,
+  upsertCandidateProfileAsync,
+  resetUnreviewedMatchScoresAsync,
+} from "@/lib/storage/pipeline-db";
+import { extractResumeSnapshot } from "@/lib/matching";
+import { extractTextFromPdfBuffer, isCorruptOrBinaryResume } from "@/lib/pdf-extract";
+
+function normalizeResumeText(text: string): string {
+  return text
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
 
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json();
-    const resumeText: string = body.resume_text || body.resume_raw || "";
-    const candidateName: string = body.name || "Candidate";
-    const candidateEmail: string = body.email || "";
-    const targetRoles: string[] = body.target_roles || [];
+    const contentType = req.headers.get("content-type") || "";
+    let resumeText = "";
+    let targetRoles: string[] = [];
+    let profileId = "prof_default";
+    let providedName: string | undefined;
+    let providedEmail: string | undefined;
 
-    if (!resumeText.trim()) {
+    if (contentType.includes("multipart/form-data")) {
+      const formData = await req.formData();
+      const uploaded = formData.get("file");
+      const formText = formData.get("resume_text");
+      const formProfileId = formData.get("profile_id");
+      const formName = formData.get("name");
+      const formEmail = formData.get("email");
+      const formRoles = formData.get("target_roles");
+
+      if (typeof formProfileId === "string" && formProfileId.trim()) {
+        profileId = formProfileId.trim();
+      }
+      if (typeof formName === "string" && formName.trim()) {
+        providedName = formName.trim();
+      }
+      if (typeof formEmail === "string" && formEmail.trim()) {
+        providedEmail = formEmail.trim();
+      }
+      if (typeof formRoles === "string" && formRoles.trim()) {
+        try {
+          const parsedRoles = JSON.parse(formRoles);
+          if (Array.isArray(parsedRoles)) targetRoles = parsedRoles.map(String);
+        } catch {
+          targetRoles = formRoles.split(",").map((s) => s.trim()).filter(Boolean);
+        }
+      }
+
+      if (uploaded && typeof uploaded === "object" && "arrayBuffer" in uploaded) {
+        const fileObj = uploaded as File;
+        const fileName = (fileObj.name || "").toLowerCase();
+        const fileType = (fileObj.type || "").toLowerCase();
+        const buffer = Buffer.from(await fileObj.arrayBuffer());
+
+        if (fileType === "application/pdf" || fileName.endsWith(".pdf")) {
+          resumeText = extractTextFromPdfBuffer(buffer);
+          if (!resumeText || resumeText.trim().length < 50 || isCorruptOrBinaryResume(resumeText)) {
+            return jsonError(
+              "pdf_extraction_failed",
+              "Could not extract readable text from this PDF (it may be scanned, image-based, or use an unsupported font encoding). Please copy and paste your resume text instead.",
+              400
+            );
+          }
+        } else if (fileType === "text/plain" || fileName.endsWith(".txt")) {
+          resumeText = buffer.toString("utf8");
+        } else {
+          return jsonError(
+            "validation_error",
+            "Unsupported file type. Please upload a .pdf or .txt file, or paste your resume text.",
+            400
+          );
+        }
+      } else if (typeof formText === "string") {
+        resumeText = formText;
+      }
+    } else {
+      const body = await req.json();
+      resumeText = body.resume_text || body.resume_raw || "";
+      targetRoles = Array.isArray(body.target_roles) ? body.target_roles : [];
+      profileId = body.profile_id || "prof_default";
+      providedName = body.name;
+      providedEmail = body.email;
+    }
+
+    resumeText = normalizeResumeText(resumeText);
+
+    if (!resumeText) {
       return jsonError("validation_error", "Resume text is required. Please paste or upload your resume.", 400);
     }
 
-    if (resumeText.trim().length < 50) {
+    if (isCorruptOrBinaryResume(resumeText)) {
+      return jsonError(
+        "corrupt_resume_text",
+        "The uploaded content appears to be raw binary or corrupted PDF bytes instead of readable text. Upload the .pdf file directly via the file picker or paste plain resume text.",
+        400
+      );
+    }
+
+    if (resumeText.length < 50) {
       return jsonError("validation_error", "Resume text is too short. Please provide your full resume.", 400);
     }
 
-    const profileId = body.profile_id || "prof_default";
+    const snapshot = extractResumeSnapshot(resumeText, {
+      name: providedName,
+      email: providedEmail,
+    });
 
-    const db = getDatabase();
+    await upsertCandidateProfileAsync({
+      profile_id: profileId,
+      candidate: { name: snapshot.name, email: snapshot.email },
+      resume_raw: resumeText,
+      target_roles: targetRoles,
+    });
 
-    // Upsert into candidate_profiles
-    db.prepare(`
-      INSERT INTO candidate_profiles (profile_id, candidate, resume_raw, resume_format, target_roles, target_locations, updated_at)
-      VALUES (?, ?, ?, 'text', ?, '[]', CURRENT_TIMESTAMP)
-      ON CONFLICT(profile_id) DO UPDATE SET
-        candidate = excluded.candidate,
-        resume_raw = excluded.resume_raw,
-        resume_format = excluded.resume_format,
-        target_roles = excluded.target_roles,
-        updated_at = CURRENT_TIMESTAMP
-    `).run(
-      profileId,
-      JSON.stringify({ name: candidateName, email: candidateEmail }),
-      resumeText,
-      JSON.stringify(targetRoles)
-    );
+    // Clear stale pre-scores on un-tailored jobs so Shortlist re-scores against the new resume
+    await resetUnreviewedMatchScoresAsync();
 
     return jsonOk({
       profile_id: profileId,
-      name: candidateName,
+      name: snapshot.name,
+      email: snapshot.email,
+      skills: snapshot.skills,
+      resume_text: resumeText,
+      resume_preview: resumeText.slice(0, 200) + (resumeText.length > 200 ? "..." : ""),
       resume_length: resumeText.length,
       has_resume: true,
       message: "Resume profile saved successfully.",
@@ -67,37 +153,71 @@ export async function POST(req: NextRequest) {
 
 export async function GET(_req: NextRequest) {
   try {
-    const db = getDatabase();
     const profileId = "prof_default";
+    const profile = await getCandidateProfileAsync(profileId);
+    const defaultSenderName = process.env.SENDER_NAME?.trim() || "";
+    const defaultSenderEmail = process.env.SMTP_USER?.trim() || "";
 
-    const row = db.prepare(
-      "SELECT profile_id, candidate, resume_raw, target_roles FROM candidate_profiles WHERE profile_id = ?"
-    ).get(profileId) as { profile_id: string; candidate: string; resume_raw: string; target_roles?: string } | undefined;
-
-    if (!row || !row.resume_raw || row.resume_raw.trim().length < 10) {
+    if (
+      !profile ||
+      !profile.resume_raw ||
+      profile.resume_raw.trim().length < 10 ||
+      isCorruptOrBinaryResume(profile.resume_raw)
+    ) {
       return jsonOk({
         profile_id: profileId,
         has_resume: false,
+        corrupt_resume: Boolean(profile?.resume_raw && isCorruptOrBinaryResume(profile.resume_raw)),
         name: null,
+        email: null,
+        skills: [],
         resume_preview: null,
+        default_sender: {
+          name: defaultSenderName || "Candidate",
+          email: defaultSenderEmail,
+        },
       }, 200);
     }
 
-    let candidateData: { name?: string; email?: string } = {};
-    try {
-      candidateData = JSON.parse(row.candidate || "{}");
-    } catch {}
+    const snapshot = extractResumeSnapshot(profile.resume_raw, profile.candidate);
 
     return jsonOk({
-      profile_id: row.profile_id,
+      profile_id: profile.profile_id,
       has_resume: true,
-      name: candidateData.name || "Candidate",
-      resume_preview: row.resume_raw.slice(0, 200) + (row.resume_raw.length > 200 ? "..." : ""),
-      resume_length: row.resume_raw.length,
+      name: snapshot.name,
+      email: snapshot.email,
+      skills: snapshot.skills,
+      resume_preview: profile.resume_raw.slice(0, 200) + (profile.resume_raw.length > 200 ? "..." : ""),
+      resume_length: profile.resume_raw.length,
+      default_sender: {
+        name: defaultSenderName || snapshot.name,
+        email: defaultSenderEmail || snapshot.email,
+      },
     }, 200);
 
   } catch (err) {
     const message = (err as Error).message || "Failed to fetch profile";
+    return jsonError("server_error", message, 500);
+  }
+}
+
+export async function DELETE(_req: NextRequest) {
+  try {
+    const profileId = "prof_default";
+    await upsertCandidateProfileAsync({
+      profile_id: profileId,
+      candidate: { name: "Candidate", email: "candidate@example.com" },
+      resume_raw: "",
+      target_roles: [],
+    });
+    await resetUnreviewedMatchScoresAsync();
+    return jsonOk({
+      profile_id: profileId,
+      has_resume: false,
+      message: "Resume cleared.",
+    }, 200);
+  } catch (err) {
+    const message = (err as Error).message || "Failed to clear resume";
     return jsonError("server_error", message, 500);
   }
 }

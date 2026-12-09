@@ -17,6 +17,7 @@ import os
 import re
 import secrets
 import sqlite3
+import threading
 import time
 from typing import Any, Dict, Optional, Union
 
@@ -24,8 +25,10 @@ from .models import Actor, AuditEvent, AuditEventRef, ErrorDetail, EventType, Se
 
 logger = logging.getLogger("copilot.events")
 
-# Circuit-breaker: once PostgreSQL is confirmed unreachable, stop retrying for this process
-_pg_disabled = False
+# Circuit-breaker & persistent PG connection for fast non-blocking event writes
+_pg_disabled_until = 0.0
+_pg_conn = None
+_pg_lock = threading.Lock()
 
 SENSITIVE_KEY_PATTERN = re.compile(
     r"(resume|jd_text|jd_raw|raw_resume|job_description|^description$|^resume_raw$|^jd$)",
@@ -89,7 +92,7 @@ def mint_event_id() -> str:
 
 
 def _persist_event(event: AuditEvent) -> None:
-    global _pg_disabled
+    global _pg_disabled_until, _pg_conn
     db_url = os.environ.get("DATABASE_URL")
     if not db_url:
         return
@@ -102,12 +105,19 @@ def _persist_event(event: AuditEvent) -> None:
         type_val = event.type.value if hasattr(event.type, "value") else str(event.type)
         actor_val = event.actor.value if hasattr(event.actor, "value") else str(event.actor)
 
-        if (db_url.startswith("postgres://") or db_url.startswith("postgresql://")) and not _pg_disabled:
+        if (db_url.startswith("postgres://") or db_url.startswith("postgresql://")) and time.time() >= _pg_disabled_until:
             try:
                 import psycopg
 
-                with psycopg.connect(db_url) as conn:
-                    with conn.cursor() as cur:
+                with _pg_lock:
+                    if _pg_conn is None or getattr(_pg_conn, "closed", True):
+                        _pg_conn = psycopg.connect(
+                            db_url,
+                            autocommit=True,
+                            connect_timeout=2,
+                            options="-c statement_timeout=5000",
+                        )
+                    with _pg_conn.cursor() as cur:
                         cur.execute(
                             """
                             INSERT INTO events (event_id, ts, job_id, profile_id, service, type, ref, actor, payload, error)
@@ -127,10 +137,16 @@ def _persist_event(event: AuditEvent) -> None:
                             ),
                         )
             except Exception as pg_exc:
-                # Disable PostgreSQL for remainder of this process to avoid log spam
-                _pg_disabled = True
+                with _pg_lock:
+                    if _pg_conn is not None:
+                        try:
+                            _pg_conn.close()
+                        except Exception:
+                            pass
+                        _pg_conn = None
+                _pg_disabled_until = time.time() + 120.0
                 logger.warning(
-                    "PostgreSQL unreachable (%s); all future events will use SQLite only.",
+                    "PostgreSQL unreachable (%s); routing audit events to SQLite for 120s.",
                     pg_exc,
                 )
                 # Fall through to SQLite below

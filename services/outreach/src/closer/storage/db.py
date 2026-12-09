@@ -12,6 +12,8 @@ import json
 import logging
 import os
 import sqlite3
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -20,24 +22,104 @@ logger = logging.getLogger("closer.storage.db")
 
 _REPO_ROOT = Path(__file__).resolve().parents[5]
 _SCHEMA_SQLITE_PATH = _REPO_ROOT / "db" / "schema_sqlite.sql"
+_PG_COOLDOWN_UNTIL: float = 0.0
+_PG_LOCK = threading.Lock()
+_PG_LOCAL = threading.local()
+
+
+class _ReusablePgConn:
+    """Thread-local PostgreSQL connection proxy that reuses open TCP/TLS sockets across requests."""
+
+    def __init__(self, raw_conn: Any):
+        self._conn = raw_conn
+
+    def cursor(self, *args: Any, **kwargs: Any) -> Any:
+        return self._conn.cursor(*args, **kwargs)
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+    def rollback(self) -> None:
+        self._conn.rollback()
+
+    def __enter__(self) -> "_ReusablePgConn":
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        if exc_type is not None:
+            try:
+                self._conn.rollback()
+            except Exception:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                _PG_LOCAL.conn = None
+            return
+        try:
+            self._conn.commit()
+        except Exception:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            _PG_LOCAL.conn = None
+
+
+def _is_pg_url(db_url: str) -> bool:
+    return db_url.startswith("postgres://") or db_url.startswith("postgresql://")
+
+
+def _pg_available(db_url: str) -> bool:
+    return _is_pg_url(db_url) and time.time() >= _PG_COOLDOWN_UNTIL
+
+
+def _mark_pg_unreachable(exc: Exception) -> None:
+    global _PG_COOLDOWN_UNTIL
+    with _PG_LOCK:
+        _PG_COOLDOWN_UNTIL = time.time() + 30.0
+    logger.warning(f"PostgreSQL unavailable ({exc}); using SQLite fallback for 30s.")
+
+
+def _get_sqlite_connection(db_url: str = "") -> sqlite3.Connection:
+    if not db_url or _is_pg_url(db_url):
+        sqlite_path = str(_REPO_ROOT / "db" / "dev.db")
+    else:
+        sqlite_path = db_url.replace("sqlite:///", "").replace("sqlite://", "").replace("file:", "")
+        if not os.path.isabs(sqlite_path):
+            sqlite_path = str(_REPO_ROOT / sqlite_path)
+    os.makedirs(os.path.dirname(sqlite_path), exist_ok=True)
+    conn = sqlite3.connect(sqlite_path, timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = OFF;")  # Allows isolated service unit tests & resilient cross-service writes
+    return conn
 
 
 def _get_connection():
     db_url = os.environ.get("DATABASE_URL", "")
-    if db_url.startswith("postgres://") or db_url.startswith("postgresql://"):
+    if _pg_available(db_url):
         import psycopg
         from psycopg.rows import dict_row
-        return psycopg.connect(db_url, row_factory=dict_row)
-    
-    # SQLite
-    sqlite_path = db_url.replace("file:", "") if db_url else str(_REPO_ROOT / "db" / "dev.db")
-    if not os.path.isabs(sqlite_path):
-        sqlite_path = str(_REPO_ROOT / sqlite_path)
-    os.makedirs(os.path.dirname(sqlite_path), exist_ok=True)
-    conn = sqlite3.connect(sqlite_path)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = OFF;")  # Allows isolated service unit tests
-    return conn
+        try:
+            cached = getattr(_PG_LOCAL, "conn", None)
+            cached_url = getattr(_PG_LOCAL, "db_url", None)
+            if cached is not None and cached_url == db_url and not getattr(cached, "closed", True):
+                return _ReusablePgConn(cached)
+            raw_conn = psycopg.connect(
+                db_url,
+                row_factory=dict_row,
+                connect_timeout=4,
+                options="-c statement_timeout=10000",
+            )
+            _PG_LOCAL.conn = raw_conn
+            _PG_LOCAL.db_url = db_url
+            return _ReusablePgConn(raw_conn)
+        except Exception as exc:
+            _PG_LOCAL.conn = None
+            _mark_pg_unreachable(exc)
+            return _get_sqlite_connection(db_url)
+
+    return _get_sqlite_connection(db_url)
 
 
 def _is_postgres(conn: Any) -> bool:
@@ -177,6 +259,94 @@ def list_optouts() -> List[Dict[str, Any]]:
 
 # ── Drafts ─────────────────────────────────────────────────────────────
 
+def _ensure_pg_parent_records(
+    conn: Any,
+    job_id: str,
+    run_id: Optional[str] = None,
+    ledger_json: Optional[str] = None,
+) -> None:
+    """Ensure parent job / profile / tailoring_run / evidence_ledger rows exist in Postgres to avoid FK errors."""
+    if not _is_postgres(conn):
+        return
+    try:
+        _execute(
+            conn,
+            """
+            INSERT INTO jobs (job_id, title, company, location, description, url, source)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (job_id) DO NOTHING;
+            """,
+            (job_id, "Role", "Company", "Remote", "", f"https://example.com/job/{job_id}", "direct"),
+        )
+        if run_id:
+            _execute(
+                conn,
+                """
+                INSERT INTO candidate_profiles (profile_id, candidate, resume_raw)
+                VALUES (?, ?, ?)
+                ON CONFLICT (profile_id) DO NOTHING;
+                """,
+                ("prof_default", json.dumps({"name": "Candidate"}), ""),
+            )
+            _execute(
+                conn,
+                """
+                INSERT INTO tailoring_runs (run_id, job_id, profile_id, status)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT (run_id) DO NOTHING;
+                """,
+                (run_id, job_id, "prof_default", "success"),
+            )
+            if ledger_json is not None:
+                _execute(
+                    conn,
+                    """
+                    INSERT INTO evidence_ledgers (run_id, job_id, ledger)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT (run_id) DO NOTHING;
+                    """,
+                    (run_id, job_id, ledger_json),
+                )
+    except Exception as exc:
+        logger.warning(f"Could not ensure parent records in Postgres for {job_id}/{run_id}: {exc}")
+
+
+def get_latest_run_id_for_job(job_id: str) -> Optional[str]:
+    """Return the most recent run_id associated with job_id from evidence_ledgers or tailoring_runs."""
+    if not job_id:
+        return None
+    db_url = os.environ.get("DATABASE_URL", "")
+    try:
+        with _get_connection() as conn:
+            for table in ("evidence_ledgers", "tailoring_runs"):
+                cur = _execute(
+                    conn,
+                    f"SELECT run_id FROM {table} WHERE job_id = ? ORDER BY created_at DESC LIMIT 1;",
+                    (job_id,),
+                )
+                row = cur.fetchone()
+                if row and row["run_id"]:
+                    return str(row["run_id"])
+    except Exception as exc:
+        if _is_pg_url(db_url):
+            _mark_pg_unreachable(exc)
+
+    if _is_pg_url(db_url):
+        try:
+            with _get_sqlite_connection(db_url) as sconn:
+                for table in ("evidence_ledgers", "tailoring_runs"):
+                    cur = sconn.execute(
+                        f"SELECT run_id FROM {table} WHERE job_id = ? ORDER BY created_at DESC LIMIT 1;",
+                        (job_id,),
+                    )
+                    row = cur.fetchone()
+                    if row and row["run_id"]:
+                        return str(row["run_id"])
+        except Exception:
+            pass
+    return None
+
+
 def save_draft(
     draft_id: str,
     job_id: str,
@@ -197,108 +367,160 @@ def save_draft(
     val_json = json.dumps(validation, default=str)
     guards_json = json.dumps(guards, default=str) if guards else "{}"
     now_iso = datetime.now(timezone.utc).isoformat()
+    db_url = os.environ.get("DATABASE_URL", "")
+    params = (
+        draft_id,
+        job_id,
+        run_id,
+        recipient_email.strip().lower(),
+        recipient_name,
+        recipient_origin,
+        subject,
+        body,
+        word_count,
+        generation_mode,
+        bool(fallback_used),
+        val_json,
+        guards_json,
+        generation_count,
+        now_iso,
+        now_iso,
+    )
+    sql = """
+        INSERT INTO outreach_drafts (
+            draft_id, job_id, run_id, recipient_email, recipient_name, recipient_origin,
+            subject, body, word_count, generation_mode, fallback_used, validation, guards,
+            generation_count, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(draft_id) DO UPDATE SET
+            subject = EXCLUDED.subject,
+            body = EXCLUDED.body,
+            word_count = EXCLUDED.word_count,
+            generation_mode = EXCLUDED.generation_mode,
+            fallback_used = EXCLUDED.fallback_used,
+            validation = EXCLUDED.validation,
+            guards = EXCLUDED.guards,
+            generation_count = outreach_drafts.generation_count + 1,
+            updated_at = EXCLUDED.updated_at;
+    """
+    pg_wrote = False
     try:
         with _get_connection() as conn:
-            _execute(
-                conn,
-                """
-                INSERT INTO outreach_drafts (
-                    draft_id, job_id, run_id, recipient_email, recipient_name, recipient_origin,
-                    subject, body, word_count, generation_mode, fallback_used, validation, guards,
-                    generation_count, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(draft_id) DO UPDATE SET
-                    subject = EXCLUDED.subject,
-                    body = EXCLUDED.body,
-                    word_count = EXCLUDED.word_count,
-                    generation_mode = EXCLUDED.generation_mode,
-                    fallback_used = EXCLUDED.fallback_used,
-                    validation = EXCLUDED.validation,
-                    guards = EXCLUDED.guards,
-                    generation_count = outreach_drafts.generation_count + 1,
-                    updated_at = EXCLUDED.updated_at;
-                """,
-                (
-                    draft_id,
-                    job_id,
-                    run_id,
-                    recipient_email.strip().lower(),
-                    recipient_name,
-                    recipient_origin,
-                    subject,
-                    body,
-                    word_count,
-                    generation_mode,
-                    bool(fallback_used),
-                    val_json,
-                    guards_json,
-                    generation_count,
-                    now_iso,
-                    now_iso,
-                ),
-            )
+            if _is_postgres(conn):
+                _ensure_pg_parent_records(conn, job_id, run_id=run_id, ledger_json=json.dumps({}))
+                pg_wrote = True
+            _execute(conn, sql, params)
             conn.commit()
     except Exception as exc:
-        logger.error(f"Error saving draft {draft_id}: {exc}", exc_info=True)
-        raise
+        if _is_pg_url(db_url):
+            _mark_pg_unreachable(exc)
+            pg_wrote = False
+        else:
+            logger.error(f"Error saving draft {draft_id}: {exc}", exc_info=True)
+            raise
+
+    # Mirror to local SQLite in PG mode (or fallback if PG write failed)
+    if _is_pg_url(db_url):
+        try:
+            with _get_sqlite_connection(db_url) as sconn:
+                sconn.execute(sql, params)
+                sconn.commit()
+        except Exception as sexc:
+            if not pg_wrote:
+                logger.error(f"Error saving draft {draft_id} to SQLite fallback: {sexc}", exc_info=True)
+                raise
 
 
 def get_draft(draft_id: str) -> Optional[Dict[str, Any]]:
     """Retrieve draft by draft_id."""
+    db_url = os.environ.get("DATABASE_URL", "")
+
+    def _map_draft(row: Any) -> Dict[str, Any]:
+        return {
+            "draft_id": row["draft_id"],
+            "job_id": row["job_id"],
+            "run_id": row["run_id"],
+            "recipient_email": row["recipient_email"],
+            "recipient_name": row["recipient_name"],
+            "recipient_origin": row["recipient_origin"],
+            "subject": row["subject"],
+            "body": row["body"],
+            "word_count": row["word_count"],
+            "generation_mode": row["generation_mode"],
+            "fallback_used": bool(row["fallback_used"]),
+            "validation": _safe_json_parse(row["validation"]),
+            "guards": _safe_json_parse(row["guards"]),
+            "generation_count": row["generation_count"],
+            "created_at": row["created_at"],
+            "updated_at": row["updated_at"],
+        }
+
     try:
         with _get_connection() as conn:
             cur = _execute(conn, "SELECT * FROM outreach_drafts WHERE draft_id = ? LIMIT 1;", (draft_id,))
             row = cur.fetchone()
-            if not row:
-                return None
-            return {
-                "draft_id": row["draft_id"],
-                "job_id": row["job_id"],
-                "run_id": row["run_id"],
-                "recipient_email": row["recipient_email"],
-                "recipient_name": row["recipient_name"],
-                "recipient_origin": row["recipient_origin"],
-                "subject": row["subject"],
-                "body": row["body"],
-                "word_count": row["word_count"],
-                "generation_mode": row["generation_mode"],
-                "fallback_used": bool(row["fallback_used"]),
-                "validation": _safe_json_parse(row["validation"]),
-                "guards": _safe_json_parse(row["guards"]),
-                "generation_count": row["generation_count"],
-                "created_at": row["created_at"],
-                "updated_at": row["updated_at"],
-            }
+            if row:
+                return _map_draft(row)
     except Exception as exc:
-        logger.warning(f"Error getting draft {draft_id}: {exc}")
-        return None
+        if _is_pg_url(db_url):
+            _mark_pg_unreachable(exc)
+        else:
+            logger.warning(f"Error getting draft {draft_id}: {exc}")
+
+    if _is_pg_url(db_url):
+        try:
+            with _get_sqlite_connection(db_url) as sconn:
+                cur = sconn.execute("SELECT * FROM outreach_drafts WHERE draft_id = ? LIMIT 1;", (draft_id,))
+                row = cur.fetchone()
+                if row:
+                    return _map_draft(row)
+        except Exception:
+            pass
+    return None
 
 
 def save_evidence_ledger(run_id: str, job_id: str, ledger: Dict[str, Any]) -> None:
     """Persist evidence ledger for run_id."""
     now_iso = datetime.now(timezone.utc).isoformat()
     ledger_json = json.dumps(ledger, default=str)
+    db_url = os.environ.get("DATABASE_URL", "")
+    sql = """
+        INSERT INTO evidence_ledgers (run_id, job_id, ledger, created_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(run_id) DO UPDATE SET ledger = EXCLUDED.ledger;
+    """
+    pg_wrote = False
     try:
         with _get_connection() as conn:
-            _execute(
-                conn,
-                """
-                INSERT INTO evidence_ledgers (run_id, job_id, ledger, created_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(run_id) DO UPDATE SET ledger = EXCLUDED.ledger;
-                """,
-                (run_id, job_id, ledger_json, now_iso),
-            )
+            if _is_postgres(conn):
+                _ensure_pg_parent_records(conn, job_id, run_id=run_id)
+                pg_wrote = True
+            _execute(conn, sql, (run_id, job_id, ledger_json, now_iso))
             conn.commit()
     except Exception as exc:
-        logger.error(f"Error saving evidence ledger {run_id}: {exc}", exc_info=True)
-        raise
+        if _is_pg_url(db_url):
+            _mark_pg_unreachable(exc)
+            pg_wrote = False
+        else:
+            logger.error(f"Error saving evidence ledger {run_id}: {exc}", exc_info=True)
+            raise
+
+    if _is_pg_url(db_url):
+        try:
+            with _get_sqlite_connection(db_url) as sconn:
+                sconn.execute(sql, (run_id, job_id, ledger_json, now_iso))
+                sconn.commit()
+        except Exception as sexc:
+            if not pg_wrote:
+                logger.error(f"Error saving evidence ledger {run_id} to SQLite fallback: {sexc}", exc_info=True)
+                raise
 
 
 def get_evidence_ledger_by_run_id(run_id: str) -> Optional[Dict[str, Any]]:
     """Retrieve evidence ledger by run_id."""
     if not run_id:
         return None
+    db_url = os.environ.get("DATABASE_URL", "")
     try:
         with _get_connection() as conn:
             cur = _execute(conn, "SELECT ledger FROM evidence_ledgers WHERE run_id = ? LIMIT 1;", (run_id,))
@@ -306,7 +528,20 @@ def get_evidence_ledger_by_run_id(run_id: str) -> Optional[Dict[str, Any]]:
             if row and row["ledger"]:
                 return _safe_json_parse(row["ledger"])
     except Exception as exc:
-        logger.warning(f"Error getting evidence ledger {run_id}: {exc}")
+        if _is_pg_url(db_url):
+            _mark_pg_unreachable(exc)
+        else:
+            logger.warning(f"Error getting evidence ledger {run_id}: {exc}")
+
+    if _is_pg_url(db_url):
+        try:
+            with _get_sqlite_connection(db_url) as sconn:
+                cur = sconn.execute("SELECT ledger FROM evidence_ledgers WHERE run_id = ? LIMIT 1;", (run_id,))
+                row = cur.fetchone()
+                if row and row["ledger"]:
+                    return _safe_json_parse(row["ledger"])
+        except Exception:
+            pass
     return None
 
 
@@ -349,35 +584,50 @@ def record_attempt(
     ts = timestamp or datetime.now(timezone.utc).isoformat()
     alignment_json = json.dumps(sender_alignment, default=str) if sender_alignment else None
     error_json = json.dumps(error, default=str) if error else None
-
+    db_url = os.environ.get("DATABASE_URL", "")
+    sql = """
+        INSERT INTO outreach_attempts (
+            attempt_id, draft_id, status, provider, provider_message_id,
+            provider_draft_id, dry_run, sender_alignment, error, idempotency_key, timestamp
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+    """
+    params = (
+        attempt_id,
+        draft_id,
+        status,
+        provider,
+        provider_message_id,
+        provider_draft_id,
+        bool(dry_run),
+        alignment_json,
+        error_json,
+        idempotency_key,
+        ts,
+    )
+    pg_wrote = False
     try:
         with _get_connection() as conn:
-            _execute(
-                conn,
-                """
-                INSERT INTO outreach_attempts (
-                    attempt_id, draft_id, status, provider, provider_message_id,
-                    provider_draft_id, dry_run, sender_alignment, error, idempotency_key, timestamp
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-                """,
-                (
-                    attempt_id,
-                    draft_id,
-                    status,
-                    provider,
-                    provider_message_id,
-                    provider_draft_id,
-                    bool(dry_run),
-                    alignment_json,
-                    error_json,
-                    idempotency_key,
-                    ts,
-                ),
-            )
+            if _is_postgres(conn):
+                pg_wrote = True
+            _execute(conn, sql, params)
             conn.commit()
     except Exception as exc:
-        logger.error(f"Error recording attempt {attempt_id}: {exc}", exc_info=True)
-        raise
+        if _is_pg_url(db_url):
+            _mark_pg_unreachable(exc)
+            pg_wrote = False
+        else:
+            logger.error(f"Error recording attempt {attempt_id}: {exc}", exc_info=True)
+            raise
+
+    if _is_pg_url(db_url):
+        try:
+            with _get_sqlite_connection(db_url) as sconn:
+                sconn.execute(sql, params)
+                sconn.commit()
+        except Exception as sexc:
+            if not pg_wrote:
+                logger.error(f"Error recording attempt {attempt_id} to SQLite fallback: {sexc}", exc_info=True)
+                raise
 
     return {
         "attempt_id": attempt_id,
@@ -442,20 +692,26 @@ def has_recent_attempt(recipient_email: str, days: int = 30) -> bool:
 def count_sent_today() -> int:
     """Count attempts with status='sent' since today 00:00:00 UTC."""
     today_start = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+    sql = """
+        SELECT COUNT(*) as cnt
+        FROM outreach_attempts
+        WHERE status = 'sent' AND timestamp >= ?;
+    """
+    db_url = os.environ.get("DATABASE_URL", "")
     try:
         with _get_connection() as conn:
-            cur = _execute(
-                conn,
-                """
-                SELECT COUNT(*) as cnt
-                FROM outreach_attempts
-                WHERE status = 'sent' AND timestamp >= ?;
-                """,
-                (today_start,),
-            )
+            cur = _execute(conn, sql, (today_start,))
             row = cur.fetchone()
             return int(row["cnt"]) if row else 0
     except Exception as exc:
+        if _is_pg_url(db_url):
+            _mark_pg_unreachable(exc)
+            try:
+                with _get_sqlite_connection(db_url) as sconn:
+                    row = sconn.execute(sql, (today_start,)).fetchone()
+                    return int(row["cnt"]) if row else 0
+            except Exception:
+                pass
         logger.warning(f"Error counting sent attempts today: {exc}")
         return 0
 

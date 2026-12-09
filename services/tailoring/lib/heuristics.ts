@@ -19,19 +19,22 @@ export const KNOWN_TECH_LEXICON = new Set([
   "sql", "postgresql", "postgres", "mysql", "mongodb", "redis", "cassandra", "dynamodb", "elasticsearch",
   "docker", "kubernetes", "k8s", "terraform", "ansible", "helm", "jenkins", "argocd",
   "aws", "gcp", "azure", "serverless", "lambda", "graphql", "grpc", "rest", "kafka", "rabbitmq",
-  "pytorch", "tensorflow", "keras", "scikit-learn", "pandas", "numpy", "airflow", "spark", "hadoop",
+  "pytorch", "tensorflow", "keras", "scikit-learn", "pandas", "numpy", "matplotlib", "seaborn",
+  "jupyter", "colab", "airflow", "spark", "hadoop", "roc-auc",
   "snowflake", "databricks", "dbt", "tableau", "looker", "powerbi",
-  "linux", "bash", "git", "ci/cd", "ci-cd"
+  "linux", "bash", "git", "github", "ci/cd", "ci-cd"
 ]);
 
 const COMMON_STOP_WORDS = new Set([
   "the", "a", "an", "and", "or", "but", "in", "on", "at", "to", "for", "of", "with", "by", "as",
   "built", "led", "developed", "created", "designed", "implemented", "managed", "scaled", "improved",
   "reduced", "increased", "optimized", "collaborated", "worked", "delivered", "maintained", "achieved",
-  "engineered", "architected", "deployed", "automated", "spearheaded", "oversaw", "resolved",
+  "engineered", "architected", "deployed", "automated", "spearheaded", "oversaw", "resolved", "evaluated",
   "team", "system", "service", "application", "platform", "pipeline", "infrastructure", "feature",
   "project", "codebase", "architecture", "performance", "scalability", "reliability", "efficiency",
-  "high", "new", "key", "core", "critical", "major", "complex", "robust", "scalable", "secure"
+  "high", "new", "key", "core", "critical", "major", "complex", "robust", "scalable", "secure",
+  "gaussian", "naive", "bayes", "chebyshev", "metric", "classifier", "inequality", "z-score", "roc-auc",
+  "f1-score", "zomato", "regression", "classification", "clustering", "supervised", "unsupervised"
 ]);
 
 function normalizeTerm(term: string): string {
@@ -123,21 +126,33 @@ export function checkBulletHeuristics(
   const candWords = candidateClean.split(/\s+/);
 
   for (let i = 1; i < candWords.length; i++) {
+    const tokenClean = candWords[i].replace(/^[^a-zA-Z0-9]+|[^a-zA-Z0-9.+/_-]+$/g, "");
     const rawWord = candWords[i].replace(/[^a-zA-Z]/g, "");
     if (!rawWord || rawWord.length < 2) continue;
 
     // Check if capitalized
     if (/^[A-Z][a-z]+$/.test(rawWord)) {
+      const lowerToken = tokenClean.toLowerCase();
       const lower = rawWord.toLowerCase();
-      if (!COMMON_STOP_WORDS.has(lower) && !KNOWN_TECH_LEXICON.has(lower)) {
+      if (
+        !COMMON_STOP_WORDS.has(lower) &&
+        !COMMON_STOP_WORDS.has(lowerToken) &&
+        !KNOWN_TECH_LEXICON.has(lower) &&
+        !KNOWN_TECH_LEXICON.has(lowerToken)
+      ) {
         // If not in original and not in skills
-        if (!origWords.has(rawWord) && !origWords.has(lower) && !knownSkills.has(lower)) {
+        if (
+          !origWords.has(rawWord) &&
+          !origWords.has(lower) &&
+          !knownSkills.has(lower) &&
+          !knownSkills.has(lowerToken)
+        ) {
           // Check if previous word was end of a sentence
           const prev = candWords[i - 1];
           if (!prev.endsWith(".") && !prev.endsWith("!") && !prev.endsWith("?")) {
             // New proper noun detected
             riskFlags.push("fabricated-proper-noun");
-            reasons.push(`Introduced new unverified proper noun "${rawWord}"`);
+            reasons.push(`Introduced new unverified proper noun "${tokenClean || rawWord}"`);
             break;
           }
         }

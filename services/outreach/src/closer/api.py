@@ -81,6 +81,7 @@ from src.closer.storage.db import (
     get_attempt_by_idempotency_key,
     get_draft,
     get_evidence_ledger_by_run_id,
+    get_latest_run_id_for_job,
     init_db,
     is_email_opted_out,
     list_optouts,
@@ -199,7 +200,11 @@ def compose_email(req: ComposeRequest) -> Draft:
 
     # 5. Mint Draft and persist
     draft_id = f"drf_{secrets.token_hex(8)}"
-    run_id = getattr(req.evidence_ledger, "run_id", "") or f"run_{secrets.token_hex(8)}"
+    run_id = (
+        getattr(req.evidence_ledger, "run_id", None)
+        or get_latest_run_id_for_job(req.job.job_id)
+        or f"run_{secrets.token_hex(8)}"
+    )
 
     save_evidence_ledger(run_id, req.job.job_id, req.evidence_ledger.model_dump(mode="json"))
 
@@ -325,10 +330,20 @@ async def dispatch_email(draft_id: str, req: DispatchRequest) -> DispatchResult:
     job_id = draft["job_id"]
     recipient_email = draft["recipient_email"]
 
-    # 1. Idempotency Check
+    # 7. DRY_RUN Execution
+    # Safety Check: Server defaults to DRY_RUN=true unless ALLOW_LIVE_DISPATCH=true AND request explicitly sets dry_run=false.
+    allow_live = os.getenv("ALLOW_LIVE_DISPATCH", "false").strip().lower() == "true"
+    if "dry_run" in req.model_fields_set and req.dry_run is False and allow_live:
+        is_dry_run = False
+    elif settings.DRY_RUN:
+        is_dry_run = True
+    else:
+        is_dry_run = req.dry_run if "dry_run" in req.model_fields_set else settings.DRY_RUN
+
+    # 1. Idempotency Check (never let a prior dry_run attempt mask an explicit live dispatch)
     if req.idempotency_key:
         existing = get_attempt_by_idempotency_key(req.idempotency_key)
-        if existing:
+        if existing and not (existing.get("dry_run") and not is_dry_run):
             return _make_dispatch_result(existing, job_id=job_id)
 
     # 2. User Approval Requirement
@@ -456,12 +471,6 @@ async def dispatch_email(draft_id: str, req: DispatchRequest) -> DispatchResult:
         return _make_dispatch_result(res_data, job_id=job_id)
 
     # 7. DRY_RUN Execution
-    # Safety Check: If server environment has DRY_RUN enabled, live dispatch is blocked.
-    # A request cannot force live sends when settings.DRY_RUN is True.
-    if settings.DRY_RUN:
-        is_dry_run = True
-    else:
-        is_dry_run = req.dry_run if "dry_run" in req.model_fields_set else settings.DRY_RUN
     if is_dry_run:
         logger.info(f"[SIMULATION] Dry run dispatch for draft {draft_id} to {recipient_email}")
         attempt_id = f"att_{secrets.token_hex(8)}"
@@ -483,9 +492,10 @@ async def dispatch_email(draft_id: str, req: DispatchRequest) -> DispatchResult:
         return _make_dispatch_result(res_data, job_id=job_id)
 
     # 8. Real Delivery Provider Dispatch
-    delay = random.uniform(45.0, 75.0) if not os.getenv("PYTEST_CURRENT_TEST") else 0.01
-    logger.info(f"Live send: waiting {delay:.2f}s delay before dispatching draft {draft_id} to {recipient_email}...")
-    await asyncio.sleep(delay)
+    delay = float(os.getenv("OUTREACH_SEND_DELAY_SECONDS", "0.0") or 0.0)
+    if delay > 0:
+        logger.info(f"Live send: waiting {delay:.2f}s delay before dispatching draft {draft_id} to {recipient_email}...")
+        await asyncio.sleep(delay)
     attempt_id = f"att_{secrets.token_hex(8)}"
 
     try:
@@ -494,11 +504,24 @@ async def dispatch_email(draft_id: str, req: DispatchRequest) -> DispatchResult:
                 send_res = send_gmail_message(to=recipient_email, subject=req.final_subject, body=req.final_body)
             else:
                 send_res = create_gmail_draft(to=recipient_email, subject=req.final_subject, body=req.final_body)
+            # If Gmail API OAuth token is unavailable locally and SMTP credentials are configured, fall back to SMTP
+            if (
+                send_res.get("status") in ("failed", "drafted_locally")
+                and "unavailable" in str(send_res.get("error_message", "")).lower()
+                and settings.SMTP_USER
+                and settings.SMTP_PASSWORD
+            ):
+                logger.info("Gmail OAuth token unavailable; falling back to configured SMTP delivery")
+                provider_name = "smtp"
+                if req.action == DispatchAction.send:
+                    send_res = smtp_send_email(to=recipient_email, subject=req.final_subject, body=req.final_body, dry_run=is_dry_run)
+                else:
+                    send_res = smtp_create_draft(to=recipient_email, subject=req.final_subject, body=req.final_body, dry_run=is_dry_run)
         else:
             if req.action == DispatchAction.send:
-                send_res = smtp_send_email(to=recipient_email, subject=req.final_subject, body=req.final_body)
+                send_res = smtp_send_email(to=recipient_email, subject=req.final_subject, body=req.final_body, dry_run=is_dry_run)
             else:
-                send_res = smtp_create_draft(to=recipient_email, subject=req.final_subject, body=req.final_body)
+                send_res = smtp_create_draft(to=recipient_email, subject=req.final_subject, body=req.final_body, dry_run=is_dry_run)
 
         status_str = send_res.get("status", "failed")
         msg_id = send_res.get("message_id")

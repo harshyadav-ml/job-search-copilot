@@ -5,7 +5,9 @@ import path from "node:path";
 import Database from "better-sqlite3";
 import { emit, sanitizePayload, mintEventId } from "../lib/events.js";
 
-const repoRoot = path.resolve(process.cwd(), "../..");
+const repoRoot = fs.existsSync(path.resolve(process.cwd(), "db", "schema_sqlite.sql"))
+  ? process.cwd()
+  : path.resolve(process.cwd(), "../..");
 const schemaSqlPath = path.join(repoRoot, "db", "schema_sqlite.sql");
 
 test("mintEventId returns canonical event_id matching ^[a-zA-Z0-9_-]+$", () => {

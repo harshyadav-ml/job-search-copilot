@@ -5,11 +5,14 @@ src.closer.config.settings — never from os.getenv() directly.
 """
 from __future__ import annotations
 
+import imaplib
 import smtplib
+import time
 from datetime import datetime, timezone
 from email import policy
 from email.message import EmailMessage
 from email.utils import format_datetime, formataddr, make_msgid
+from typing import Optional
 
 from src.closer.config import settings
 from src.closer.generation.cleaner import clean_email_body
@@ -86,13 +89,14 @@ build_message = _build_message
 
 # ── Public API ────────────────────────────────────────────────────────
 
-def send_email(to: str, subject: str, body: str) -> dict:
+def send_email(to: str, subject: str, body: str, dry_run: Optional[bool] = None) -> dict:
     """Send *body* to *to* via SMTP. Returns a status dict.
 
-    When DRY_RUN=true no network connection is made.
+    When dry_run is True (or settings.DRY_RUN is True when dry_run is None), no network connection is made.
     SMTP errors are caught and returned in the dict — the app never crashes.
     """
-    if settings.DRY_RUN:
+    is_dry = settings.DRY_RUN if dry_run is None else dry_run
+    if is_dry:
         print("  DRY_RUN=true — email not sent (simulated)")
         return {"status": "dry_run", "message_id": None, "error_message": ""}
 
@@ -129,15 +133,35 @@ def send_email(to: str, subject: str, body: str) -> dict:
         }
 
 
-def create_draft(to: str, subject: str, body: str) -> dict:
-    """Create draft via Gmail API if SEND_METHOD=gmail_api, else print local draft notice."""
+def create_draft(to: str, subject: str, body: str, dry_run: Optional[bool] = None) -> dict:
+    """Create draft via Gmail API if SEND_METHOD=gmail_api, or via Gmail IMAP [Gmail]/Drafts when SMTP credentials exist."""
     if settings.SEND_METHOD == "gmail_api":
         from src.closer.delivery.gmail import create_gmail_draft
         return create_gmail_draft(to, subject, body)
 
-    if settings.DRY_RUN:
+    is_dry = settings.DRY_RUN if dry_run is None else dry_run
+    if is_dry:
         print("  DRY_RUN=true — draft not created (simulated)")
         return {"status": "dry_run", "draft_id": None, "error_message": ""}
+
+    smtp_user = (settings.SMTP_USER or "").strip()
+    smtp_password = (settings.SMTP_PASSWORD or "").strip()
+    if smtp_user and smtp_password and "gmail.com" in (settings.SMTP_HOST or "").lower():
+        try:
+            msg = _build_message(to, subject, body)
+            with imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=15) as imap:
+                imap.login(smtp_user, smtp_password)
+                imap.append(
+                    '"[Gmail]/Drafts"',
+                    "\\Draft",
+                    imaplib.Time2Internaldate(time.time()),
+                    msg.as_bytes(policy=policy.SMTP),
+                )
+            print(f"  Saved Gmail draft via IMAP for {to}")
+            return {"status": "drafted", "draft_id": msg["Message-ID"], "error_message": ""}
+        except Exception as exc:
+            print(f"  Gmail IMAP draft failed: {exc}")
+            return {"status": "failed", "draft_id": None, "error_message": str(exc)}
 
     print(f"  Draft mode — would create Gmail draft for {to}")
     return {"status": "drafted_locally", "draft_id": None, "error_message": ""}

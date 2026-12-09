@@ -181,7 +181,7 @@ class RemoteOKScraper(BaseScraper):
     # Generic role words that should NOT be used as standalone signals —
     # they appear on thousands of unrelated jobs (e.g. 'developer' on a Go job).
     _GENERIC_ROLE_WORDS = frozenset({
-        'developer', 'engineer', 'dev', 'senior', 'junior', 'lead', 'staff',
+        'developer', 'engineer', 'engineering', 'dev', 'senior', 'junior', 'lead', 'staff',
         'intern', 'manager', 'specialist', 'analyst', 'architect',
     })
 
@@ -327,7 +327,7 @@ class RemoteOKScraper(BaseScraper):
             return False
 
         # --- Step 2: Determine whether the listing is remote-eligible ---
-        remote_markers = ('remote', 'worldwide', 'anywhere')
+        remote_markers = ('remote', 'worldwide', 'anywhere', 'global')
         is_marked_remote = (
             not job_location                                           # blank location on RemoteOK = remote
             or any(marker in job_location for marker in remote_markers)
@@ -344,16 +344,20 @@ class RemoteOKScraper(BaseScraper):
             return is_marked_remote or is_india_location
 
         # --- Step 3: City-specific search ---
-        # Remote/worldwide/anywhere listings are always eligible regardless of the
-        # searched city — they can be worked from anywhere.
+        # Remote/worldwide/anywhere/global listings are eligible regardless of city.
         if is_marked_remote:
             return True
 
-        # Also accept listings explicitly mentioning an Indian city (local hybrid posts)
         india_locations = (
             'india', 'bengaluru', 'bangalore', 'hyderabad', 'pune',
             'gurgaon', 'noida', 'delhi', 'mumbai', 'chennai',
         )
+        # Accept Asia / APAC listings when searching an Indian city
+        if any(any(iloc in req for iloc in india_locations) for req in requested_locations):
+            if any(region in job_location for region in ('asia', 'apac')):
+                return True
+
+        # Also accept listings explicitly mentioning an Indian city (local hybrid posts)
         if any(loc in job_location for loc in india_locations):
             return True
 

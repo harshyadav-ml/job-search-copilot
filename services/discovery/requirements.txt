@@ -10,4 +10,9 @@ lxml==4.9.3
 undetected-chromedriver>=3.5.5
 selenium>=4.20.0
 duckdb>=0.9.0
+fastapi>=0.110.0
+uvicorn[standard]>=0.27.0
+pydantic[email]>=2.5.0
+email-validator>=2.1.0
+psycopg[binary]>=3.1.0
 

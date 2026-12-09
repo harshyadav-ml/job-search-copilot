@@ -12,7 +12,7 @@ const tailoringEnvSchema = z.object({
   DATABASE_URL: z.string().min(1).default("file:./dev.db"),
   SERVICE_TOKEN: z.string().min(8).default("dev_service_token"),
   GROQ_API_KEY: z.string().optional(),
-  GROQ_MODEL: z.string().default("llama-3.3-70b-versatile"),
+  GROQ_MODEL: z.string().default("openai/gpt-oss-120b"),
   LLM_TIMEOUT: z.coerce.number().positive().default(30),
   LLM_MAX_CONCURRENCY: z.coerce.number().positive().default(2),
   FILE_STORAGE_PATH: z.string().default("./public/exports"),

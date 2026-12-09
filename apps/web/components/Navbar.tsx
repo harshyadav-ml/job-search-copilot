@@ -1,83 +1,133 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React from "react";
 import Link from "next/link";
 import Image from "next/image";
 import { usePathname } from "next/navigation";
-import { Sparkles, Shield, Search, ListFilter, Briefcase, History, Loader2 } from "lucide-react";
-import { Badge } from "@/components/ui/badge";
+import { Search, Compass, Briefcase, Clock } from "lucide-react";
 import { usePipeline } from "@/context/PipelineContext";
 
 export function Navbar() {
   const pathname = usePathname();
-  const { isSearching, progressText, searchStatus } = usePipeline();
-  const [caps, setCaps] = useState({ daily: 10, session: 5, dryRun: true });
+  const { isDryRun, toggleDryRun, outreachLimits } = usePipeline();
 
   const navItems = [
     { href: "/", label: "Search", icon: Search },
-    { href: "/shortlist", label: "Shortlist", icon: ListFilter },
-    { href: "/jobs", label: "Jobs", icon: Briefcase },
-    { href: "/timeline", label: "Timeline", icon: History },
+    { href: "/shortlist", label: "Discovered", icon: Compass },
+    { href: "/jobs", label: "Tailoring & Outreach", icon: Briefcase },
+    { href: "/timeline", label: "Timeline", icon: Clock },
   ];
 
   return (
-    <header className="sticky top-0 z-50 w-full border-b border-gray-200 bg-white/95 backdrop-blur supports-[backdrop-filter]:bg-white/80">
-      <div className="flex h-16 max-w-screen-xl items-center justify-between px-4 sm:px-6 mx-auto">
-        <div className="flex items-center gap-8 min-w-0">
-          <Link href="/" className="flex items-center gap-2.5 hover:opacity-85 transition-opacity shrink-0">
-            <Image
-              src="/images/logo-icon.png"
-              alt="The Closer"
-              width={34}
-              height={34}
-              className="shrink-0 rounded-full"
-            />
-            <span className="font-serif font-bold text-lg tracking-tight text-gray-900 whitespace-nowrap">
-              The Closer
-            </span>
-          </Link>
+    <header className="sticky top-0 z-50 w-full border-b border-gray-200/80 bg-white/90 backdrop-blur-md">
+      <div className="mx-auto grid h-16 max-w-screen-xl grid-cols-[auto_1fr_auto] items-center gap-4 px-4 sm:px-6">
+        {/* Left: Brand */}
+        <Link href="/" className="flex items-center gap-2.5 hover:opacity-85 transition-opacity shrink-0">
+          <Image
+            src="/images/logo-icon.png"
+            alt="The Closer"
+            width={32}
+            height={32}
+            className="shrink-0 rounded-full"
+          />
+          <span className="font-serif font-bold text-lg tracking-tight text-gray-900 whitespace-nowrap">
+            The Closer
+          </span>
+        </Link>
 
-          <nav className="hidden md:flex items-center gap-1 text-sm font-medium">
+        {/* Center: Floating Pill Navigation Dock */}
+        <div className="hidden md:flex justify-center min-w-0">
+          <nav
+            aria-label="Primary"
+            className="inline-flex items-center gap-1 rounded-full border border-gray-200/90 bg-gray-100/75 p-1 shadow-2xs"
+          >
             {navItems.map((item) => {
+              const Icon = item.icon;
               const isActive = pathname === item.href || (item.href !== "/" && pathname?.startsWith(item.href));
               return (
                 <Link
                   key={item.href}
                   href={item.href}
-                  className={`px-3.5 py-1.5 rounded-full transition-colors text-xs font-medium font-sans ${
+                  className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-sans transition-all whitespace-nowrap ${
                     isActive
-                      ? "bg-gray-100 text-gray-900 font-semibold"
-                      : "text-gray-600 hover:text-gray-900 hover:bg-gray-50"
+                      ? "bg-white text-gray-900 font-semibold shadow-xs"
+                      : "text-gray-600 hover:text-gray-900 font-medium"
                   }`}
                 >
-                  {item.label}
+                  <Icon className={`h-3.5 w-3.5 shrink-0 ${isActive ? "text-gray-900" : "text-gray-400"}`} />
+                  <span>{item.label}</span>
                 </Link>
               );
             })}
           </nav>
         </div>
 
-        <div className="flex items-center gap-3">
-          {/* Live search status indicator — shows across all tabs while scraping */}
-          {isSearching && (
-            <div className="hidden sm:flex items-center gap-1.5 px-3 py-1 rounded-full border border-blue-200 bg-blue-50 text-xs font-sans text-blue-700">
-              <Loader2 className="h-3 w-3 animate-spin shrink-0 text-blue-600" />
-              <span>Searching...</span>
-            </div>
-          )}
+        {/* Right: Dry Run Switch and Send Caps */}
+        <div className="flex items-center justify-end gap-2.5 shrink-0">
 
-          <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full border border-gray-200 bg-white text-[11px] font-mono tracking-wider text-gray-700 font-semibold shadow-xs">
-            <span>🛡️</span>
-            DRY RUN
-          </span>
+          {/* Sliding Switch for Dry Run vs Live */}
+          <button
+            type="button"
+            role="switch"
+            aria-checked={!isDryRun}
+            onClick={toggleDryRun}
+            title={
+              isDryRun
+                ? "Dry Run active: emails are simulated safely. Click to switch to Live Send."
+                : "Live Send active: approved emails will be sent via Gmail. Click to switch to Dry Run."
+            }
+            className="inline-flex h-8 items-center gap-2 rounded-full border border-gray-200/90 bg-white pl-2.5 pr-1.5 text-xs font-sans text-gray-800 hover:border-gray-300 transition-colors cursor-pointer shadow-2xs"
+          >
+            <span className="font-medium whitespace-nowrap">
+              {isDryRun ? "Dry Run" : "Live Send"}
+            </span>
+            <span
+              className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+                isDryRun ? "bg-amber-500/85" : "bg-emerald-500"
+              }`}
+            >
+              <span
+                className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform ${
+                  isDryRun ? "translate-x-0.5" : "translate-x-[18px]"
+                }`}
+              />
+            </span>
+          </button>
 
-          <div className="hidden sm:flex items-center gap-2 text-xs font-mono text-gray-600 bg-white border border-gray-200 px-3 py-1 rounded-full shadow-xs">
-            <span>Daily: <strong className="text-gray-900">{caps.daily}</strong> left</span>
-            <span className="text-gray-300">•</span>
-            <span>Session: <strong className="text-gray-900">{caps.session}</strong> left</span>
+          <div
+            title="Outreach send limits — Daily: max 10 real emails per 24h. Session: max 5 real emails per run/session to protect Gmail reputation."
+            className="hidden sm:flex h-8 items-center gap-2 text-xs font-sans text-gray-600 bg-gray-50/90 border border-gray-200/80 px-3 rounded-full"
+          >
+            <span>
+              Daily <strong className="font-semibold text-gray-900">{outreachLimits.dailyRemaining}</strong>
+            </span>
+            <span className="text-gray-300">/</span>
+            <span>
+              Session <strong className="font-semibold text-gray-900">{outreachLimits.sessionRemaining}</strong>
+            </span>
           </div>
         </div>
       </div>
+
+      {/* Compact Mobile Nav Bar */}
+      <nav className="flex md:hidden items-center gap-1 overflow-x-auto border-t border-gray-100 px-3 py-2">
+        {navItems.map((item) => {
+          const Icon = item.icon;
+          const isActive = pathname === item.href || (item.href !== "/" && pathname?.startsWith(item.href));
+          return (
+            <Link
+              key={item.href}
+              href={item.href}
+              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-sans whitespace-nowrap ${
+                isActive ? "bg-gray-900 text-white font-medium" : "text-gray-600 bg-gray-100/70"
+              }`}
+            >
+              <Icon className="h-3 w-3 shrink-0" />
+              <span>{item.label}</span>
+            </Link>
+          );
+        })}
+      </nav>
     </header>
   );
 }

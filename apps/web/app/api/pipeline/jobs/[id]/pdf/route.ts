@@ -6,9 +6,10 @@
  */
 
 import { NextRequest, NextResponse } from "next/server";
-import { getDetailedJobAsync, getDatabase } from "@/lib/storage/pipeline-db";
+import { getDetailedJobAsync, getCandidateProfileAsync } from "@/lib/storage/pipeline-db";
 import { TailoringClient } from "@/lib/clients/tailoring";
 import { generateTailoredResumePdf, generateComparisonPdf } from "@/lib/pdf-generator";
+import { extractResumeSnapshot } from "@/lib/matching";
 
 const tailoringClient = new TailoringClient();
 
@@ -32,10 +33,14 @@ export async function GET(
 
     const runId = detailed.run_id;
     const filename = type === "comparison" ? "tailoring-comparison.pdf" : "tailored-resume.pdf";
+    const safeCompanySlug = (detailed.job?.company || "role")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "");
     const downloadName =
       type === "comparison"
-        ? `comparison-${detailed.job?.company || "job"}-${jobId}.pdf`
-        : `tailored-resume-${detailed.job?.company || "job"}-${jobId}.pdf`;
+        ? `comparison-${safeCompanySlug}-${jobId}.pdf`
+        : `tailored-resume-${safeCompanySlug}-${jobId}.pdf`;
 
     let pdfBuffer: Buffer | null = null;
 
@@ -52,11 +57,14 @@ export async function GET(
     if (!pdfBuffer) {
       const run = detailed.run as any;
       const job = detailed.job || { title: "Software Engineer", company: "Company" };
+      const tailoredResume = run?.tailoredResume || run?.tailored_resume;
+      const originalScoreObj = run?.originalScore || run?.original_score;
+      const tailoredScoreObj = run?.tailoredScore || run?.tailored_score;
 
       if (type === "comparison") {
         const comparisons: Array<{ original: string; tailored: string; reason?: string }> = [];
-        if (run?.tailoredResume?.tailoredExperience) {
-          for (const exp of run.tailoredResume.tailoredExperience) {
+        if (tailoredResume?.tailoredExperience) {
+          for (const exp of tailoredResume.tailoredExperience) {
             for (const b of exp.bullets || []) {
               comparisons.push({
                 original: b.original || b.bullet_id,
@@ -78,61 +86,87 @@ export async function GET(
         pdfBuffer = generateComparisonPdf({
           jobTitle: job.title,
           company: job.company,
-          originalScore: run?.originalScore?.overallScore ?? detailed.match_score ?? 65,
-          tailoredScore: run?.tailoredScore?.overallScore ?? 92,
+          originalScore: originalScoreObj?.overallScore ?? detailed.match_score ?? 65,
+          tailoredScore: tailoredScoreObj?.overallScore ?? 92,
           comparisons,
           gaps,
         });
       } else {
         // Tailored resume
+        const resumeProfile = run?.resumeProfile || run?.resume_profile;
+        const origProjects: any[] = Array.isArray(resumeProfile?.projects) ? resumeProfile.projects : [];
+        const origProjectNames = new Set(origProjects.map((p: any) => String(p.name || "").toLowerCase()));
+
         const experience: Array<{ company: string; title: string; bullets: string[] }> = [];
-        if (run?.tailoredResume?.tailoredExperience) {
-          for (const exp of run.tailoredResume.tailoredExperience) {
-            experience.push({
-              company: exp.company,
-              title: exp.title,
-              bullets: (exp.bullets || []).map((b: any) => b.tailored || b.original),
-            });
+        const projects: Array<{ name: string; description?: string; bullets: string[] }> = [];
+
+        if (tailoredResume?.tailoredExperience) {
+          for (const exp of tailoredResume.tailoredExperience) {
+            const isProj =
+              String(exp.title || "").toLowerCase() === "project" ||
+              origProjectNames.has(String(exp.company || "").toLowerCase());
+            const bullets = (exp.bullets || []).map((b: any) => b.tailored || b.original);
+            if (isProj) {
+              const origProj = origProjects.find(
+                (p: any) => String(p.name || "").toLowerCase() === String(exp.company || "").toLowerCase()
+              );
+              projects.push({
+                name: exp.company,
+                description: origProj?.description,
+                bullets,
+              });
+            } else {
+              experience.push({
+                company: exp.company,
+                title: exp.title,
+                bullets,
+              });
+            }
           }
         }
 
-        // Retrieve candidate details from candidate_profiles
-        let candidateName = "Candidate";
-        let candidateEmail = "candidate@example.com";
+        // Retrieve full candidate contact, education, projects from candidate_profiles / resume_profile
+        let candidateName = resumeProfile?.contact?.name || "Candidate";
+        let candidateEmail = resumeProfile?.contact?.email || "";
+        let candidatePhone = resumeProfile?.contact?.phone || "";
+        let candidateLocation = resumeProfile?.contact?.location || "";
+        let candidateLinkedin = resumeProfile?.contact?.linkedin || "";
+        let candidateGithub = resumeProfile?.contact?.github || "";
+        let profileSkills: string[] = [];
         try {
-          const sdb = getDatabase();
           const profId = detailed.profile_id || "prof_default";
-          const pRow = (sdb.prepare("SELECT candidate FROM candidate_profiles WHERE profile_id = ?").get(profId) ||
-            sdb.prepare("SELECT candidate FROM candidate_profiles WHERE profile_id = 'prof_default'").get()) as any;
-          if (pRow?.candidate) {
-            const cand = JSON.parse(pRow.candidate);
-            if (cand.name) candidateName = cand.name;
-            if (cand.email) candidateEmail = cand.email;
+          const profile = (await getCandidateProfileAsync(profId)) || (await getCandidateProfileAsync("prof_default"));
+          if (profile) {
+            const snapshot = extractResumeSnapshot(profile.resume_raw, profile.candidate);
+            if (!candidateName || candidateName === "Candidate") candidateName = snapshot.name;
+            if (!candidateEmail) candidateEmail = snapshot.email;
+            if (!candidatePhone) candidatePhone = snapshot.phone;
+            if (!candidateLocation) candidateLocation = snapshot.location;
+            if (!candidateLinkedin) candidateLinkedin = snapshot.linkedin;
+            if (!candidateGithub) candidateGithub = snapshot.github;
+            profileSkills = snapshot.skills;
           }
         } catch {}
+
+        const education = Array.isArray(resumeProfile?.education) ? resumeProfile.education : [];
 
         pdfBuffer = generateTailoredResumePdf({
           candidateName,
           candidateEmail,
+          candidatePhone,
+          candidateLocation,
+          candidateLinkedin,
+          candidateGithub,
           jobTitle: job.title,
           company: job.company,
-          matchScore: run?.tailoredScore?.overallScore ?? detailed.match_score ?? 92,
+          matchScore: tailoredScoreObj?.overallScore ?? detailed.match_score,
           summary:
-            run?.tailoredResume?.tailoredSummary ||
-            `Passionate software engineer bringing thoughtful craft, scalable system design, and dedicated ownership to the ${job.title} role at ${job.company}.`,
-          skills: run?.tailoredResume?.tailoredSkills || [
-            "Python",
-            "TypeScript",
-            "React",
-            "Next.js",
-            "FastAPI",
-            "Node.js",
-            "PostgreSQL",
-            "Docker",
-            "Git",
-            "PyTorch",
-          ],
+            tailoredResume?.tailoredSummary ||
+            `Technical candidate aligned for ${job.title} at ${job.company}.`,
+          skills: tailoredResume?.tailoredSkills || profileSkills,
           experience,
+          projects: projects.length > 0 ? projects : origProjects,
+          education,
         });
       }
     }

@@ -90,12 +90,14 @@ export function mintEventId(): string {
 }
 
 let _pgPool: any = null;
-let _pgDisabled = false;
+let _pgDisabledUntil = 0;
 let _sqliteDb: any = null;
 let _sqliteDbPath: string | null = null;
 
 function resolveSqlitePath(): string {
-  const envUrl = process.env.SQLITE_DB_PATH || "db/dev.db";
+  const dbUrl = process.env.DATABASE_URL || "";
+  const fileFromUrl = dbUrl.startsWith("file:") || dbUrl.startsWith("sqlite:") ? dbUrl : "";
+  const envUrl = process.env.SQLITE_DB_PATH || fileFromUrl || "db/dev.db";
   let clean = envUrl.replace(/^(sqlite:\/\/\/|file:)/, "");
   if (!path.isAbsolute(clean)) {
     const cwdCandidate = path.resolve(process.cwd(), clean);
@@ -161,14 +163,28 @@ function persistToSqlite(event: AuditEvent): void {
 async function persistEventToDatabase(event: AuditEvent): Promise<void> {
   const dbUrl = process.env.DATABASE_URL;
 
-  if (dbUrl && (dbUrl.startsWith("postgres://") || dbUrl.startsWith("postgresql://")) && !_pgDisabled) {
+  if (dbUrl && (dbUrl.startsWith("postgres://") || dbUrl.startsWith("postgresql://")) && Date.now() >= _pgDisabledUntil) {
     try {
       if (!_pgPool) {
         const pgModule = await import("pg");
         const Pool = pgModule.default?.Pool ?? pgModule.Pool;
+        let cleanUrl = dbUrl;
+        if (cleanUrl.includes("sslmode=require")) {
+          cleanUrl = cleanUrl.replace("sslmode=require", "sslmode=no-verify");
+        }
         _pgPool = new Pool({
-          connectionString: dbUrl,
-          connectionTimeoutMillis: 1500,
+          connectionString: cleanUrl,
+          connectionTimeoutMillis: 15000,
+          query_timeout: 15000,
+          statement_timeout: 15000,
+          idleTimeoutMillis: 20000,
+          max: 3,
+          keepAlive: true,
+          keepAliveInitialDelayMillis: 10000,
+          ssl: { rejectUnauthorized: false },
+        });
+        _pgPool.on("error", (err: Error) => {
+          console.warn("[events:tailoring] PostgreSQL pool error:", err.message);
         });
       }
 
@@ -191,7 +207,7 @@ async function persistEventToDatabase(event: AuditEvent): Promise<void> {
       await _pgPool.query(query, values);
       return;
     } catch (err: any) {
-      _pgDisabled = true;
+      _pgDisabledUntil = Date.now() + 30000;
       console.warn(
         `[events:tailoring] PostgreSQL unreachable (${err?.code || err?.message || err}); persisting audit events to local SQLite.`
       );

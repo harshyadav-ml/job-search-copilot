@@ -23,35 +23,38 @@ const styles = StyleSheet.create({
 });
 
 export default function ComparisonPDF({ run }: { run: TailoringRun }) {
-  const { jdProfile, tailoredResume, originalScore, tailoredScore, gaps } = run;
+  const { jdProfile, tailoredResume, originalScore, tailoredScore, gaps } = run || ({} as Partial<TailoringRun>);
 
-  // Flatten bullets for comparison
   const bulletPairs: { original: string; tailored: string; changed: boolean }[] = [];
-  tailoredResume.tailoredExperience.forEach((exp) => {
-    exp.bullets.forEach((b) => {
-      // Check if user reverted it (Phase 4 compatibility)
+  (tailoredResume?.tailoredExperience || []).forEach((exp) => {
+    (exp.bullets || []).forEach((b) => {
+      const orig = b.original || "";
       const isReverted = b.confirmed === false;
-      const finalTailored = isReverted ? b.original : b.tailored;
-      const changed = finalTailored !== b.original;
+      const finalTailored = isReverted ? orig : (b.tailored || orig);
+      const changed = finalTailored.trim() !== orig.trim();
       bulletPairs.push({
-        original: b.original,
+        original: orig,
         tailored: finalTailored,
-        changed
+        changed,
       });
     });
   });
 
-  const highGaps = gaps.filter(g => g.importance === "high");
+  const delta = (tailoredScore?.overallScore ?? 0) - (originalScore?.overallScore ?? 0);
+  const visibleGaps = (gaps || []).filter((g) => g.importance === "high" || g.importance === "medium").slice(0, 8);
 
   return (
     <Document>
       <Page size="A4" style={styles.page}>
         {/* Header */}
         <View style={styles.header}>
-          <Text style={styles.title}>RESUME SHAPESHIFTER — COMPARISON REPORT</Text>
-          <Text style={styles.subtitle}>Job: {jdProfile.jobTitle} at {jdProfile.company}</Text>
-          <Text style={styles.scoreLine}>
-            Score: {originalScore.overallScore} → {tailoredScore.overallScore}
+          <Text style={styles.title}>THE CLOSER — RESUME COMPARISON REPORT</Text>
+          <Text style={styles.subtitle}>
+            Role: {jdProfile?.jobTitle || "Target Role"} at {jdProfile?.company || "Company"}
+          </Text>
+          <Text style={[styles.scoreLine, delta < 0 ? { color: "#dc2626" } : {}]}>
+            Score: {originalScore?.overallScore ?? 0}% → {tailoredScore?.overallScore ?? 0}% ({delta >= 0 ? `+${delta}` : `${delta}`}%)
+            {delta < 0 ? " — Tailoring did not improve match score" : ""}
           </Text>
         </View>
 
@@ -66,7 +69,7 @@ export default function ComparisonPDF({ run }: { run: TailoringRun }) {
         </View>
 
         {bulletPairs.map((pair, idx) => (
-          <View key={idx} style={styles.bulletPair}>
+          <View key={idx} style={styles.bulletPair} wrap={false}>
             <Text style={styles.cellLeft}>• {pair.original}</Text>
             <View style={styles.cellRight}>
               {pair.changed ? (
@@ -81,13 +84,13 @@ export default function ComparisonPDF({ run }: { run: TailoringRun }) {
           </View>
         ))}
 
-        {/* Gaps */}
-        {highGaps.length > 0 && (
-          <View style={styles.gapsSection}>
-            <Text style={styles.gapTitle}>HIGH-PRIORITY GAPS (Not Addressed)</Text>
-            {highGaps.map((gap, idx) => (
+        {/* Gaps (omitted completely if empty per edge-cases §3.2) */}
+        {visibleGaps.length > 0 && (
+          <View style={styles.gapsSection} wrap={false}>
+            <Text style={styles.gapTitle}>SKILL &amp; EXPERIENCE GAPS (Not Fabricated)</Text>
+            {visibleGaps.map((gap, idx) => (
               <Text key={idx} style={styles.gapItem}>
-                • {gap.name}: {gap.suggestedAction}
+                • {gap.name} ({gap.importance.toUpperCase()}): {gap.suggestedAction}
               </Text>
             ))}
           </View>
@@ -95,8 +98,7 @@ export default function ComparisonPDF({ run }: { run: TailoringRun }) {
 
         {/* Disclaimer */}
         <Text style={styles.disclaimer}>
-          DISCLAIMER: Verify all content before use. This tool does not fabricate experience.
-          Changes are suggestions based on the provided Job Description.
+          DISCLAIMER: Verify all content before use. This tool never fabricates unverified claims, skills, employers, or metrics.
         </Text>
       </Page>
     </Document>

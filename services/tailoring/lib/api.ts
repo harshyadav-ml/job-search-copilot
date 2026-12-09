@@ -27,14 +27,13 @@ import type {
 } from "@/types";
 
 // ── Throttle delays ─────────────────────────────────────────────────────────
-// 2.5 s between pipeline step transitions (Steps 1→2→3 etc.)
-const STEP_DELAY_MS = 2500;
-// 3.5 s between every individual bullet rewrite — flat, predictable delay
-// that keeps token throughput well under Groq's TPM limit for Hobby keys.
-const BULLET_DELAY_MS = 3500;
+// Minimal pacing between steps & bullet rewrites for low-latency tailoring;
+// 429 rate-limits are handled automatically with retry backoff in groq.ts.
+const STEP_DELAY_MS = 200;
+const BULLET_DELAY_MS = 250;
 // If a 429 escapes callStep's internal retries, wait this long before the
 // one final re-attempt at the bullet level.
-const BULLET_RATE_LIMIT_RETRY_MS = 10_000;
+const BULLET_RATE_LIMIT_RETRY_MS = 5_000;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));

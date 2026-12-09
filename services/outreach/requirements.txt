@@ -6,4 +6,6 @@ google-auth-httplib2
 python-multipart
 fastapi
 uvicorn[standard]
-pydantic
+pydantic[email]
+email-validator
+psycopg[binary]

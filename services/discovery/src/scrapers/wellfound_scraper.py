@@ -144,7 +144,7 @@ class WellfoundScraper(BaseScraper):
         for i, line in enumerate(lines):
             matches = link_re.findall(line)
             for text, href in matches:
-                if "/jobs/" in href.lower() or "/role/" in href.lower():
+                if "/jobs/" in href.lower():
                     if href.startswith("/"):
                         href = f"{BASE_URL}{href}"
                     title = text.strip().strip("*# ")
@@ -184,6 +184,48 @@ class WellfoundScraper(BaseScraper):
                     )
         return jobs
 
+    @staticmethod
+    def _filter_by_keywords(jobs: List[Job], role: str) -> List[Job]:
+        """Filter out unrelated generic city-feed jobs when searching a specific role."""
+        if not jobs or not role:
+            return jobs
+        stopwords = {
+            "in", "at", "for", "of", "the", "a", "an", "and", "or",
+            "find", "search", "looking", "role", "roles", "job", "jobs",
+            "openings", "intern", "internship", "remote", "senior", "junior",
+            "lead", "staff",
+        }
+        generic_roles = {"engineer", "engineering", "developer", "manager", "analyst", "scientist", "designer"}
+        raw_tokens = [t for t in re.findall(r"[a-z0-9]+", role.lower()) if t not in stopwords and len(t) > 1]
+        if not raw_tokens:
+            return jobs
+
+        specific_tokens = [t for t in raw_tokens if t not in generic_roles]
+        # Expand simple stems so e.g. "engineering" matches "engineer" and "analytics" matches "analyst"
+        target_tokens = specific_tokens or raw_tokens
+        stems = set()
+        for tok in target_tokens:
+            stems.add(tok)
+            if tok.endswith("ing") and len(tok) > 5:
+                stems.add(tok[:-3])
+            if tok == "analytics":
+                stems.add("analy")
+            if tok == "ml":
+                stems.update({"machine", "ml"})
+            if tok == "ai":
+                stems.update({"ai", "artificial"})
+
+        filtered: List[Job] = []
+        for job in jobs:
+            haystack = f"{job.title} {job.url}".lower()
+            words = set(re.findall(r"[a-z0-9]+", haystack))
+            if any(
+                (stem in words) or (len(stem) >= 4 and stem in haystack)
+                for stem in stems
+            ):
+                filtered.append(job)
+        return filtered
+
     def scrape_jobs(self, keywords: List[str], locations: List[str]) -> List[Job]:
         # If firecrawl client was explicitly set to None or not provided without key
         if self._custom_firecrawl is None and not self.api_key:
@@ -217,15 +259,16 @@ class WellfoundScraper(BaseScraper):
             if any(term in (md + html).lower() for term in ("verify you are human", "access-restriction")):
                 return []
 
+            parsed_jobs: List[Job] = []
             if html and "<article" in html:
-                jobs = self._parse_jobs_from_html(html, search_location=loc)
-                if jobs:
-                    return jobs
+                parsed_jobs = self._parse_jobs_from_html(html, search_location=loc)
+            if not parsed_jobs and md:
+                parsed_jobs = self._parse_jobs_from_markdown(md, search_location=loc)
 
-            if md:
-                jobs = self._parse_jobs_from_markdown(md, search_location=loc)
-                if jobs:
-                    return jobs
+            if parsed_jobs:
+                relevant = self._filter_by_keywords(parsed_jobs, role)
+                if relevant:
+                    return relevant
 
         return []
 

@@ -7,8 +7,10 @@ Implements Step 2.1 and Step 2.2 of Phase 2.
 
 from __future__ import annotations
 
+import concurrent.futures
 import logging
 import secrets
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -259,71 +261,98 @@ def run_search(
 
         return new_jobs
 
-    # ── Scraper 1: RemoteOK ───────────────────────────────────────────
-    if "remoteok" in requested_sources:
+    state_lock = threading.Lock()
+
+    def _run_remoteok() -> None:
         try:
             remoteok = RemoteOKScraper()
             jobs = remoteok.scrape_jobs(keywords=[role], locations=locations)
             capped_jobs = jobs[:limit] if limit > 0 else jobs
-            source_status["remoteok"] = {
-                "status": "ok",
-                "count": len(capped_jobs),
-                "error": None,
-            }
-            new_from_remoteok = _persist_source_batch("remoteok", capped_jobs)
-            all_unique_jobs.extend(new_from_remoteok)
-            if on_progress:
-                on_progress("remoteok", new_from_remoteok, source_status)
+            with state_lock:
+                source_status["remoteok"] = {
+                    "status": "ok",
+                    "count": len(capped_jobs),
+                    "error": None,
+                }
+                new_from_remoteok = _persist_source_batch("remoteok", capped_jobs)
+                all_unique_jobs.extend(new_from_remoteok)
+                if on_progress:
+                    on_progress("remoteok", new_from_remoteok, source_status)
         except Exception as exc:
             logger.warning("RemoteOK scraping failed: %s", exc)
-            source_status["remoteok"] = {
-                "status": "failed",
-                "count": 0,
-                "error": str(exc),
-            }
-            if on_progress:
-                on_progress("remoteok", [], source_status)
+            with state_lock:
+                source_status["remoteok"] = {
+                    "status": "failed",
+                    "count": 0,
+                    "error": str(exc),
+                }
+                if on_progress:
+                    on_progress("remoteok", [], source_status)
 
-    # ── Scraper 2: Naukri ────────────────────────────────────────────
-    if "naukri" in requested_sources:
+    def _run_naukri() -> None:
         try:
             naukri = NaukriScraper()
             jobs = naukri.scrape_jobs(keywords=[role], locations=locations)
             capped_jobs = jobs[:limit] if limit > 0 else jobs
-            source_status["naukri"] = {
-                "status": "ok",
-                "count": len(capped_jobs),
-                "error": None,
-            }
-            new_from_naukri = _persist_source_batch("naukri", capped_jobs)
-            all_unique_jobs.extend(new_from_naukri)
-            if on_progress:
-                on_progress("naukri", new_from_naukri, source_status)
+            with state_lock:
+                source_status["naukri"] = {
+                    "status": "ok",
+                    "count": len(capped_jobs),
+                    "error": None,
+                }
+                new_from_naukri = _persist_source_batch("naukri", capped_jobs)
+                all_unique_jobs.extend(new_from_naukri)
+                if on_progress:
+                    on_progress("naukri", new_from_naukri, source_status)
         except (NaukriDegradedError, RuntimeError) as exc:
             logger.warning("Naukri degraded: %s", exc)
-            source_status["naukri"] = {
-                "status": "degraded",
-                "count": 0,
-                "error": "chrome_not_available",
-            }
-            if on_progress:
-                on_progress("naukri", [], source_status)
+            with state_lock:
+                source_status["naukri"] = {
+                    "status": "degraded",
+                    "count": 0,
+                    "error": "chrome_not_available",
+                }
+                if on_progress:
+                    on_progress("naukri", [], source_status)
         except Exception as exc:
             logger.warning("Naukri scraping error: %s", exc)
-            source_status["naukri"] = {
-                "status": "degraded",
-                "count": 0,
-                "error": str(exc),
-            }
-            if on_progress:
-                on_progress("naukri", [], source_status)
+            with state_lock:
+                source_status["naukri"] = {
+                    "status": "degraded",
+                    "count": 0,
+                    "error": str(exc),
+                }
+                if on_progress:
+                    on_progress("naukri", [], source_status)
 
-    # ── Scraper 3: Wellfound ─────────────────────────────────────────
-    if "wellfound" in requested_sources:
+    def _run_wellfound() -> None:
         try:
             wellfound = WellfoundScraper()
             jobs = wellfound.scrape_jobs(keywords=[role], locations=locations)
             if getattr(wellfound, "last_error", None) == "firecrawl_quota_exceeded":
+                with state_lock:
+                    source_status["wellfound"] = {
+                        "status": "degraded",
+                        "count": 0,
+                        "error": "firecrawl_quota_exceeded",
+                    }
+                    if on_progress:
+                        on_progress("wellfound", [], source_status)
+            else:
+                capped_jobs = jobs[:limit] if limit > 0 else jobs
+                with state_lock:
+                    source_status["wellfound"] = {
+                        "status": "ok",
+                        "count": len(capped_jobs),
+                        "error": None,
+                    }
+                    new_from_wellfound = _persist_source_batch("wellfound", capped_jobs)
+                    all_unique_jobs.extend(new_from_wellfound)
+                    if on_progress:
+                        on_progress("wellfound", new_from_wellfound, source_status)
+        except FirecrawlQuotaExceeded as exc:
+            logger.warning("Wellfound Firecrawl quota exceeded: %s", exc)
+            with state_lock:
                 source_status["wellfound"] = {
                     "status": "degraded",
                     "count": 0,
@@ -331,37 +360,33 @@ def run_search(
                 }
                 if on_progress:
                     on_progress("wellfound", [], source_status)
-            else:
-                capped_jobs = jobs[:limit] if limit > 0 else jobs
-                source_status["wellfound"] = {
-                    "status": "ok",
-                    "count": len(capped_jobs),
-                    "error": None,
-                }
-                new_from_wellfound = _persist_source_batch("wellfound", capped_jobs)
-                all_unique_jobs.extend(new_from_wellfound)
-                if on_progress:
-                    on_progress("wellfound", new_from_wellfound, source_status)
-        except FirecrawlQuotaExceeded as exc:
-            logger.warning("Wellfound Firecrawl quota exceeded: %s", exc)
-            source_status["wellfound"] = {
-                "status": "degraded",
-                "count": 0,
-                "error": "firecrawl_quota_exceeded",
-            }
-            if on_progress:
-                on_progress("wellfound", [], source_status)
         except Exception as exc:
             logger.warning("Wellfound scraping error: %s", exc)
             err_str = str(exc).lower()
             mapped_error = "firecrawl_quota_exceeded" if "quota" in err_str or "credit" in err_str or "429" in err_str else str(exc)
-            source_status["wellfound"] = {
-                "status": "degraded",
-                "count": 0,
-                "error": mapped_error,
-            }
-            if on_progress:
-                on_progress("wellfound", [], source_status)
+            with state_lock:
+                source_status["wellfound"] = {
+                    "status": "degraded",
+                    "count": 0,
+                    "error": mapped_error,
+                }
+                if on_progress:
+                    on_progress("wellfound", [], source_status)
+
+    source_runners = []
+    if "remoteok" in requested_sources:
+        source_runners.append(_run_remoteok)
+    if "naukri" in requested_sources:
+        source_runners.append(_run_naukri)
+    if "wellfound" in requested_sources:
+        source_runners.append(_run_wellfound)
+
+    if len(source_runners) == 1:
+        source_runners[0]()
+    elif source_runners:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(source_runners)) as executor:
+            futures = [executor.submit(fn) for fn in source_runners]
+            concurrent.futures.wait(futures)
 
     # all_unique_jobs already deduplicated and persisted per-source above
     unique_jobs = all_unique_jobs
@@ -403,37 +428,41 @@ def run_search(
     except Exception as exc:
         logger.warning("Final search record update failed for %s: %s", sid, exc)
 
-    # Audit Events: emit job.discovered for each job and search.completed
-    for j in unique_jobs:
+    # Audit Events: emit job.discovered for each job and search.completed asynchronously
+    # so search completion is not delayed by remote database round-trips
+    def _emit_events_bg() -> None:
+        for j in unique_jobs:
+            try:
+                emit(
+                    type="job.discovered",
+                    job_id=j["job_id"],
+                    ref={"search_id": sid},
+                    payload={
+                        "title": j["title"],
+                        "company": j["company"],
+                        "source": j["source"],
+                        "location": j["location"],
+                    },
+                    actor="worker",
+                )
+            except Exception:
+                pass
+
         try:
             emit(
-                type="job.discovered",
-                job_id=j["job_id"],
+                type="search.completed",
                 ref={"search_id": sid},
                 payload={
-                    "title": j["title"],
-                    "company": j["company"],
-                    "source": j["source"],
-                    "location": j["location"],
+                    "query": query,
+                    "total_jobs": len(unique_jobs),
+                    "source_status": source_status,
                 },
                 actor="worker",
             )
         except Exception:
             pass
 
-    try:
-        emit(
-            type="search.completed",
-            ref={"search_id": sid},
-            payload={
-                "query": query,
-                "total_jobs": len(unique_jobs),
-                "source_status": source_status,
-            },
-            actor="worker",
-        )
-    except Exception:
-        pass
+    threading.Thread(target=_emit_events_bg, daemon=True).start()
 
     outcome = SearchOutcome(
         search_id=sid,

@@ -4,6 +4,7 @@ import logging
 import os
 import random
 import re
+import subprocess
 import time
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
@@ -85,6 +86,7 @@ class NaukriScraper(BaseScraper):
         self.request_delay = getattr(settings, "REQUEST_DELAY", 2.0)
         self.last_request_time = 0.0
         self.max_pages = 1
+        self._browser_failed = False
         timeout_sec = int(getattr(settings, "BROWSER_TIMEOUT", 30))
         self.browser_timeout = timeout_sec * 1000 if timeout_sec < 1000 else timeout_sec
 
@@ -183,14 +185,69 @@ class NaukriScraper(BaseScraper):
             posted_date=item.get("createdDate") or "",
         )
 
+    @staticmethod
+    def _detect_chrome_major_version() -> Optional[int]:
+        """Detect installed Google Chrome major version to match ChromeDriver."""
+        candidates = [
+            os.environ.get("CHROME_BIN", ""),
+            getattr(settings, "CHROME_BIN", ""),
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        ]
+        for binary in candidates:
+            if binary and os.path.exists(binary):
+                try:
+                    out = subprocess.check_output([binary, "--version"], stderr=subprocess.DEVNULL, timeout=3).decode()
+                    m = re.search(r"(\d+)\.\d+\.\d+", out)
+                    if m:
+                        return int(m.group(1))
+                except Exception:
+                    pass
+        return None
+
+    def _scrape_with_firecrawl(self, url: str) -> List[Job]:
+        """Fallback live scrape via Firecrawl API when local Chrome/ChromeDriver is unavailable or blocked."""
+        api_key = os.environ.get("FIRECRAWL_API_KEY", "").strip() or getattr(settings, "FIRECRAWL_API_KEY", "")
+        if not api_key:
+            return []
+        try:
+            try:
+                from firecrawl import V1FirecrawlApp
+                client = V1FirecrawlApp(api_key=api_key)
+            except ImportError:
+                from firecrawl import FirecrawlApp
+                client = FirecrawlApp(api_key=api_key)
+
+            self.logger.info("Using Firecrawl live scrape for Naukri URL: %s", url)
+            res = client.scrape_url(url, formats=["html"], wait_for=4000)
+            html = getattr(res, "html", "") or (res.get("html", "") if isinstance(res, dict) else "")
+            if not html:
+                return []
+            soup = BeautifulSoup(html, "html.parser")
+            cards = self._find_job_cards(soup)
+            jobs = []
+            for card in cards:
+                job = self._parse_job_card(card)
+                if job and job.title:
+                    jobs.append(job)
+            self.logger.info("Firecrawl Naukri live scrape found %d jobs from %s", len(jobs), url)
+            return jobs
+        except Exception as exc:
+            self.logger.warning("Firecrawl Naukri fallback failed (%s)", exc)
+            return []
+
     def _scrape_with_browser(self, url: str) -> List[Job]:
         """Render one search URL with undetected-chromedriver and parse cards via BeautifulSoup.
 
-        Falls back cleanly to the HTTP/BeautifulSoup parser if UC is unavailable or
-        the driver raises any exception.
+        Falls back to Firecrawl live scraping if Chrome/ChromeDriver fails or returns no cards,
+        then cleanly to the HTTP/BeautifulSoup parser.
         """
-        if not _UC_AVAILABLE:
-            self.logger.warning("undetected-chromedriver not installed; skipping browser scrape")
+        if not _UC_AVAILABLE or self._browser_failed:
+            if not _UC_AVAILABLE:
+                self.logger.warning("undetected-chromedriver not installed; trying Firecrawl live fallback")
+            fc_jobs = self._scrape_with_firecrawl(url)
+            if fc_jobs:
+                return fc_jobs
             return []
 
         driver = None
@@ -201,30 +258,31 @@ class NaukriScraper(BaseScraper):
             options.add_argument("--disable-dev-shm-usage")
             options.add_argument("--disable-gpu")
 
-            # Resolve the browser binary path.
-            # Priority: CHROME_BIN env var (set by Dockerfile for arm64 Chromium)
-            # → auto-detection by undetected-chromedriver (works for amd64 Chrome).
             chrome_bin = getattr(settings, "CHROME_BIN", "") or os.environ.get("CHROME_BIN", "")
             if chrome_bin:
                 self.logger.debug("Using Chrome binary from CHROME_BIN: %s", chrome_bin)
                 options.binary_location = chrome_bin
 
             self._rate_limit()
-            # version_main=None lets undetected-chromedriver detect the installed
-            # browser version automatically, which is required for Chromium on arm64
-            # (Chromium versions do not align with Chrome's 3-digit major versions).
+            major_ver = self._detect_chrome_major_version()
             driver = uc.Chrome(
-                version_main=None,
+                version_main=major_ver,
                 options=options,
                 headless=False,
                 driver_executable_path=os.environ.get("CHROMEDRIVER_PATH") or None,
             )
             driver.get(url)
 
-            # Allow Cloudflare clearance to finish and React root to render
-            time.sleep(5)
+            # Wait up to 6s for React/Cloudflare job cards to appear instead of sleeping unconditionally
+            card_css = "#listContainer, div.srp-jobtuple-wrapper, div[data-job-id], article.jobTuple"
+            try:
+                WebDriverWait(driver, 6).until(
+                    EC.presence_of_element_located((By.CSS_SELECTOR, card_css))
+                )
+            except Exception:
+                time.sleep(1.5)
 
-            # Attempt an immediate parse on whatever is already rendered
+            # Attempt an immediate parse on whatever is rendered
             soup = BeautifulSoup(driver.page_source, "html.parser")
             cards = self._find_job_cards(soup)
             jobs = []
@@ -238,10 +296,9 @@ class NaukriScraper(BaseScraper):
                 )
                 return jobs
 
-            # No cards yet — wait for the job list to appear and try once more
-            card_css = "#listContainer, div.srp-jobtuple-wrapper, div[data-job-id]"
+            # No cards yet — allow brief extra render time for Cloudflare JS clearance
             try:
-                WebDriverWait(driver, 15).until(
+                WebDriverWait(driver, 8).until(
                     EC.presence_of_element_located((By.CSS_SELECTOR, card_css))
                 )
             except Exception as wait_exc:
@@ -262,13 +319,20 @@ class NaukriScraper(BaseScraper):
                 self.logger.info(
                     "undetected-chromedriver parsed %d jobs from %s", len(jobs), url
                 )
-            return jobs
+                return jobs
+
+            fc_jobs = self._scrape_with_firecrawl(url)
+            return fc_jobs
 
         except Exception as exc:
             self.logger.warning(
-                "undetected-chromedriver failed (%s); falling back to HTTP/BeautifulSoup parser",
+                "undetected-chromedriver failed (%s); trying Firecrawl / HTTP fallback",
                 exc,
             )
+            self._browser_failed = True
+            fc_jobs = self._scrape_with_firecrawl(url)
+            if fc_jobs:
+                return fc_jobs
             return []
         finally:
             if driver is not None:

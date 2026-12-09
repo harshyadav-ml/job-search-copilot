@@ -21,30 +21,31 @@ services:
 
   discovery:
     build:
-      context: ./services/discovery
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: services/discovery/Dockerfile
     container_name: copilot_discovery
     environment:
       - DATABASE_URL=postgresql://postgres:postgrespassword@postgres:5432/job_pipeline
       - SERVICE_TOKEN=${SERVICE_TOKEN:-dev_service_token}
-      - FIRECRAWL_API_KEY=${FIRECRAWL_API_KEY}
+      - FIRECRAWL_API_KEY=${FIRECRAWL_API_KEY:-}
       - SCRAPE_DELAY_SECONDS=2.5
       - CORS_ALLOWED_ORIGINS=http://localhost:3000
     ports:
       - "8001:8001"
+    shm_size: "512m"
     depends_on:
       postgres:
         condition: service_healthy
 
   tailoring:
     build:
-      context: ./services/tailoring
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: services/tailoring/Dockerfile
     container_name: copilot_tailoring
     environment:
       - DATABASE_URL=postgresql://postgres:postgrespassword@postgres:5432/job_pipeline
       - SERVICE_TOKEN=${SERVICE_TOKEN:-dev_service_token}
-      - GROQ_API_KEY=${GROQ_API_KEY}
+      - GROQ_API_KEY=${GROQ_API_KEY:-}
       - GROQ_MODEL=${GROQ_MODEL:-llama-3.3-70b-versatile}
       - CORS_ALLOWED_ORIGINS=http://localhost:3000
     ports:
@@ -55,13 +56,13 @@ services:
 
   outreach:
     build:
-      context: ./services/outreach
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: services/outreach/Dockerfile
     container_name: copilot_outreach
     environment:
       - DATABASE_URL=postgresql://postgres:postgrespassword@postgres:5432/job_pipeline
       - SERVICE_TOKEN=${SERVICE_TOKEN:-dev_service_token}
-      - GROQ_API_KEY=${GROQ_API_KEY}
+      - GROQ_API_KEY=${GROQ_API_KEY:-}
       - GROQ_MODEL=${GROQ_MODEL:-llama-3.3-70b-versatile}
       - DRY_RUN=${DRY_RUN:-true}
       - CORS_ALLOWED_ORIGINS=http://localhost:3000
@@ -73,13 +74,16 @@ services:
 
   web:
     build:
-      context: ./apps/web
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: apps/web/Dockerfile
     container_name: copilot_web
     environment:
       - DATABASE_URL=postgresql://postgres:postgrespassword@postgres:5432/job_pipeline
       - SERVICE_TOKEN=${SERVICE_TOKEN:-dev_service_token}
       - NEXT_PUBLIC_GATEWAY_URL=http://localhost:3000
+      - DISCOVERY_URL=http://discovery:8001
+      - TAILORING_URL=http://tailoring:8002
+      - OUTREACH_URL=http://outreach:8003
       - DISCOVERY_SERVICE_URL=http://discovery:8001
       - TAILORING_SERVICE_URL=http://tailoring:8002
       - OUTREACH_SERVICE_URL=http://outreach:8003
