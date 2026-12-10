@@ -24,6 +24,10 @@ def migrate_postgres(database_url: str, migrations_dir: str) -> None:
     print(f"[migrate] Connecting to PostgreSQL...")
     with psycopg.connect(database_url, autocommit=True) as conn:
         with conn.cursor() as cur:
+            app_db_password = os.getenv("APP_DB_PASSWORD", "").strip()
+            if app_db_password:
+                cur.execute("SELECT set_config('app.role_password', %s, false);", (app_db_password,))
+
             # Ensure schema_version exists first
             cur.execute(
                 """

@@ -40,15 +40,48 @@ export function isPostgresConfigured(): boolean {
   return envUrl.startsWith("postgres://") || envUrl.startsWith("postgresql://");
 }
 
+function resolvePgCaCert(): string | undefined {
+  const caCert = process.env.DB_CA_CERT?.trim();
+  if (caCert) {
+    if (caCert.includes("-----BEGIN")) {
+      return caCert.replace(/\\n/g, "\n");
+    }
+    if (fs.existsSync(caCert)) {
+      return fs.readFileSync(caCert, "utf8");
+    }
+  }
+  const rootCertPath = process.env.PGSSLROOTCERT?.trim();
+  if (rootCertPath && fs.existsSync(rootCertPath)) {
+    return fs.readFileSync(rootCertPath, "utf8");
+  }
+  return undefined;
+}
+
+export function resolvePgSslConfig(
+  databaseUrl: string
+): { rejectUnauthorized: boolean; ca?: string } | undefined {
+  const ca = resolvePgCaCert();
+  if (ca) {
+    return { rejectUnauthorized: true, ca };
+  }
+  if (/sslmode=disable/i.test(databaseUrl)) {
+    return undefined;
+  }
+  const isLocalHost = /@(localhost|127\.0\.0\.1|postgres)(:|\/|$)/i.test(databaseUrl);
+  const requestsSsl = /sslmode=(require|verify-ca|verify-full|prefer)/i.test(databaseUrl);
+  if (isLocalHost && !requestsSsl) {
+    return undefined;
+  }
+  return { rejectUnauthorized: true };
+}
+
 export function getPgPool(): pg.Pool {
   if (globalForPg.__pipelinePgPool) return globalForPg.__pipelinePgPool;
-  let databaseUrl = process.env.DATABASE_URL || "";
-  if (databaseUrl.includes("sslmode=require")) {
-    databaseUrl = databaseUrl.replace("sslmode=require", "sslmode=no-verify");
-  }
+  const databaseUrl = process.env.DATABASE_URL || "";
+  const ssl = resolvePgSslConfig(databaseUrl);
   globalForPg.__pipelinePgPool = new pg.Pool({
     connectionString: databaseUrl,
-    ssl: { rejectUnauthorized: false },
+    ...(ssl ? { ssl } : {}),
     connectionTimeoutMillis: 15000,
     query_timeout: 15000,
     statement_timeout: 15000,
@@ -687,7 +720,7 @@ async function upsertPipelineJobPg(data: Partial<PipelineJobRecord> & { job_id: 
     RETURNING *;
   `;
 
-  const res = await pool.query(query, [
+  const values = [
     data.job_id,
     data.profile_id ?? null,
     data.state ?? null,
@@ -696,7 +729,44 @@ async function upsertPipelineJobPg(data: Partial<PipelineJobRecord> & { job_id: 
     data.match_score ?? null,
     safePgJsonb(data.last_error),
     now,
-  ]);
+  ];
+
+  let res;
+  try {
+    res = await pool.query(query, values);
+  } catch (err: any) {
+    const msg = String(err?.message || "");
+    if (err?.code === "23503" || msg.toLowerCase().includes("foreign key")) {
+      // Sub-service run_id/draft_id may live only in SQLite fallback; retry clearing unresolvable FK refs
+      let safeProfileId = data.profile_id ?? null;
+      let safeRunId = data.run_id ?? null;
+      let safeDraftId = data.draft_id ?? null;
+      if (safeRunId) {
+        const r = await pool.query("SELECT 1 FROM tailoring_runs WHERE run_id = $1 LIMIT 1;", [safeRunId]).catch(() => null);
+        if (!r || r.rows.length === 0) safeRunId = null;
+      }
+      if (safeDraftId) {
+        const d = await pool.query("SELECT 1 FROM outreach_drafts WHERE draft_id = $1 LIMIT 1;", [safeDraftId]).catch(() => null);
+        if (!d || d.rows.length === 0) safeDraftId = null;
+      }
+      if (safeProfileId) {
+        const p = await pool.query("SELECT 1 FROM candidate_profiles WHERE profile_id = $1 LIMIT 1;", [safeProfileId]).catch(() => null);
+        if (!p || p.rows.length === 0) safeProfileId = null;
+      }
+      res = await pool.query(query, [
+        data.job_id,
+        safeProfileId,
+        data.state ?? null,
+        safeRunId,
+        safeDraftId,
+        data.match_score ?? null,
+        safePgJsonb(data.last_error),
+        now,
+      ]);
+    } else {
+      throw err;
+    }
+  }
 
   const row = res.rows[0];
   return {
@@ -791,7 +861,7 @@ export async function listPipelineJobsAsync(filter?: { state?: string; profileId
     query += " ORDER BY updated_at DESC";
 
     const res = await pool.query(query, params);
-    return res.rows.map((row) => ({
+    const pgRows: PipelineJobRecord[] = res.rows.map((row) => ({
       job_id: row.job_id,
       profile_id: row.profile_id,
       state: row.state,
@@ -801,6 +871,33 @@ export async function listPipelineJobsAsync(filter?: { state?: string; profileId
       last_error: typeof row.last_error === "string" ? row.last_error : (row.last_error ? JSON.stringify(row.last_error) : null),
       updated_at: row.updated_at ? new Date(row.updated_at).toISOString() : undefined,
     }));
+
+    // Merge newer local SQLite rows so hybrid fallback updates (e.g. sent/tailored) are never lost
+    const localRows = listPipelineJobs(filter);
+    const merged = new Map<string, PipelineJobRecord>();
+    for (const r of pgRows) merged.set(r.job_id, r);
+    for (const lr of localRows) {
+      const existing = merged.get(lr.job_id);
+      if (!existing) {
+        merged.set(lr.job_id, lr);
+      } else {
+        const pgTs = existing.updated_at ? Date.parse(existing.updated_at) : 0;
+        const localTs = lr.updated_at ? Date.parse(lr.updated_at) : 0;
+        if (localTs > pgTs) {
+          merged.set(lr.job_id, {
+            ...existing,
+            ...lr,
+            run_id: lr.run_id || existing.run_id,
+            draft_id: lr.draft_id || existing.draft_id,
+          });
+        }
+      }
+    }
+    return Array.from(merged.values()).sort((a, b) => {
+      const tA = a.updated_at ? Date.parse(a.updated_at) : 0;
+      const tB = b.updated_at ? Date.parse(b.updated_at) : 0;
+      return tB - tA;
+    });
   } catch (err) {
     console.warn("[pipeline-db-pg] listPipelineJobsAsync fallback to SQLite:", (err as Error).message);
     return listPipelineJobs(filter);

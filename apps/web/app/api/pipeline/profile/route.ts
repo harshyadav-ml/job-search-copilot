@@ -11,6 +11,7 @@
 
 import { NextRequest } from "next/server";
 import { jsonError, jsonOk } from "@/lib/api-response";
+import { checkRateLimit } from "@/lib/rate-limit";
 import {
   getCandidateProfileAsync,
   upsertCandidateProfileAsync,
@@ -28,6 +29,11 @@ function normalizeResumeText(text: string): string {
 }
 
 export async function POST(req: NextRequest) {
+  const rate = checkRateLimit(req, 20, 60_000, "pipeline_profile_post");
+  if (!rate.allowed) {
+    return jsonError("rate_limit_exceeded", "Too many profile requests. Please slow down.", 429);
+  }
+
   try {
     const contentType = req.headers.get("content-type") || "";
     let resumeText = "";
@@ -201,7 +207,12 @@ export async function GET(_req: NextRequest) {
   }
 }
 
-export async function DELETE(_req: NextRequest) {
+export async function DELETE(req: NextRequest) {
+  const rate = checkRateLimit(req, 20, 60_000, "pipeline_profile_delete");
+  if (!rate.allowed) {
+    return jsonError("rate_limit_exceeded", "Too many requests. Please slow down.", 429);
+  }
+
   try {
     const profileId = "prof_default";
     await upsertCandidateProfileAsync({

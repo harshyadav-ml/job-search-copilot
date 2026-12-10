@@ -8,8 +8,15 @@
 
 import { NextRequest } from "next/server";
 import { getEventsAsync, getJobAsync } from "@/lib/storage/pipeline-db";
+import { jsonError } from "@/lib/api-response";
+import { checkRateLimit } from "@/lib/rate-limit";
 
 export async function GET(req: NextRequest) {
+  const rate = checkRateLimit(req, 20, 60_000, "pipeline_export_csv");
+  if (!rate.allowed) {
+    return jsonError("rate_limit_exceeded", "Too many export requests. Please slow down.", 429);
+  }
+
   const url = new URL(req.url);
   const jobId = url.searchParams.get("job_id") || undefined;
   const events = await getEventsAsync(jobId, 500);

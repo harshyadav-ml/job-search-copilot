@@ -8,12 +8,16 @@
 
 import { NextRequest } from "next/server";
 import { getTailorRun } from "@/lib/orchestrator";
+import { requireServiceAuth } from "@/lib/auth";
 import { errorEnvelope, getRequestId, jsonOk } from "@/lib/response";
 
 export async function GET(
   req: NextRequest,
   { params }: { params: { id: string } }
 ) {
+  const authError = requireServiceAuth(req);
+  if (authError) return authError;
+
   const requestId = getRequestId(req);
   const runId = params.id;
 

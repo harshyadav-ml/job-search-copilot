@@ -102,6 +102,9 @@ from src.closer.config import settings
 from src.closer.api import app
 
 
+TEST_AUTH_HEADERS = {"Authorization": f"Bearer {os.environ.get('SERVICE_TOKEN', 'dev_service_token')}"}
+
+
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
@@ -492,7 +495,11 @@ class TestStep46Dispatch:
     @pytest.fixture
     def created_draft_id(self, sample_compose_request) -> str:
         client = TestClient(app)
-        res = client.post("/v1/emails/compose", json=sample_compose_request.model_dump(mode="json"))
+        res = client.post(
+            "/v1/emails/compose",
+            headers=TEST_AUTH_HEADERS,
+            json=sample_compose_request.model_dump(mode="json"),
+        )
         assert res.status_code == 200
         return res.json()["draft_id"]
 
@@ -508,7 +515,11 @@ class TestStep46Dispatch:
                 "final_body": "Hi Priya,\n\nI saw the Backend Engineer role and wanted to reach out.\n\nBest,\nAlex",
                 "user_approved": True,
             }
-            res = client.post(f"/v1/emails/{created_draft_id}/dispatch", json=payload)
+            res = client.post(
+                f"/v1/emails/{created_draft_id}/dispatch",
+                headers=TEST_AUTH_HEADERS,
+                json=payload,
+            )
             assert res.status_code == 200
             data = res.json()
             assert data["status"] == "dry_run"
@@ -524,11 +535,19 @@ class TestStep46Dispatch:
             "final_body": "Hi Priya,\n\nI saw the Backend Engineer role and wanted to reach out.\n\nBest,\nAlex",
             "user_approved": True,
         }
-        res1 = client.post(f"/v1/emails/{created_draft_id}/dispatch", json=payload)
+        res1 = client.post(
+            f"/v1/emails/{created_draft_id}/dispatch",
+            headers=TEST_AUTH_HEADERS,
+            json=payload,
+        )
         assert res1.status_code == 200
         data1 = res1.json()
 
-        res2 = client.post(f"/v1/emails/{created_draft_id}/dispatch", json=payload)
+        res2 = client.post(
+            f"/v1/emails/{created_draft_id}/dispatch",
+            headers=TEST_AUTH_HEADERS,
+            json=payload,
+        )
         assert res2.status_code == 200
         data2 = res2.json()
 
@@ -543,7 +562,11 @@ class TestStep46Dispatch:
             "final_body": "Hi Priya,\n\nI saw the Backend Engineer role and wanted to reach out.\n\nBest,\nAlex",
             "user_approved": False,
         }
-        res = client.post(f"/v1/emails/{created_draft_id}/dispatch", json=payload)
+        res = client.post(
+            f"/v1/emails/{created_draft_id}/dispatch",
+            headers=TEST_AUTH_HEADERS,
+            json=payload,
+        )
         assert res.status_code == 400
         assert res.json()["detail"]["code"] == "user_approval_required"
 
@@ -563,7 +586,11 @@ class TestStep46Dispatch:
                 "final_body": "Hi Priya,\n\nI saw the Backend Engineer role and wanted to reach out.\n\nBest,\nAlex",
                 "user_approved": True,
             }
-            res = client.post(f"/v1/emails/{created_draft_id}/dispatch", json=payload)
+            res = client.post(
+                f"/v1/emails/{created_draft_id}/dispatch",
+                headers=TEST_AUTH_HEADERS,
+                json=payload,
+            )
             assert res.status_code == 200
             data = res.json()
             assert data["status"] == "failed"
@@ -582,7 +609,11 @@ class TestStep47EndToEndAPI:
         client = TestClient(app)
 
         # 1. Compose Draft
-        compose_res = client.post("/v1/emails/compose", json=sample_compose_request.model_dump(mode="json"))
+        compose_res = client.post(
+            "/v1/emails/compose",
+            headers=TEST_AUTH_HEADERS,
+            json=sample_compose_request.model_dump(mode="json"),
+        )
         assert compose_res.status_code == 200
         draft = compose_res.json()
         draft_id = draft["draft_id"]
@@ -591,7 +622,7 @@ class TestStep47EndToEndAPI:
         assert draft["guards"]["optout"] == "clear"
 
         # 2. Get Draft
-        get_res = client.get(f"/v1/emails/{draft_id}")
+        get_res = client.get(f"/v1/emails/{draft_id}", headers=TEST_AUTH_HEADERS)
         assert get_res.status_code == 200
         assert get_res.json()["draft_id"] == draft_id
 
@@ -603,13 +634,17 @@ class TestStep47EndToEndAPI:
             "final_body": draft["body"],
             "user_approved": True,
         }
-        dispatch_res = client.post(f"/v1/emails/{draft_id}/dispatch", json=dispatch_payload)
+        dispatch_res = client.post(
+            f"/v1/emails/{draft_id}/dispatch",
+            headers=TEST_AUTH_HEADERS,
+            json=dispatch_payload,
+        )
         assert dispatch_res.status_code == 200
         result = dispatch_res.json()
         assert result["status"] == "dry_run"
 
         # 4. Export CSV Logs
-        export_res = client.get("/v1/logs/export")
+        export_res = client.get("/v1/logs/export", headers=TEST_AUTH_HEADERS)
         assert export_res.status_code == 200
         csv_text = export_res.text
         assert "attempt_id" in csv_text
@@ -618,7 +653,7 @@ class TestStep47EndToEndAPI:
         assert draft_id in csv_text
 
         # 5. Service Status
-        status_res = client.get("/v1/status")
+        status_res = client.get("/v1/status", headers=TEST_AUTH_HEADERS)
         assert status_res.status_code == 200
         status_data = status_res.json()
         assert status_data["service"] == "outreach"
@@ -630,18 +665,68 @@ class TestStep47EndToEndAPI:
         sample_compose_request.recipient.email = target_email
 
         # 1. Add Opt-out
-        opt_res = client.post("/v1/optouts", json={"email": target_email, "reason": "No unsolicited mail"})
+        opt_res = client.post(
+            "/v1/optouts",
+            headers=TEST_AUTH_HEADERS,
+            json={"email": target_email, "reason": "No unsolicited mail"},
+        )
         assert opt_res.status_code == 200
         assert opt_res.json()["status"] == "opted_out"
 
         # 2. List Opt-outs
-        list_res = client.get("/v1/optouts")
+        list_res = client.get("/v1/optouts", headers=TEST_AUTH_HEADERS)
         assert list_res.status_code == 200
         optouts = list_res.json()
         assert any(o["email"] == target_email for o in optouts)
 
         # 3. Compose attempt to opted-out recipient raises 403
-        blocked_compose = client.post("/v1/emails/compose", json=sample_compose_request.model_dump(mode="json"))
+        blocked_compose = client.post(
+            "/v1/emails/compose",
+            headers=TEST_AUTH_HEADERS,
+            json=sample_compose_request.model_dump(mode="json"),
+        )
         assert blocked_compose.status_code == 403
         assert blocked_compose.json()["detail"]["code"] == "recipient_opted_out"
+
+
+class TestOutreachServiceAuth:
+    """Verify fail-closed SERVICE_TOKEN auth on Outreach /v1/* and /api/* routes while keeping /healthz open."""
+
+    def test_missing_or_invalid_token_returns_401(self, sample_compose_request):
+        client = TestClient(app)
+        compose_body = sample_compose_request.model_dump(mode="json")
+
+        for method, path, kwargs in [
+            ("post", "/v1/emails/compose", {"json": compose_body}),
+            ("get", "/v1/emails/drf_123", {}),
+            ("post", "/v1/emails/drf_123/dispatch", {"json": {"action": "draft", "user_approved": True}}),
+            ("post", "/v1/optouts", {"json": {"email": "a@b.com"}}),
+            ("get", "/v1/optouts", {}),
+            ("get", "/v1/logs/export", {}),
+            ("get", "/v1/status", {}),
+            ("get", "/api/status", {}),
+        ]:
+            # Missing header
+            res_missing = getattr(client, method)(path, **kwargs)
+            assert res_missing.status_code == 401, f"{method.upper()} {path} should require auth"
+
+            # Wrong bearer token
+            res_bad = getattr(client, method)(
+                path, headers={"Authorization": "Bearer wrong_secret_token"}, **kwargs
+            )
+            assert res_bad.status_code == 401, f"{method.upper()} {path} should reject invalid token"
+
+        # /healthz remains unauthenticated
+        assert client.get("/healthz").status_code == 200
+
+    def test_production_fails_closed_without_service_token(self, monkeypatch):
+        client = TestClient(app)
+        monkeypatch.setenv("ENV", "production")
+        monkeypatch.delenv("SERVICE_TOKEN", raising=False)
+        res = client.get("/v1/status", headers={"Authorization": "Bearer dev_service_token"})
+        assert res.status_code == 401
+
+        monkeypatch.setenv("SERVICE_TOKEN", "dev_service_token")
+        res_placeholder = client.get("/v1/status", headers={"Authorization": "Bearer dev_service_token"})
+        assert res_placeholder.status_code == 401
 

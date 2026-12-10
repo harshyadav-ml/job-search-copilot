@@ -8,6 +8,7 @@
 import { NextRequest } from "next/server";
 import { getEventsAsync, getJobsMetaMapAsync, listPipelineJobsAsync, deleteEventsAsync } from "@/lib/storage/pipeline-db";
 import { jsonError, jsonOk } from "@/lib/api-response";
+import { checkRateLimit } from "@/lib/rate-limit";
 
 export async function GET(req: NextRequest) {
   try {
@@ -73,6 +74,11 @@ export async function GET(req: NextRequest) {
 }
 
 export async function DELETE(req: NextRequest) {
+  const rate = checkRateLimit(req, 20, 60_000, "pipeline_timeline_delete");
+  if (!rate.allowed) {
+    return jsonError("rate_limit_exceeded", "Too many delete requests. Please slow down.", 429);
+  }
+
   try {
     const url = new URL(req.url);
     const singleId = url.searchParams.get("event_id");

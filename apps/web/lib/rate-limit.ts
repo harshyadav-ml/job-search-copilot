@@ -32,7 +32,8 @@ if (typeof setInterval !== "undefined") {
 export function checkRateLimit(
   req: NextRequest,
   limit: number = 30,
-  windowMs: number = 60000
+  windowMs: number = 60000,
+  bucket: string = "default"
 ): { allowed: boolean; remaining: number; resetMs: number } {
   // Allow test environments to bypass or control rate limits
   if (process.env.NODE_ENV === "test" && req.headers.get("x-bypass-ratelimit") === "true") {
@@ -43,13 +44,14 @@ export function checkRateLimit(
     req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
     req.headers.get("x-real-ip") ||
     "127.0.0.1";
+  const key = `${ip}:${bucket}`;
   const now = Date.now();
   const windowStart = now - windowMs;
 
-  let record = rateLimitStore.get(ip);
+  let record = rateLimitStore.get(key);
   if (!record) {
     record = { timestamps: [] };
-    rateLimitStore.set(ip, record);
+    rateLimitStore.set(key, record);
   }
 
   record.timestamps = record.timestamps.filter((ts) => ts > windowStart);

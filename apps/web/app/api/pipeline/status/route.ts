@@ -6,13 +6,21 @@ export async function GET() {
     process.env.OUTREACH_SERVICE_URL ||
     "http://127.0.0.1:8003"
   ).replace(/\/+$/, "");
+  const serviceToken =
+    process.env.SERVICE_TOKEN?.trim() ||
+    (process.env.NODE_ENV === "production" ? "" : "dev_service_token");
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
 
   try {
+    const headers: Record<string, string> = {};
+    if (serviceToken) {
+      headers.Authorization = `Bearer ${serviceToken}`;
+    }
     const res = await fetch(`${outreachUrl}/v1/status`, {
       signal: controller.signal,
+      headers,
       cache: "no-store",
     });
     clearTimeout(timer);

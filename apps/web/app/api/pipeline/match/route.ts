@@ -8,10 +8,16 @@
 import { NextRequest } from "next/server";
 import { GatewayOrchestrator } from "@/lib/orchestrator";
 import { jsonError, jsonOk } from "@/lib/api-response";
+import { checkRateLimit } from "@/lib/rate-limit";
 
 const orchestrator = new GatewayOrchestrator();
 
 export async function POST(req: NextRequest) {
+  const rate = checkRateLimit(req, 20, 60_000, "pipeline_match");
+  if (!rate.allowed) {
+    return jsonError("rate_limit_exceeded", "Too many match requests. Please slow down.", 429);
+  }
+
   try {
     const body = await req.json();
     if (!body || !body.profile_id || !Array.isArray(body.job_ids)) {

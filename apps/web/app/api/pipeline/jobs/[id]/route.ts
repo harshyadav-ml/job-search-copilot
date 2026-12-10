@@ -10,6 +10,7 @@ import { GatewayOrchestrator } from "@/lib/orchestrator";
 import { getDetailedJobAsync, deleteJobPermanentlyAsync } from "@/lib/storage/pipeline-db";
 import { jsonError, jsonOk } from "@/lib/api-response";
 import { getSafeJobUrl } from "@/lib/url-helper";
+import { checkRateLimit } from "@/lib/rate-limit";
 
 const orchestrator = new GatewayOrchestrator();
 
@@ -70,6 +71,11 @@ export async function PATCH(
   req: NextRequest,
   { params }: { params: { id: string } }
 ) {
+  const rate = checkRateLimit(req, 30, 60_000, "pipeline_job_patch");
+  if (!rate.allowed) {
+    return jsonError("rate_limit_exceeded", "Too many requests. Please slow down.", 429);
+  }
+
   try {
     const jobId = params.id;
     const body = await req.json();
@@ -92,9 +98,14 @@ export async function PATCH(
 }
 
 export async function DELETE(
-  _req: NextRequest,
+  req: NextRequest,
   { params }: { params: { id: string } }
 ) {
+  const rate = checkRateLimit(req, 30, 60_000, "pipeline_job_delete");
+  if (!rate.allowed) {
+    return jsonError("rate_limit_exceeded", "Too many delete requests. Please slow down.", 429);
+  }
+
   try {
     const jobId = params.id;
     await deleteJobPermanentlyAsync(jobId);

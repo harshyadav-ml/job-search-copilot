@@ -20,6 +20,7 @@
 import { NextRequest, NextResponse } from "next/server";
 export const maxDuration = 60;
 
+import { requireServiceAuth } from "@/lib/auth";
 import { callGroq } from "@/lib/groq";
 import {
   ResumeProfileSchema,
@@ -62,6 +63,9 @@ function ok(data: Record<string, unknown>) {
 // ── Handler ──────────────────────────────────────────────────────────────────
 
 export async function POST(request: NextRequest) {
+  const authError = requireServiceAuth(request);
+  if (authError) return authError;
+
   const { searchParams } = new URL(request.url);
   const step = searchParams.get("step");
 

@@ -62,7 +62,9 @@ export class BaseServiceClient {
 
   constructor(config: ClientConfig) {
     this.baseUrl = config.baseUrl.replace(/\/+$/, "");
-    this.serviceToken = config.serviceToken || process.env.SERVICE_TOKEN || "copilot_secret_token_2026";
+    const rawToken = (config.serviceToken || process.env.SERVICE_TOKEN || "").trim();
+    this.serviceToken =
+      rawToken || (process.env.NODE_ENV === "production" ? "" : "dev_service_token");
     this.timeoutMs = config.timeoutMs ?? 60000;
     this.maxRetries = config.maxRetries ?? 3;
     this.baseDelayMs = config.baseDelayMs ?? 500;
@@ -77,8 +79,17 @@ export class BaseServiceClient {
     options: RequestOptions = {},
     schema?: z.ZodType<T, any, any>
   ): Promise<T> {
-    const url = `${this.baseUrl}${endpoint.startsWith("/") ? "" : "/"}${endpoint}`;
     const requestId = options.requestId || this.generateRequestId();
+    if (process.env.NODE_ENV === "production" && !this.serviceToken) {
+      throw new ServiceClientError(
+        "SERVICE_TOKEN must be configured in production",
+        "config_error",
+        500,
+        requestId,
+        false
+      );
+    }
+    const url = `${this.baseUrl}${endpoint.startsWith("/") ? "" : "/"}${endpoint}`;
     const timeoutMs = options.timeoutMs ?? this.timeoutMs;
     const maxRetries = options.maxRetries ?? this.maxRetries;
 
@@ -209,8 +220,8 @@ export class BaseServiceClient {
         const failureMsg = isAbort
           ? `Request timed out after ${timeoutMs}ms`
           : isConnRefused
-          ? `Backend service unreachable at ${this.baseUrl} (ECONNREFUSED). Please ensure all microservices are running (run 'npm run dev' from the project root).`
-          : (err as Error).message || "Unknown network error";
+            ? `Backend service unreachable at ${this.baseUrl} (ECONNREFUSED). Please ensure all microservices are running (run 'npm run dev' from the project root).`
+            : (err as Error).message || "Unknown network error";
 
         throw new ServiceClientError(
           failureMsg,

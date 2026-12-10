@@ -424,6 +424,29 @@ def test_api_rejects_unauthenticated_requests():
     assert res_malformed.status_code == 401
 
 
+def test_api_fail_closed_in_production_without_service_token(monkeypatch):
+    """Verify Discovery fails closed with 401 in production if SERVICE_TOKEN is missing or placeholder, while /healthz stays open."""
+    monkeypatch.setenv("ENV", "production")
+    monkeypatch.delenv("SERVICE_TOKEN", raising=False)
+    res_missing = client.post(
+        "/v1/searches",
+        headers={"Authorization": "Bearer dev_service_token"},
+        json={"query": "python developer"},
+    )
+    assert res_missing.status_code == 401
+
+    monkeypatch.setenv("SERVICE_TOKEN", "dev_service_token")
+    res_placeholder = client.post(
+        "/v1/searches",
+        headers={"Authorization": "Bearer dev_service_token"},
+        json={"query": "python developer"},
+    )
+    assert res_placeholder.status_code == 401
+
+    health = client.get("/healthz")
+    assert health.status_code == 200
+
+
 def test_api_validates_request_body_with_pydantic():
     """Verify request validation using generated Pydantic schema."""
     # Empty payload

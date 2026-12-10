@@ -8,8 +8,14 @@
 import { NextRequest } from "next/server";
 import { masterRun } from "@/lib/master-run";
 import { jsonError, jsonOk } from "@/lib/api-response";
+import { checkRateLimit } from "@/lib/rate-limit";
 
 export async function POST(req: NextRequest) {
+  const rate = checkRateLimit(req, 5, 60_000, "pipeline_master_run");
+  if (!rate.allowed) {
+    return jsonError("rate_limit_exceeded", "Too many master run requests. Please slow down.", 429);
+  }
+
   try {
     const body = await req.json();
     const query = body?.query || "machine learning engineer";

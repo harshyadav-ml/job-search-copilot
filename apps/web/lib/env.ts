@@ -7,13 +7,26 @@
 
 import { z } from "zod";
 
+const INSECURE_SERVICE_TOKENS = new Set([
+  "dev_service_token",
+  "dev_service_token_change_in_production",
+  "copilot_secret_token_2026",
+]);
+
+const INSECURE_APPROVAL_SECRETS = new Set([
+  "dev_approval_token_secret",
+]);
+
 const envSchema = z.object({
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
   NEXT_PUBLIC_GATEWAY_URL: z.string().url().default("http://localhost:3000"),
   DATABASE_URL: z.string().min(1).default("file:./db/dev.db"),
   SQLITE_DB_PATH: z.string().optional(),
-  SERVICE_TOKEN: z.string().min(8).default("dev_service_token"),
-  APPROVAL_TOKEN_SECRET: z.string().min(8).default("dev_approval_token_secret"),
+  DB_CA_CERT: z.string().optional(),
+  PGSSLROOTCERT: z.string().optional(),
+  APP_ACCESS_KEY: z.string().min(8).optional(),
+  SERVICE_TOKEN: z.string().min(8).optional(),
+  APPROVAL_TOKEN_SECRET: z.string().min(8).optional(),
   DISCOVERY_URL: z.string().url().optional(),
   DISCOVERY_SERVICE_URL: z.string().url().optional(),
   TAILORING_URL: z.string().url().optional(),
@@ -28,11 +41,12 @@ const envSchema = z.object({
 export type Env = z.infer<typeof envSchema>;
 
 function parseEnv(): Env {
+  const isProd = process.env.NODE_ENV === "production";
   const result = envSchema.safeParse(process.env);
   if (!result.success) {
     console.error("❌ Invalid environment variables:", result.error.format());
     // In development or test, fall back gracefully with defaults
-    if (process.env.NODE_ENV !== "production") {
+    if (!isProd) {
       return envSchema.parse({
         ...process.env,
         DATABASE_URL: process.env.DATABASE_URL || "file:./db/dev.db",
@@ -42,7 +56,29 @@ function parseEnv(): Env {
     }
     throw new Error("Invalid environment configuration.");
   }
-  return result.data;
+
+  const serviceToken = result.data.SERVICE_TOKEN?.trim() || "";
+  const approvalSecret = result.data.APPROVAL_TOKEN_SECRET?.trim() || "";
+  const appAccessKey = result.data.APP_ACCESS_KEY?.trim() || "";
+
+  if (isProd) {
+    if (!serviceToken || INSECURE_SERVICE_TOKENS.has(serviceToken)) {
+      throw new Error("SERVICE_TOKEN must be set to a secure non-default value in production.");
+    }
+    if (!approvalSecret || INSECURE_APPROVAL_SECRETS.has(approvalSecret)) {
+      throw new Error("APPROVAL_TOKEN_SECRET must be set to a secure non-default value in production.");
+    }
+    if (!appAccessKey) {
+      throw new Error("APP_ACCESS_KEY must be set in production.");
+    }
+  }
+
+  return {
+    ...result.data,
+    SERVICE_TOKEN: serviceToken || (isProd ? undefined : "dev_service_token"),
+    APPROVAL_TOKEN_SECRET: approvalSecret || (isProd ? undefined : "dev_approval_token_secret"),
+    APP_ACCESS_KEY: appAccessKey || undefined,
+  };
 }
 
 export const env = parseEnv();

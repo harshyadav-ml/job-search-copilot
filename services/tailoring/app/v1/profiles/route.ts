@@ -9,6 +9,7 @@
 import { NextRequest } from "next/server";
 import { z } from "zod";
 import { createCandidateProfile } from "@/lib/orchestrator";
+import { requireServiceAuth } from "@/lib/auth";
 import { errorEnvelope, getRequestId, jsonOk } from "@/lib/response";
 
 const CandidateInputSchema = z.object({
@@ -28,6 +29,9 @@ const CreateProfileRequestSchema = z.object({
 });
 
 export async function POST(req: NextRequest) {
+  const authError = requireServiceAuth(req);
+  if (authError) return authError;
+
   const requestId = getRequestId(req);
 
   let rawBody: unknown;

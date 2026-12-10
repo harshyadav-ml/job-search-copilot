@@ -184,9 +184,17 @@ CREATE INDEX IF NOT EXISTS idx_tasks_lease ON tasks(status, locked_until);
 
 -- 8. Security Safeguards & Privileges
 DO $$
+DECLARE
+    v_app_password TEXT := current_setting('app.role_password', true);
 BEGIN
     IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'app_role') THEN
-        CREATE ROLE app_role WITH LOGIN PASSWORD 'app_password';
+        IF v_app_password IS NOT NULL AND length(trim(v_app_password)) > 0 THEN
+            EXECUTE format('CREATE ROLE app_role WITH LOGIN PASSWORD %L', v_app_password);
+        ELSE
+            -- Fail safe when APP_DB_PASSWORD is not provided at migration time;
+            -- configure login credentials explicitly before connecting as app_role.
+            CREATE ROLE app_role NOLOGIN;
+        END IF;
     END IF;
 END
 $$;

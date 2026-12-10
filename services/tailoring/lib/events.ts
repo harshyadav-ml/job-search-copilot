@@ -168,12 +168,30 @@ async function persistEventToDatabase(event: AuditEvent): Promise<void> {
       if (!_pgPool) {
         const pgModule = await import("pg");
         const Pool = pgModule.default?.Pool ?? pgModule.Pool;
-        let cleanUrl = dbUrl;
-        if (cleanUrl.includes("sslmode=require")) {
-          cleanUrl = cleanUrl.replace("sslmode=require", "sslmode=no-verify");
+        const caCertEnv = process.env.DB_CA_CERT?.trim();
+        let ca: string | undefined;
+        if (caCertEnv) {
+          ca = caCertEnv.includes("-----BEGIN")
+            ? caCertEnv.replace(/\\n/g, "\n")
+            : fs.existsSync(caCertEnv)
+              ? fs.readFileSync(caCertEnv, "utf8")
+              : undefined;
+        } else {
+          const rootCertPath = process.env.PGSSLROOTCERT?.trim();
+          if (rootCertPath && fs.existsSync(rootCertPath)) {
+            ca = fs.readFileSync(rootCertPath, "utf8");
+          }
         }
+        const isLocalHost = /@(localhost|127\.0\.0\.1|postgres)(:|\/|$)/i.test(dbUrl);
+        const requestsSsl = /sslmode=(require|verify-ca|verify-full|prefer)/i.test(dbUrl);
+        const ssl = ca
+          ? { rejectUnauthorized: true, ca }
+          : /sslmode=disable/i.test(dbUrl) || (isLocalHost && !requestsSsl)
+            ? undefined
+            : { rejectUnauthorized: true };
         _pgPool = new Pool({
-          connectionString: cleanUrl,
+          connectionString: dbUrl,
+          ...(ssl ? { ssl } : {}),
           connectionTimeoutMillis: 15000,
           query_timeout: 15000,
           statement_timeout: 15000,
@@ -181,7 +199,6 @@ async function persistEventToDatabase(event: AuditEvent): Promise<void> {
           max: 3,
           keepAlive: true,
           keepAliveInitialDelayMillis: 10000,
-          ssl: { rejectUnauthorized: false },
         });
         _pgPool.on("error", (err: Error) => {
           console.warn("[events:tailoring] PostgreSQL pool error:", err.message);

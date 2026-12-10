@@ -9,9 +9,13 @@
 import { NextRequest } from "next/server";
 import { TailorRunRequestSchema } from "@copilot/contracts";
 import { createTailorRun } from "@/lib/orchestrator";
+import { requireServiceAuth } from "@/lib/auth";
 import { errorEnvelope, getRequestId, jsonOk } from "@/lib/response";
 
 export async function POST(req: NextRequest) {
+  const authError = requireServiceAuth(req);
+  if (authError) return authError;
+
   const requestId = getRequestId(req);
 
   let rawBody: unknown;

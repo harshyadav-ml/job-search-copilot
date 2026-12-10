@@ -4,12 +4,16 @@
  */
 
 import { NextRequest, NextResponse } from "next/server";
+import { requireServiceAuth } from "@/lib/auth";
 import { db } from "@/lib/db";
 
 export async function GET(
-  _req: NextRequest,
+  req: NextRequest,
   { params }: { params: { id: string } }
 ) {
+  const authError = requireServiceAuth(req);
+  if (authError) return authError;
+
   const { id } = params;
 
   if (!id) {

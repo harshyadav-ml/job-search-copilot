@@ -11,6 +11,7 @@ Implements Phase 4 of Unified Job Search & Outreach Pipeline:
 from __future__ import annotations
 
 import csv
+import hmac
 import io
 import json
 import logging
@@ -33,7 +34,7 @@ if repo_root not in sys.path:
 
 load_dotenv()
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, EmailStr
 
@@ -101,21 +102,76 @@ app = FastAPI(
     version="2.0.0",
 )
 
-# Enable CORS
+_INSECURE_PLACEHOLDER_TOKENS = {
+    "dev_service_token",
+    "dev_service_token_change_in_production",
+    "copilot_secret_token_2026",
+}
+
+
+def _is_production_env() -> bool:
+    return any(
+        os.environ.get(var, "").strip().lower() == "production"
+        for var in ("ENV", "ENVIRONMENT", "NODE_ENV")
+    )
+
+
+def get_service_token() -> Optional[str]:
+    """Return configured SERVICE_TOKEN, failing closed in production."""
+    token = os.environ.get("SERVICE_TOKEN", "").strip()
+    if _is_production_env():
+        if not token or token in _INSECURE_PLACEHOLDER_TOKENS:
+            return None
+        return token
+    if "SERVICE_TOKEN" in os.environ:
+        return token or None
+    return "dev_service_token"
+
+
+def verify_auth(authorization: Optional[str] = Header(None)) -> str:
+    """Verify Authorization: Bearer $SERVICE_TOKEN using hmac.compare_digest."""
+    expected_token = get_service_token()
+    if not expected_token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={"code": "unauthorized", "message": "Service authentication is not configured"},
+        )
+
+    if not authorization:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={"code": "unauthorized", "message": "Missing Authorization header"},
+        )
+
+    parts = authorization.split()
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={"code": "unauthorized", "message": "Malformed Authorization header; expected Bearer token"},
+        )
+
+    token = parts[1].strip()
+    if not token or not hmac.compare_digest(token.encode("utf-8"), expected_token.encode("utf-8")):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={"code": "unauthorized", "message": "Invalid service token"},
+        )
+
+    return token
+
+
+# Enable CORS (explicit allow-list only; no wildcard regex)
 _raw_origins = os.getenv("CORS_ALLOWED_ORIGINS", "")
-_allowed_origins = [o.strip() for o in _raw_origins.split(",") if o.strip()]
-for _default_origin in [
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
-    "https://the-closer.vercel.app",
-]:
-    if _default_origin not in _allowed_origins:
-        _allowed_origins.append(_default_origin)
+_allowed_origins = [o.strip() for o in _raw_origins.split(",") if o.strip() and o.strip() != "*"]
+if not _allowed_origins and not _is_production_env():
+    _allowed_origins = [
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+    ]
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_allowed_origins,
-    allow_origin_regex=r"^https://.*\.vercel\.app$",
     allow_credentials=True,
     allow_methods=["GET", "POST", "OPTIONS"],
     allow_headers=["*"],
@@ -130,7 +186,7 @@ class OptoutRequest(BaseModel):
 # ── Canonical Contract ② Endpoints (/v1/...) ───────────────────────────
 
 @app.post("/v1/emails/compose", response_model=Draft)
-def compose_email(req: ComposeRequest) -> Draft:
+def compose_email(req: ComposeRequest, _token: str = Depends(verify_auth)) -> Draft:
     """
     Step 4.2 & 4.3: Compose outreach email grounded in Evidence Ledger.
     Validates origin, runs validation, checks guards, persists draft, and emits audit event.
@@ -262,7 +318,7 @@ def compose_email(req: ComposeRequest) -> Draft:
 
 
 @app.get("/v1/emails/{draft_id}", response_model=Draft)
-def get_email_draft(draft_id: str) -> Draft:
+def get_email_draft(draft_id: str, _token: str = Depends(verify_auth)) -> Draft:
     """Retrieve an existing outreach draft by draft_id."""
     row = get_draft(draft_id)
     if not row:
@@ -315,7 +371,7 @@ def _make_dispatch_result(res_data: Dict[str, Any], job_id: str) -> DispatchResu
 
 
 @app.post("/v1/emails/{draft_id}/dispatch", response_model=DispatchResult)
-async def dispatch_email(draft_id: str, req: DispatchRequest) -> DispatchResult:
+async def dispatch_email(draft_id: str, req: DispatchRequest, _token: str = Depends(verify_auth)) -> DispatchResult:
     """
     Step 4.6: Idempotent email dispatch with validation, guards, alignment check, and coded error handling.
     """
@@ -594,7 +650,7 @@ async def dispatch_email(draft_id: str, req: DispatchRequest) -> DispatchResult:
 # ── Opt-out Management Endpoints ──────────────────────────────────────
 
 @app.post("/v1/optouts")
-def add_optout_endpoint(req: OptoutRequest) -> Dict[str, str]:
+def add_optout_endpoint(req: OptoutRequest, _token: str = Depends(verify_auth)) -> Dict[str, str]:
     """Add recipient email to optouts table."""
     add_optout(req.email, reason=req.reason)
     emit("contact.opted_out", payload={"email": req.email, "reason": req.reason})
@@ -602,7 +658,7 @@ def add_optout_endpoint(req: OptoutRequest) -> Dict[str, str]:
 
 
 @app.get("/v1/optouts")
-def get_optouts_endpoint() -> List[Dict[str, Any]]:
+def get_optouts_endpoint(_token: str = Depends(verify_auth)) -> List[Dict[str, Any]]:
     """List all opt-out records."""
     return list_optouts()
 
@@ -610,7 +666,7 @@ def get_optouts_endpoint() -> List[Dict[str, Any]]:
 # ── Audit Log & Telemetry Endpoints ────────────────────────────────────
 
 @app.get("/v1/logs/export")
-def export_logs_endpoint():
+def export_logs_endpoint(_token: str = Depends(verify_auth)):
     """Export dispatch attempts as a CSV attachment."""
     csv_data = export_attempts_csv()
     return Response(
@@ -630,7 +686,7 @@ def healthz() -> Dict[str, Any]:
 
 @app.get("/v1/status")
 @app.get("/api/status")
-def get_service_status() -> Dict[str, Any]:
+def get_service_status(_token: str = Depends(verify_auth)) -> Dict[str, Any]:
     """Service telemetry and limits status."""
     session_rem, daily_rem = get_remaining_sends()
     return {

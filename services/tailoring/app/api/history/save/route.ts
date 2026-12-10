@@ -18,10 +18,14 @@
 import { NextRequest, NextResponse } from "next/server";
 export const maxDuration = 10;
 
+import { requireServiceAuth } from "@/lib/auth";
 import { db } from "@/lib/db";
 import type { TailoringRun } from "@/types";
 
 export async function POST(request: NextRequest) {
+  const authError = requireServiceAuth(request);
+  if (authError) return authError;
+
   let body: { run?: unknown };
   try {
     body = await request.json();

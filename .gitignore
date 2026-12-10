@@ -70,3 +70,4 @@ Thumbs.db
 .idea/
 *.swp
 *.swo
+public/exports/

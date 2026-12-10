@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import hmac
 import json
 import logging
 import os
@@ -74,9 +75,13 @@ app = FastAPI(
     redoc_url=None,
 )
 
-# CORS configuration
-allowed_origins_raw = os.environ.get("CORS_ALLOWED_ORIGINS", "http://localhost:3000")
-allowed_origins = [o.strip() for o in allowed_origins_raw.split(",") if o.strip()]
+# CORS configuration (explicit allow-list; never accept "*")
+allowed_origins_raw = os.environ.get("CORS_ALLOWED_ORIGINS", "")
+allowed_origins = [o.strip() for o in allowed_origins_raw.split(",") if o.strip() and o.strip() != "*"]
+if not allowed_origins and not any(
+    os.environ.get(v, "").strip().lower() == "production" for v in ("ENV", "ENVIRONMENT", "NODE_ENV")
+):
+    allowed_origins = ["http://localhost:3000"]
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
@@ -94,14 +99,41 @@ _SEARCH_TASKS: Dict[str, asyncio.Task] = {}
 _THREAD_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4)
 
 
-def get_service_token() -> str:
-    """Returns the expected service token from environment."""
-    return os.environ.get("SERVICE_TOKEN", "dev_service_token")
+_INSECURE_PLACEHOLDER_TOKENS = {
+    "dev_service_token",
+    "dev_service_token_change_in_production",
+    "copilot_secret_token_2026",
+}
+
+
+def _is_production_env() -> bool:
+    return any(
+        os.environ.get(var, "").strip().lower() == "production"
+        for var in ("ENV", "ENVIRONMENT", "NODE_ENV")
+    )
+
+
+def get_service_token() -> Optional[str]:
+    """Returns the expected service token from environment, failing closed in production."""
+    token = os.environ.get("SERVICE_TOKEN", "").strip()
+    if _is_production_env():
+        if not token or token in _INSECURE_PLACEHOLDER_TOKENS:
+            return None
+        return token
+    if "SERVICE_TOKEN" in os.environ:
+        return token or None
+    return "dev_service_token"
 
 
 def verify_auth(authorization: Optional[str] = Header(None)) -> str:
-    """Verifies Authorization: Bearer $SERVICE_TOKEN."""
+    """Verifies Authorization: Bearer $SERVICE_TOKEN using constant-time comparison."""
     expected_token = get_service_token()
+    if not expected_token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={"code": "unauthorized", "message": "Service authentication is not configured"},
+        )
+
     if not authorization:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -116,7 +148,7 @@ def verify_auth(authorization: Optional[str] = Header(None)) -> str:
         )
 
     token = parts[1].strip()
-    if token != expected_token:
+    if not token or not hmac.compare_digest(token.encode("utf-8"), expected_token.encode("utf-8")):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail={"code": "unauthorized", "message": "Invalid service token"},

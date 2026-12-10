@@ -8,12 +8,16 @@
 
 import { NextRequest, NextResponse } from "next/server";
 import { getCachedPdf } from "@/lib/pdf-server";
+import { requireServiceAuth } from "@/lib/auth";
 import { errorEnvelope, getRequestId } from "@/lib/response";
 
 export async function GET(
   req: NextRequest,
   { params }: { params: { id: string; filename: string } }
 ) {
+  const authError = requireServiceAuth(req);
+  if (authError) return authError;
+
   const requestId = getRequestId(req);
   const { id: runId, filename } = params;
 

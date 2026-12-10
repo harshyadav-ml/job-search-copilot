@@ -13,6 +13,7 @@
  * that history routes return empty results instead of crashing the whole app.
  */
 
+import fs from "fs";
 import path from "path";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -22,6 +23,41 @@ type DbClient = any;
 const globalForPrisma = globalThis as typeof globalThis & {
   prisma?: DbClient;
 };
+
+function resolvePgCaCert(): string | undefined {
+  const caCert = process.env.DB_CA_CERT?.trim();
+  if (caCert) {
+    if (caCert.includes("-----BEGIN")) {
+      return caCert.replace(/\\n/g, "\n");
+    }
+    if (fs.existsSync(caCert)) {
+      return fs.readFileSync(caCert, "utf8");
+    }
+  }
+  const rootCertPath = process.env.PGSSLROOTCERT?.trim();
+  if (rootCertPath && fs.existsSync(rootCertPath)) {
+    return fs.readFileSync(rootCertPath, "utf8");
+  }
+  return undefined;
+}
+
+function resolvePgSslConfig(
+  databaseUrl: string
+): { rejectUnauthorized: boolean; ca?: string } | undefined {
+  const ca = resolvePgCaCert();
+  if (ca) {
+    return { rejectUnauthorized: true, ca };
+  }
+  if (/sslmode=disable/i.test(databaseUrl)) {
+    return undefined;
+  }
+  const isLocalHost = /@(localhost|127\.0\.0\.1|postgres)(:|\/|$)/i.test(databaseUrl);
+  const requestsSsl = /sslmode=(require|verify-ca|verify-full|prefer)/i.test(databaseUrl);
+  if (isLocalHost && !requestsSsl) {
+    return undefined;
+  }
+  return { rejectUnauthorized: true };
+}
 
 async function createClientAsync(): Promise<DbClient> {
   try {
@@ -35,12 +71,10 @@ async function createClientAsync(): Promise<DbClient> {
         const { PrismaPg } = await import("@prisma/adapter-pg");
         const pgModule = await import("pg");
         const Pool = pgModule.default?.Pool ?? pgModule.Pool;
-        let cleanUrl = databaseUrl;
-        if (cleanUrl.includes("sslmode=require")) {
-          cleanUrl = cleanUrl.replace("sslmode=require", "sslmode=no-verify");
-        }
+        const ssl = resolvePgSslConfig(databaseUrl);
         const pool = new Pool({
-          connectionString: cleanUrl,
+          connectionString: databaseUrl,
+          ...(ssl ? { ssl } : {}),
           connectionTimeoutMillis: 15000,
           query_timeout: 15000,
           statement_timeout: 15000,
@@ -48,7 +82,6 @@ async function createClientAsync(): Promise<DbClient> {
           max: 5,
           keepAlive: true,
           keepAliveInitialDelayMillis: 10000,
-          ssl: { rejectUnauthorized: false },
         });
         pool.on("error", (err: Error) => {
           console.warn("[db] Unexpected idle PostgreSQL pool error:", err.message);

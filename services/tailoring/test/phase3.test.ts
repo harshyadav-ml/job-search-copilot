@@ -797,6 +797,7 @@ test("Step 3.7: LLM Output cleaning: strips markdown code fences correctly", () 
 // ── HTTP Route Handler Integration Tests ─────────────────────────────────────
 
 import { NextRequest } from "next/server";
+import { GET as handleHealthz } from "../app/healthz/route.js";
 import { POST as handlePostProfiles } from "../app/v1/profiles/route.js";
 import { GET as handleGetProfile } from "../app/v1/profiles/[id]/route.js";
 import { POST as handlePostMatch } from "../app/v1/match/route.js";
@@ -804,12 +805,86 @@ import { POST as handlePostTailorRuns } from "../app/v1/tailor-runs/route.js";
 import { GET as handleGetTailorRunRoute } from "../app/v1/tailor-runs/[id]/route.js";
 import { POST as handlePostDecisions } from "../app/v1/tailor-runs/[id]/decisions/route.js";
 import { GET as handleGetFile } from "../app/v1/tailor-runs/[id]/files/[filename]/route.js";
+import { POST as handleLegacyTailorRun } from "../app/api/tailor-run/route.js";
+import { POST as handleLegacyHistorySave } from "../app/api/history/save/route.js";
+import { GET as handleLegacyRunGet } from "../app/api/run/[id]/route.js";
+
+const TEST_SERVICE_TOKEN = process.env.SERVICE_TOKEN || "dev_service_token";
+const TEST_AUTH_HEADERS = { Authorization: `Bearer ${TEST_SERVICE_TOKEN}` };
+
+test("HTTP Route: SERVICE_TOKEN auth rejects missing/invalid/prod-unconfigured tokens with 401 and keeps /healthz open", async () => {
+  // Health check remains accessible without auth
+  const healthRes = await handleHealthz();
+  assert.equal(healthRes.status, 200);
+
+  // Missing Authorization header -> 401 on all /v1/* and /api/* routes
+  const protectedCalls = [
+    () => handlePostProfiles(new NextRequest("http://localhost/v1/profiles", { method: "POST", body: "{}" })),
+    () => handleGetProfile(new NextRequest("http://localhost/v1/profiles/prof_1"), { params: { id: "prof_1" } }),
+    () => handlePostMatch(new NextRequest("http://localhost/v1/match", { method: "POST", body: "{}" })),
+    () => handlePostTailorRuns(new NextRequest("http://localhost/v1/tailor-runs", { method: "POST", body: "{}" })),
+    () => handleGetTailorRunRoute(new NextRequest("http://localhost/v1/tailor-runs/run_1"), { params: { id: "run_1" } }),
+    () => handlePostDecisions(new NextRequest("http://localhost/v1/tailor-runs/run_1/decisions", { method: "POST", body: "{}" }), { params: { id: "run_1" } }),
+    () => handleGetFile(new NextRequest("http://localhost/v1/tailor-runs/run_1/files/tailored-resume.pdf"), { params: { id: "run_1", filename: "tailored-resume.pdf" } }),
+    () => handleLegacyTailorRun(new NextRequest("http://localhost/api/tailor-run?step=1", { method: "POST", body: "{}" })),
+    () => handleLegacyHistorySave(new NextRequest("http://localhost/api/history/save", { method: "POST", body: "{}" })),
+    () => handleLegacyRunGet(new NextRequest("http://localhost/api/run/run_1"), { params: { id: "run_1" } }),
+  ];
+
+  for (const call of protectedCalls) {
+    const res = await call();
+    assert.equal(res.status, 401);
+  }
+
+  // Invalid Bearer token -> 401
+  const badRes = await handlePostMatch(
+    new NextRequest("http://localhost/v1/match", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: "Bearer invalid_secret" },
+      body: "{}",
+    })
+  );
+  assert.equal(badRes.status, 401);
+
+  // Production fails closed when SERVICE_TOKEN is missing or placeholder
+  const prevNodeEnv = process.env.NODE_ENV;
+  const prevToken = process.env.SERVICE_TOKEN;
+  try {
+    (process.env as Record<string, string | undefined>).NODE_ENV = "production";
+    delete process.env.SERVICE_TOKEN;
+    const unconfiguredRes = await handlePostMatch(
+      new NextRequest("http://localhost/v1/match", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer dev_service_token" },
+        body: "{}",
+      })
+    );
+    assert.equal(unconfiguredRes.status, 401);
+
+    process.env.SERVICE_TOKEN = "dev_service_token";
+    const placeholderRes = await handlePostMatch(
+      new NextRequest("http://localhost/v1/match", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: "Bearer dev_service_token" },
+        body: "{}",
+      })
+    );
+    assert.equal(placeholderRes.status, 401);
+  } finally {
+    (process.env as Record<string, string | undefined>).NODE_ENV = prevNodeEnv;
+    if (prevToken === undefined) {
+      delete process.env.SERVICE_TOKEN;
+    } else {
+      process.env.SERVICE_TOKEN = prevToken;
+    }
+  }
+});
 
 test("HTTP Route: POST /v1/profiles and GET /v1/profiles/[id]", async () => {
   // 1. Valid profile creation
   const postReq = new NextRequest("http://localhost/v1/profiles", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...TEST_AUTH_HEADERS },
     body: JSON.stringify({
       candidate: { name: "Alex Mercer", email: "alex@example.com" },
       resume_raw: SAMPLE_RESUME,
@@ -825,7 +900,7 @@ test("HTTP Route: POST /v1/profiles and GET /v1/profiles/[id]", async () => {
   // 2. Invalid profile creation (too short resume_raw)
   const invalidReq = new NextRequest("http://localhost/v1/profiles", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...TEST_AUTH_HEADERS },
     body: JSON.stringify({
       candidate: { name: "Alex Mercer", email: "alex@example.com" },
       resume_raw: "short",
@@ -835,14 +910,18 @@ test("HTTP Route: POST /v1/profiles and GET /v1/profiles/[id]", async () => {
   assert.equal(invalidRes.status, 422);
 
   // 3. GET existing profile
-  const getReq = new NextRequest(`http://localhost/v1/profiles/${created.profile_id}`);
+  const getReq = new NextRequest(`http://localhost/v1/profiles/${created.profile_id}`, {
+    headers: TEST_AUTH_HEADERS,
+  });
   const getRes = await handleGetProfile(getReq, { params: { id: created.profile_id } });
   assert.equal(getRes.status, 200);
   const fetched = await getRes.json();
   assert.equal(fetched.profile_id, created.profile_id);
 
   // 4. GET non-existent profile
-  const notFoundReq = new NextRequest("http://localhost/v1/profiles/prof_nonexistent");
+  const notFoundReq = new NextRequest("http://localhost/v1/profiles/prof_nonexistent", {
+    headers: TEST_AUTH_HEADERS,
+  });
   const notFoundRes = await handleGetProfile(notFoundReq, { params: { id: "prof_nonexistent" } });
   assert.equal(notFoundRes.status, 404);
 });
@@ -855,7 +934,7 @@ test("HTTP Route: POST /v1/match", async () => {
 
   const matchReq = new NextRequest("http://localhost/v1/match", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...TEST_AUTH_HEADERS },
     body: JSON.stringify({
       schema_version: "1.0",
       profile_id: profile.profile_id,
@@ -879,7 +958,7 @@ test("HTTP Route: Full Tailoring Run lifecycle (POST run -> GET run -> POST deci
   // 1. POST /v1/tailor-runs -> 202 Accepted
   const runReq = new NextRequest("http://localhost/v1/tailor-runs", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...TEST_AUTH_HEADERS },
     body: JSON.stringify({
       schema_version: "1.0",
       profile_id: profile.profile_id,
@@ -897,7 +976,9 @@ test("HTTP Route: Full Tailoring Run lifecycle (POST run -> GET run -> POST deci
   await waitForRunCompletion(accepted.run_id);
 
   // 2. GET /v1/tailor-runs/[id] -> 200 OK
-  const getRunReq = new NextRequest(`http://localhost/v1/tailor-runs/${accepted.run_id}`);
+  const getRunReq = new NextRequest(`http://localhost/v1/tailor-runs/${accepted.run_id}`, {
+    headers: TEST_AUTH_HEADERS,
+  });
   const getRunRes = await handleGetTailorRunRoute(getRunReq, { params: { id: accepted.run_id } });
   assert.equal(getRunRes.status, 200);
   const runData = await getRunRes.json();
@@ -909,7 +990,7 @@ test("HTTP Route: Full Tailoring Run lifecycle (POST run -> GET run -> POST deci
   runInCache!.tailoredResume!.tailoredExperience[0].bullets[0].riskFlag = "unsupported-skill";
   const incompleteReq = new NextRequest(`http://localhost/v1/tailor-runs/${accepted.run_id}/decisions`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...TEST_AUTH_HEADERS },
     body: JSON.stringify({
       schema_version: "1.0",
       decisions: [],
@@ -927,7 +1008,7 @@ test("HTTP Route: Full Tailoring Run lifecycle (POST run -> GET run -> POST deci
   }));
   const completeReq = new NextRequest(`http://localhost/v1/tailor-runs/${accepted.run_id}/decisions`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...TEST_AUTH_HEADERS },
     body: JSON.stringify({
       schema_version: "1.0",
       decisions: completeDecisions,
@@ -941,7 +1022,9 @@ test("HTTP Route: Full Tailoring Run lifecycle (POST run -> GET run -> POST deci
   assert.ok(decisionResult.evidence_ledger);
 
   // 5. GET /v1/tailor-runs/[id]/files/[filename] -> 200 application/pdf
-  const fileReq = new NextRequest(`http://localhost/v1/tailor-runs/${accepted.run_id}/files/tailored-resume.pdf`);
+  const fileReq = new NextRequest(`http://localhost/v1/tailor-runs/${accepted.run_id}/files/tailored-resume.pdf`, {
+    headers: TEST_AUTH_HEADERS,
+  });
   const fileRes = await handleGetFile(fileReq, {
     params: { id: accepted.run_id, filename: "tailored-resume.pdf" },
   });

@@ -12,7 +12,17 @@
 # Only ports 80 (ACME redirect) and 443 (HTTPS) are exposed to the internet.
 # ==============================================================================
 
+(security_headers) {
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+    }
+}
+
 discovery.{$DOMAIN} {
+    import security_headers
     reverse_proxy discovery-api:8001
     encode gzip zstd
 
@@ -21,6 +31,7 @@ discovery.{$DOMAIN} {
 }
 
 tailoring.{$DOMAIN} {
+    import security_headers
     reverse_proxy tailoring-api:8002
     encode gzip zstd
 
@@ -28,6 +39,7 @@ tailoring.{$DOMAIN} {
 }
 
 outreach.{$DOMAIN} {
+    import security_headers
     reverse_proxy outreach-api:8003
     encode gzip zstd
 
