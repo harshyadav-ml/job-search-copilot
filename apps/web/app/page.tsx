@@ -2,13 +2,22 @@
 
 import React, { useState } from "react";
 import Link from "next/link";
-import { Loader2 } from "lucide-react";
+import { ArrowRight, CheckCircle2, AlertCircle } from "lucide-react";
 import { Footer } from "@/components/Footer";
 import { HumanizedEmailsSection } from "@/components/HumanizedEmailsSection";
 import { usePipeline } from "@/context/PipelineContext";
 
 export default function LandingPage() {
-  const { isSearching, searchStatus, sourceStatus, startSearch } = usePipeline();
+  const {
+    isSearching,
+    searchPhase,
+    lastSearchFoundCount,
+    activeSearchJobIds,
+    searchStatus,
+    sourceStatus,
+    startSearch,
+    resetSearchFeedback,
+  } = usePipeline();
   const [query, setQuery] = useState("find machine learning intern roles in bangalore");
   const [sources, setSources] = useState<Record<string, boolean>>({
     remoteok: true,
@@ -17,6 +26,7 @@ export default function LandingPage() {
   });
 
   const toggleSource = (src: string) => {
+    resetSearchFeedback();
     setSources((prev) => ({ ...prev, [src]: !prev[src] }));
   };
 
@@ -28,15 +38,64 @@ export default function LandingPage() {
     await startSearch(query, activeSources, 20);
   };
 
+  const liveFoundCount = lastSearchFoundCount > 0 ? lastSearchFoundCount : activeSearchJobIds.length;
+
   return (
     <div className="bg-white min-h-screen text-gray-900 selection:bg-[#25D366]/20">
       {/* ── 1. Hero Section ────────────────────────────────────────── */}
       <section className="py-20 md:py-32 max-w-screen-xl mx-auto px-4 sm:px-6 flex flex-col items-center text-center">
         <div className="max-w-3xl flex flex-col items-center">
-          <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full border border-gray-200 text-xs font-medium text-gray-600 mb-8 bg-white shadow-xs">
-            <span>☀️</span>
-            <span>The Closer — Unattended Startup Job Discovery & Outreach</span>
-          </div>
+          {isSearching ? (
+            <Link
+              href="/shortlist"
+              className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full border border-emerald-200 text-xs font-medium text-emerald-900 mb-8 bg-emerald-50/90 hover:bg-emerald-100/80 transition-colors shadow-xs"
+            >
+              <span className="h-2 w-2 rounded-full bg-[#25D366] animate-pulse shrink-0" />
+              <span>
+                Scanning live feeds{liveFoundCount > 0 ? ` (${liveFoundCount} found so far)` : "…"}
+              </span>
+              <span className="inline-flex items-center gap-0.5 font-semibold text-emerald-700">
+                View live <ArrowRight className="h-3 w-3" />
+              </span>
+            </Link>
+          ) : searchPhase === "completed" ? (
+            <Link
+              href="/shortlist"
+              className={`inline-flex items-center gap-2 px-4 py-1.5 rounded-full border text-xs font-medium mb-8 transition-all shadow-xs ${
+                liveFoundCount > 0
+                  ? "border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100/80"
+                  : "border-amber-200 bg-amber-50 text-amber-900 hover:bg-amber-100/80"
+              }`}
+            >
+              <CheckCircle2
+                className={`h-3.5 w-3.5 shrink-0 ${
+                  liveFoundCount > 0 ? "text-[#25D366]" : "text-amber-600"
+                }`}
+              />
+              <span>
+                {liveFoundCount > 0
+                  ? `Search complete — ${liveFoundCount} live ${liveFoundCount === 1 ? "role" : "roles"} added to Discovered`
+                  : "Search complete — no matching roles returned for this query"}
+              </span>
+              <span
+                className={`inline-flex items-center gap-0.5 font-semibold ${
+                  liveFoundCount > 0 ? "text-emerald-700" : "text-amber-800"
+                }`}
+              >
+                Open Discovered <ArrowRight className="h-3 w-3" />
+              </span>
+            </Link>
+          ) : searchPhase === "failed" ? (
+            <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full border border-red-200 text-xs font-medium text-red-800 mb-8 bg-red-50 shadow-xs">
+              <AlertCircle className="h-3.5 w-3.5 text-red-600 shrink-0" />
+              <span>{searchStatus || "Search could not complete. Please try again."}</span>
+            </div>
+          ) : (
+            <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full border border-gray-200 text-xs font-medium text-gray-600 mb-8 bg-white shadow-xs">
+              <span>☀️</span>
+              <span>The Closer — Unattended Startup Job Discovery & Outreach</span>
+            </div>
+          )}
 
           <h1 className="font-serif tracking-tight text-gray-900 text-5xl sm:text-6xl md:text-7xl font-normal leading-[1.12] mb-6">
             Find high-growth startup jobs before they're even posted.
@@ -48,87 +107,101 @@ export default function LandingPage() {
 
           {/* Search Input & WhatsApp Green Main CTA */}
           <form onSubmit={handleSearch} className="w-full max-w-2xl flex flex-col items-center gap-4">
-            <div className="w-full flex flex-col sm:flex-row items-center gap-3 p-2 bg-white rounded-full border border-gray-200 shadow-xs focus-within:border-gray-400 transition-colors">
+            <div
+              className={`relative w-full overflow-hidden rounded-full border bg-white p-2 flex flex-col sm:flex-row items-center gap-3 transition-all duration-300 ${
+                isSearching
+                  ? "border-emerald-400/90 ring-4 ring-emerald-500/10 shadow-sm"
+                  : "border-gray-200 shadow-xs focus-within:border-gray-400"
+              }`}
+            >
               <input
                 id="search-query-input"
                 type="text"
                 className="w-full bg-transparent px-6 py-3 font-sans text-base text-gray-900 placeholder-gray-400 focus:outline-none rounded-full"
                 placeholder="e.g. find founding engineer or ML intern roles in bangalore"
                 value={query}
-                onChange={(e) => setQuery(e.target.value)}
+                onChange={(e) => {
+                  resetSearchFeedback();
+                  setQuery(e.target.value);
+                }}
                 disabled={isSearching}
               />
               <button
                 type="submit"
                 disabled={isSearching}
-                className="w-full sm:w-auto bg-[#25D366] text-white rounded-full px-8 py-3.5 font-medium flex items-center justify-center gap-2 hover:scale-[1.02] transition-transform cursor-pointer shrink-0 disabled:opacity-75"
+                className={`w-full sm:w-auto rounded-full px-8 py-3.5 font-medium flex items-center justify-center gap-2 transition-all cursor-pointer shrink-0 ${
+                  isSearching
+                    ? "bg-gray-900 text-white shadow-xs"
+                    : "bg-[#25D366] text-white hover:scale-[1.02]"
+                }`}
               >
                 {isSearching ? (
                   <>
-                    <Loader2 className="h-4 w-4 animate-spin text-white" />
-                    <span>Searching...</span>
+                    <span className="h-2 w-2 rounded-full bg-[#25D366] animate-ping shrink-0" />
+                    <span>Scanning Feeds…</span>
                   </>
                 ) : (
                   <span>Find me a startup job</span>
                 )}
               </button>
+              {isSearching && (
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute bottom-0 left-0 right-0 h-[2px] bg-gradient-to-r from-transparent via-[#25D366] to-transparent animate-pulse"
+                />
+              )}
             </div>
 
-            {/* Sources Pills */}
-            <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
-              <span className="text-xs font-sans text-gray-600 font-medium mr-1">Sources:</span>
+            {/* Sources Pills — transform live in place during/after search without extra bars below */}
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-1.5">
+              <span className="text-xs font-sans text-gray-500 font-medium mr-0.5">
+                {isSearching ? "Scanning:" : searchPhase === "completed" ? "Searched:" : "Sources:"}
+              </span>
               {(["remoteok", "wellfound", "naukri"] as const).map((src) => {
                 const active = sources[src];
+                const showLiveCounts = isSearching || searchPhase === "completed";
+                const live = showLiveCounts ? sourceStatus[src] : undefined;
+                const liveOk = live?.status === "ok";
+                const livePending = isSearching && active && !liveOk && live?.status !== "failed" && live?.status !== "degraded";
+
                 return (
                   <button
                     key={src}
                     type="button"
+                    disabled={isSearching}
                     onClick={() => toggleSource(src)}
-                    className={`inline-flex h-7 items-center gap-1.5 px-3 rounded-full text-xs font-sans font-medium border transition-colors cursor-pointer ${
-                      active
+                    className={`inline-flex h-7 items-center gap-1.5 px-3 rounded-full text-xs font-sans font-medium border transition-all ${
+                      isSearching ? "cursor-default" : "cursor-pointer"
+                    } ${
+                      liveOk
+                        ? "border-emerald-300 bg-emerald-50 text-emerald-800 shadow-2xs"
+                        : livePending
+                        ? "border-emerald-200 bg-white text-gray-900 shadow-2xs"
+                        : active
                         ? "border-gray-900 text-gray-900 bg-white"
-                        : "border-gray-200 text-gray-600 hover:border-gray-300"
+                        : "border-gray-200 text-gray-500 hover:border-gray-300"
                     }`}
                   >
+                    {livePending && (
+                      <span className="h-1.5 w-1.5 rounded-full bg-[#25D366] animate-pulse shrink-0" />
+                    )}
                     <span className="capitalize">{src}</span>
-                    <span>{active ? "☀️" : "⚪"}</span>
+                    {showLiveCounts && active && live ? (
+                      <span
+                        className={`text-[11px] font-sans font-semibold ${
+                          liveOk ? "text-emerald-700" : "text-gray-500"
+                        }`}
+                      >
+                        {liveOk ? `· ${live.count}` : live.status === "failed" || live.status === "degraded" ? "· 0" : ""}
+                      </span>
+                    ) : (
+                      <span>{active ? "☀️" : "⚪"}</span>
+                    )}
                   </button>
                 );
               })}
             </div>
           </form>
-
-          {isSearching ? (
-            <div className="mt-5 inline-flex flex-wrap items-center justify-center gap-2 rounded-full border border-gray-200/90 bg-gray-50/90 pl-3.5 pr-1.5 py-1.5 shadow-2xs">
-              <div className="flex items-center gap-2 text-xs font-sans text-gray-600">
-                <span className="h-2 w-2 rounded-full bg-[#25D366] animate-pulse shrink-0" />
-                {Object.entries(sourceStatus).map(([src, st]) => (
-                  <span key={src} className="inline-flex items-center gap-1 capitalize font-medium text-gray-700">
-                    {src}
-                    <span className="text-[11px] font-mono text-gray-500">
-                      {st.status === "ok" ? `(${st.count})` : st.status === "failed" || st.status === "degraded" ? "·" : "…"}
-                    </span>
-                  </span>
-                ))}
-              </div>
-              <Link
-                href="/shortlist"
-                className="px-3.5 py-1.5 rounded-full bg-gray-900 text-white text-xs font-sans font-medium hover:bg-gray-800 transition-colors"
-              >
-                View Discovered →
-              </Link>
-            </div>
-          ) : searchStatus && !searchStatus.includes("srch_") && !searchStatus.includes("src") ? (
-            <div className="mt-5 inline-flex flex-wrap items-center justify-center gap-2 rounded-full border border-gray-200/90 bg-white pl-4 pr-1.5 py-1.5 shadow-2xs">
-              <span className="text-xs font-sans text-gray-700">{searchStatus}</span>
-              <Link
-                href="/shortlist"
-                className="px-3.5 py-1.5 rounded-full bg-gray-900 text-white text-xs font-sans font-medium hover:bg-gray-800 transition-colors"
-              >
-                View Discovered →
-              </Link>
-            </div>
-          ) : null}
         </div>
       </section>
 

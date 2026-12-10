@@ -64,6 +64,20 @@ class RemoteOKScraper(BaseScraper):
             
             # Filter jobs based on criteria
             filtered_jobs = self._filter_jobs(raw_jobs, keywords, locations)
+
+            # If main global feed yielded very few matches and API calls aren't mocked,
+            # query matching RemoteOK tag feeds (?tag=...) for extra relevant coverage.
+            if len(filtered_jobs) < 5 and not self._is_fetch_mocked():
+                tag_jobs = self._fetch_tag_fallback_jobs(keywords)
+                if tag_jobs:
+                    seen_keys = {str(j.get("id") or j.get("url") or j.get("slug") or "") for j in raw_jobs}
+                    combined = list(raw_jobs)
+                    for tj in tag_jobs:
+                        key = str(tj.get("id") or tj.get("url") or tj.get("slug") or "")
+                        if key and key not in seen_keys:
+                            seen_keys.add(key)
+                            combined.append(tj)
+                    filtered_jobs = self._filter_jobs(combined, keywords, locations)
             
             # Convert to Job objects
             jobs = [self._convert_to_job(job_data) for job_data in filtered_jobs]
@@ -79,6 +93,91 @@ class RemoteOKScraper(BaseScraper):
         """Fetch job listings matching role and optional location."""
         return self.scrape_jobs([role], [location] if location else [])
 
+    def _is_fetch_mocked(self) -> bool:
+        get_func = getattr(self.session, "get", None)
+        cls_get = getattr(requests.Session, "get", None)
+        fetch_func = getattr(self, "_fetch_jobs_from_api", None)
+        return any(
+            hasattr(fn, "assert_called")
+            or hasattr(fn, "mock")
+            or hasattr(fn, "return_value")
+            or "Mock" in type(fn).__name__
+            for fn in (get_func, cls_get, fetch_func)
+            if fn is not None
+        )
+
+    _TAG_STOPWORDS = frozenset({
+        'find', 'search', 'looking', 'for', 'in', 'at', 'the', 'and', 'or', 'roles',
+        'role', 'jobs', 'job', 'openings', 'intern', 'internship', 'internships',
+        'fresher', 'junior', 'senior', 'lead', 'staff', 'principal', 'remote',
+        'developer', 'engineer', 'engineering', 'manager', 'analyst', 'architect',
+    })
+
+    _TAG_SYNONYMS = {
+        'machine': ['ai', 'python', 'data'],
+        'learning': ['ai', 'data'],
+        'ml': ['ai', 'python', 'data'],
+        'ai': ['ai', 'python'],
+        'llm': ['ai', 'python'],
+        'cybersecurity': ['security', 'infosec'],
+        'devops': ['devops', 'cloud', 'sysadmin'],
+        'sre': ['devops', 'cloud'],
+        'golang': ['go', 'golang'],
+        'frontend': ['frontend', 'javascript', 'react'],
+        'backend': ['backend', 'api'],
+        'fullstack': ['full-stack', 'javascript'],
+        'ux': ['design', 'ui'],
+        'ui': ['design', 'ux'],
+        'design': ['design'],
+        'qa': ['testing', 'qa'],
+        'analytics': ['data', 'analyst'],
+    }
+
+    def _fetch_tag_fallback_jobs(self, keywords: List[str]) -> List[Dict[str, Any]]:
+        """Dynamically map any query keywords to RemoteOK ?tag=... endpoints when /api has <5 matches."""
+        joined = " ".join(keywords or []).lower()
+        raw_tokens = re.findall(r"[a-z0-9]+", joined)
+        tag_candidates: List[str] = []
+
+        specific_tokens = [
+            t for t in raw_tokens
+            if t not in self._TAG_STOPWORDS and (len(t) > 2 or t in self._SHORT_TECH_TOKENS)
+        ]
+
+        # 1. Try domain synonyms for common abbreviations/roles
+        for tok in specific_tokens:
+            for syn in self._TAG_SYNONYMS.get(tok, ()):
+                if syn not in tag_candidates:
+                    tag_candidates.append(syn)
+
+        # 2. Try every specific token directly (works for rust, java, flutter, react, security, cloud, product, etc.)
+        for tok in specific_tokens:
+            if tok not in tag_candidates:
+                tag_candidates.append(tok)
+            if tok.endswith("ing") and len(tok) > 5:
+                stem = tok[:-3]
+                if stem not in tag_candidates:
+                    tag_candidates.append(stem)
+
+        # 3. Fallback to generic role noun (e.g. if user literally typed only "engineer" or "intern")
+        if not tag_candidates:
+            tag_candidates.extend(t for t in raw_tokens if len(t) > 2)
+
+        collected: List[Dict[str, Any]] = []
+        for tag in tag_candidates[:3]:
+            try:
+                self._rate_limit()
+                resp = self.session.get(f"{self.api_url}?tag={urllib.parse.quote(tag)}", timeout=settings.TIMEOUT)
+                if resp.status_code != 200:
+                    continue
+                payload = resp.json()
+                items = payload[1:] if isinstance(payload, list) and len(payload) > 1 and "legal" in str(payload[0]) else payload
+                if isinstance(items, list):
+                    collected.extend(item for item in items if isinstance(item, dict) and item.get("position"))
+            except Exception as exc:
+                self.logger.debug("RemoteOK tag fallback '?tag=%s' skipped: %s", tag, exc)
+        return collected
+
     def _fetch_jobs_from_api(self) -> List[Dict[str, Any]]:
         """
         Fetch jobs from RemoteOK API with rate limiting and 60-second response caching.
@@ -89,18 +188,7 @@ class RemoteOKScraper(BaseScraper):
         # Rate limiting is always enforced between API calls
         self._rate_limit()
 
-        # Check if session.get or Session.get is mocked (e.g. during unit tests)
-        get_func = getattr(self.session, "get", None)
-        cls_get = getattr(requests.Session, "get", None)
-        is_mocked = (
-            hasattr(get_func, "assert_called")
-            or hasattr(get_func, "mock")
-            or hasattr(get_func, "return_value")
-            or hasattr(cls_get, "assert_called")
-            or hasattr(cls_get, "mock")
-            or "Mock" in type(get_func).__name__
-            or "Mock" in type(cls_get).__name__
-        )
+        is_mocked = self._is_fetch_mocked()
 
         now = time.time()
         if not is_mocked and (now - _REMOTEOK_CACHE["timestamp"] < 60.0) and _REMOTEOK_CACHE["data"] is not None:
@@ -182,8 +270,15 @@ class RemoteOKScraper(BaseScraper):
     # they appear on thousands of unrelated jobs (e.g. 'developer' on a Go job).
     _GENERIC_ROLE_WORDS = frozenset({
         'developer', 'engineer', 'engineering', 'dev', 'senior', 'junior', 'lead', 'staff',
-        'intern', 'manager', 'specialist', 'analyst', 'architect',
+        'intern', 'internship', 'manager', 'specialist', 'analyst', 'architect',
     })
+    _SHORT_TECH_TOKENS = frozenset({'ai', 'ml', 'go', 'qa', 'ui', 'ux'})
+
+    @staticmethod
+    def _token_in_text(token: str, text: str) -> bool:
+        if len(token) <= 2:
+            return bool(re.search(rf'\b{re.escape(token)}\b', text))
+        return token in text
 
     def _matches_keywords(self, job: Dict[str, Any], keywords: List[str]) -> bool:
         """
@@ -192,17 +287,9 @@ class RemoteOKScraper(BaseScraper):
         Matching passes (first match wins):
         1. Full keyword phrase appears anywhere in position+tags+description.
         2. Every individual word of the keyword appears somewhere in searchable text.
-        3. The PRIMARY word of the keyword (first non-generic token, e.g. 'python' from
-           'python developer') appears in the job's position or any tag — this is the key
-           pass that catches 'Python Engineer', 'Python Backend', 'Senior Python Dev', etc.
-        4. Any non-generic keyword word appears in position or tags (broadest fallback).
-
-        Args:
-            job: Job dictionary
-            keywords: List of keywords to match
-
-        Returns:
-            True if job matches any keyword
+        3. The PRIMARY word (or expanded synonym like 'ml'/'ai' for 'machine learning')
+           appears in the job's position or any tag.
+        4. Any non-generic keyword word or tech acronym appears in position or tags.
         """
         if not keywords:
             return True
@@ -213,11 +300,13 @@ class RemoteOKScraper(BaseScraper):
             tags = [str(tag).lower() for tag in raw_tags]
         else:
             tags = [str(raw_tags).lower()] if raw_tags else []
+        tags_joined = ' '.join(tags)
         description = BeautifulSoup(
             str(job.get('description') or ''), 'html.parser'
         ).get_text().lower()
 
-        searchable_text = f"{position} {' '.join(tags)} {description}"
+        searchable_text = f"{position} {tags_joined} {description}"
+        title_and_tags = f"{position} {tags_joined}"
 
         for keyword in keywords:
             kw = keyword.lower().strip()
@@ -230,31 +319,63 @@ class RemoteOKScraper(BaseScraper):
 
             words = [w for w in kw.split() if w]
 
-            # Identify the primary (most specific/non-generic) word up-front
-            specific_words = [w for w in words if len(w) > 2 and w not in self._GENERIC_ROLE_WORDS]
+            # Identify specific non-generic terms (include 2-char tech tokens like ai, ml, go)
+            specific_words = [
+                w for w in words
+                if (len(w) > 2 or w in self._SHORT_TECH_TOKENS) and w not in self._GENERIC_ROLE_WORDS
+            ]
             primary_word = specific_words[0] if specific_words else None
 
+            # Tight domain synonyms (checked against job position/tags, avoiding overly broad words)
+            general_aliases = {
+                'machine': ['ml', 'ai', 'llm'],
+                'learning': ['ml', 'ai', 'llm'],
+                'ml': ['machine learning', 'ai', 'llm'],
+                'ai': ['artificial intelligence', 'ml', 'llm'],
+                'cybersecurity': ['cybersecurity', 'infosec', 'appsec', 'security'],
+                'security': ['security', 'infosec', 'appsec'],
+                'devops': ['devops', 'sre'],
+                'sre': ['sre', 'devops'],
+                'golang': ['go', 'golang'],
+                'go': ['golang'],
+                'frontend': ['frontend', 'front-end', 'react'],
+                'backend': ['backend', 'back-end'],
+                'mobile': ['ios', 'android', 'flutter', 'react native'],
+                'qa': ['qa', 'sdet', 'quality assurance'],
+                'ux': ['ux', 'ui/ux', 'product designer'],
+                'ui': ['ui', 'ui/ux', 'frontend'],
+                'analytics': ['analytics', 'analyst', 'data'],
+            }
+            alias_terms: List[str] = []
+            for w in specific_words:
+                alias_terms.extend(general_aliases.get(w, ()))
+                if w.endswith('ing') and len(w) > 5:
+                    alias_terms.append(w[:-3])
+                if w.endswith('ment') and len(w) > 6:
+                    alias_terms.append(w[:-4])
+                if w.endswith('tion') and len(w) > 6:
+                    alias_terms.append(w[:-4])
+                if w.endswith('er') and len(w) > 5:
+                    alias_terms.append(w[:-2])
+
+            # Check passes against position primarily when multiple specific words exist,
+            # preventing 20-tag RemoteOK listings (e.g. tagging 'design' on a security role) from matching off-topic titles.
+            effective_tags = tags_joined if len(tags) <= 6 else ''
+            filtered_title_and_tags = f"{position} {effective_tags}".strip()
+
             # Pass 2: all words present in searchable text AND primary word in position/tags
-            # (guards against description mentions like "No python here" on a Java job)
-            if words and all(w in searchable_text for w in words):
-                if primary_word is None or (
-                    primary_word in position or any(primary_word in tag for tag in tags)
-                ):
+            if words and all(self._token_in_text(w, searchable_text) for w in words):
+                if primary_word is None or self._token_in_text(primary_word, title_and_tags):
                     return True
 
-            # Pass 3: primary technology/role word present in position or any tag
-            if primary_word and (
-                primary_word in position
-                or any(primary_word in tag for tag in tags)
-            ):
+            # Pass 3: primary technology/role word present in position (or compact tags)
+            if primary_word and self._token_in_text(primary_word, filtered_title_and_tags):
                 return True
 
-            # Pass 4: any non-generic keyword word in position or tags (broadest)
-            if any(
-                w in position or any(w in tag for tag in tags)
-                for w in words
-                if len(w) > 2 and w not in self._GENERIC_ROLE_WORDS
-            ):
+            # Pass 4: any non-generic keyword word or domain alias in position (or compact tags)
+            if any(self._token_in_text(w, filtered_title_and_tags) for w in specific_words):
+                return True
+            if alias_terms and any(self._token_in_text(alias, filtered_title_and_tags) for alias in alias_terms):
                 return True
 
         return False

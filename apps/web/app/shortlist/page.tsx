@@ -27,10 +27,44 @@ interface JobRow {
   explanation?: string;
 }
 
+function formatSourceName(source?: string | null): string {
+  const s = (source || "").trim().toLowerCase();
+  if (s === "remoteok") return "RemoteOK";
+  if (s === "wellfound") return "Wellfound";
+  if (s === "naukri") return "Naukri";
+  return s ? s.charAt(0).toUpperCase() + s.slice(1) : "Startup Feed";
+}
+
+function getRowStageBadge(state?: string): { label: string; className: string } | null {
+  switch (state) {
+    case "skipped":
+      return { label: "Previously skipped", className: "bg-gray-100 text-gray-600 border-gray-200" };
+    case "tailoring":
+      return { label: "Tailoring", className: "bg-amber-50 text-amber-700 border-amber-200" };
+    case "tailored":
+      return { label: "Tailored", className: "bg-emerald-50 text-emerald-700 border-emerald-200" };
+    case "review_complete":
+      return { label: "Ready for Outreach", className: "bg-emerald-50 text-emerald-700 border-emerald-200" };
+    case "composed":
+      return { label: "Draft Ready", className: "bg-emerald-50 text-emerald-700 border-emerald-200" };
+    case "drafted":
+    case "approved":
+      return { label: "Draft Saved", className: "bg-emerald-50 text-emerald-700 border-emerald-200" };
+    case "sent":
+    case "replied":
+      return { label: "Sent", className: "bg-emerald-100/80 text-emerald-800 border-emerald-300" };
+    case "tailor_failed":
+      return { label: "Retry Tailoring", className: "bg-red-50 text-red-700 border-red-200" };
+    default:
+      return null;
+  }
+}
+
 export default function ShortlistPage() {
   const router = useRouter();
   const {
     isSearching,
+    searchPhase,
     searchStatus,
     progressText,
     activeSearchId,
@@ -598,12 +632,35 @@ export default function ShortlistPage() {
         </div>
       )}
 
-      {actionStatus && (
-        <div className="p-3.5 rounded-lg bg-primary/10 border border-primary/30 text-xs font-mono text-primary flex items-center gap-2">
-          <CheckCircle2 className="h-4 w-4 shrink-0" />
-          <span>{actionStatus}</span>
-        </div>
-      )}
+      {actionStatus && (() => {
+        const isErr = /could not|error|failed|illegal|blocked/i.test(actionStatus);
+        return (
+          <div
+            className={`p-3.5 rounded-xl border text-xs font-sans font-medium flex items-center justify-between gap-3 ${
+              isErr
+                ? "bg-red-50 border-red-200 text-red-700"
+                : "bg-emerald-50 border-emerald-200 text-emerald-800"
+            }`}
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              {isErr ? (
+                <AlertCircle className="h-4 w-4 shrink-0 text-red-600" />
+              ) : (
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+              )}
+              <span>{actionStatus}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActionStatus(null)}
+              className="opacity-70 hover:opacity-100 cursor-pointer shrink-0"
+              aria-label="Dismiss status"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        );
+      })()}
 
       {/* View Mode Filter Bar: separates Live Search Results from Past History */}
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -660,15 +717,23 @@ export default function ShortlistPage() {
                 {progressText || searchStatus || "Fetching live roles..."}
               </span>
             </div>
+          ) : viewMode === "live" && searchPhase === "completed" ? (
+            <div className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1 text-xs font-sans font-medium text-emerald-800">
+              <CheckCircle2 className="h-3.5 w-3.5 text-[#25D366] shrink-0" />
+              <span>
+                Search complete
+                {effectiveSearchQuery ? ` · “${effectiveSearchQuery}”` : ""}
+              </span>
+            </div>
           ) : viewMode === "live" && effectiveSearchQuery ? (
-            <div className="text-xs text-muted-foreground font-mono truncate max-w-md">
-              Query: <span className="text-foreground font-semibold">&quot;{effectiveSearchQuery}&quot;</span>
+            <div className="text-xs text-muted-foreground font-sans truncate max-w-md">
+              Results for <span className="text-foreground font-medium">&ldquo;{effectiveSearchQuery}&rdquo;</span>
             </div>
           ) : null}
         </div>
       </div>
 
-      <Card className="border-border/60 bg-card/60 backdrop-blur overflow-hidden">
+      <Card className="border-gray-200/80 bg-white rounded-2xl shadow-xs overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-left text-sm border-collapse">
             <thead>
@@ -725,12 +790,13 @@ export default function ShortlistPage() {
                 displayedJobs.map((job) => {
                   const isSelected = selectedIds.has(job.job_id);
                   const score = hasResume ? job.match_score : null;
+                  const stageBadge = getRowStageBadge(job.state);
 
                   return (
                     <tr
                       key={job.job_id}
-                      className={`hover:bg-secondary/20 transition-colors ${
-                        isSelected ? "bg-primary/5" : ""
+                      className={`hover:bg-gray-50/70 transition-colors ${
+                        isSelected ? "bg-emerald-50/40" : ""
                       }`}
                     >
                       <td className="p-4 text-center">
@@ -750,20 +816,29 @@ export default function ShortlistPage() {
                         <button
                           type="button"
                           onClick={() => toggleSelect(job.job_id)}
-                          className="text-left font-semibold text-base text-gray-900 hover:text-primary transition-colors block cursor-pointer"
+                          className="text-left font-semibold text-[15px] text-gray-900 hover:text-primary transition-colors block cursor-pointer"
                         >
                           {job.title}
                         </button>
-                        <div className="text-xs text-muted-foreground">{job.company}</div>
+                        <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+                          <span>{job.company}</span>
+                          {stageBadge && (
+                            <span
+                              className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-medium border ${stageBadge.className}`}
+                            >
+                              {stageBadge.label}
+                            </span>
+                          )}
+                        </div>
                       </td>
 
                       <td className="p-4">
-                        <Badge variant="outline" className="capitalize text-xs font-mono">
-                          {job.source}
+                        <Badge variant="outline" className="text-xs font-sans font-medium rounded-full px-2.5 py-0.5 bg-gray-50/70">
+                          {formatSourceName(job.source)}
                         </Badge>
                       </td>
 
-                      <td className="p-4 text-xs font-mono text-muted-foreground">
+                      <td className="p-4 text-xs font-sans text-gray-500 min-w-[115px] leading-snug">
                         {job.posted_date || "Recent"}
                       </td>
 
@@ -776,18 +851,18 @@ export default function ShortlistPage() {
                               setResumeError(null);
                               setShowResumeModal(true);
                             }}
-                            className="inline-flex items-center px-2.5 py-1 rounded-md text-xs font-mono text-gray-500 bg-gray-100 hover:bg-gray-200 border border-gray-200 cursor-pointer whitespace-nowrap"
+                            className="inline-flex items-center px-2.5 py-1 rounded-full text-xs font-sans font-medium text-gray-600 bg-gray-100 hover:bg-gray-200 border border-gray-200 cursor-pointer whitespace-nowrap"
                           >
                             Add resume
                           </button>
                         ) : (
                           <span
                             title={job.explanation || ""}
-                            className={`inline-flex items-center px-2.5 py-1 rounded-md text-xs font-mono font-semibold ${
+                            className={`inline-flex items-center px-2.5 py-1 rounded-full text-xs font-sans font-semibold tabular-nums ${
                               score >= 75
-                                ? "bg-emerald-500/10 text-emerald-600 border border-emerald-500/20"
+                                ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
                                 : score >= 50
-                                ? "bg-amber-500/10 text-amber-600 border border-amber-500/20"
+                                ? "bg-amber-50 text-amber-700 border border-amber-200"
                                 : "bg-gray-100 text-gray-600 border border-gray-200"
                             }`}
                           >
@@ -799,20 +874,20 @@ export default function ShortlistPage() {
                       <td className="p-4 space-y-1">
                         <div className="flex flex-wrap gap-1">
                           {score === null || score === undefined ? (
-                            <span className="text-[11px] text-muted-foreground font-mono">
+                            <span className="text-[11px] text-gray-400 font-sans">
                               Awaiting resume
                             </span>
                           ) : job.top_matches && job.top_matches.length > 0 ? (
                             job.top_matches.map((m) => (
                               <span
                                 key={m}
-                                className="px-1.5 py-0.5 rounded text-[11px] bg-emerald-500/10 text-emerald-600 border border-emerald-500/20 font-medium"
+                                className="px-2 py-0.5 rounded-md text-[11px] bg-emerald-50 text-emerald-700 border border-emerald-200/80 font-medium"
                               >
                                 +{m}
                               </span>
                             ))
                           ) : (
-                            <span className="text-[11px] text-muted-foreground font-mono">No direct skill overlap</span>
+                            <span className="text-[11px] text-gray-400 font-sans">No direct skill overlap</span>
                           )}
                           {score !== null &&
                             score !== undefined &&
@@ -820,7 +895,7 @@ export default function ShortlistPage() {
                             job.top_gaps.map((g) => (
                               <span
                                 key={g}
-                                className="px-1.5 py-0.5 rounded text-[11px] bg-amber-500/10 text-amber-600 border border-amber-500/20 font-medium"
+                                className="px-2 py-0.5 rounded-md text-[11px] bg-amber-50 text-amber-700 border border-amber-200/80 font-medium"
                               >
                                 -{g}
                               </span>
@@ -839,7 +914,7 @@ export default function ShortlistPage() {
                             View Post <ArrowUpRight className="h-3.5 w-3.5" />
                           </a>
                         ) : (
-                          <span className="text-xs text-muted-foreground font-mono">—</span>
+                          <span className="text-xs text-gray-400 font-sans">—</span>
                         )}
                       </td>
                     </tr>

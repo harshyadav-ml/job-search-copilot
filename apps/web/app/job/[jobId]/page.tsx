@@ -86,6 +86,50 @@ function buildPersonalizationSuggestions(job: {
   return [roleAngle, topicAngle, conciseAngle];
 }
 
+function formatPipelineStateLabel(state?: string): string {
+  switch (state) {
+    case "discovered":
+      return "Discovered";
+    case "matched":
+      return "Matched";
+    case "shortlisted":
+      return "Shortlisted";
+    case "tailoring":
+      return "Tailoring";
+    case "tailored":
+      return "Ready for Review";
+    case "tailor_failed":
+      return "Tailor Failed";
+    case "review_complete":
+      return "Review Complete";
+    case "composed":
+      return "Draft Ready";
+    case "compose_blocked":
+      return "Draft Blocked";
+    case "approved":
+    case "drafted":
+      return "Drafted";
+    case "sent":
+      return "Sent";
+    case "replied":
+      return "Replied";
+    case "skipped":
+      return "Skipped";
+    case "opted_out":
+      return "Opted Out";
+    default:
+      return (state || "discovered").replace(/_/g, " ");
+  }
+}
+
+function formatSourceLabel(source?: string): string {
+  const s = (source || "").trim().toLowerCase();
+  if (s === "remoteok") return "RemoteOK";
+  if (s === "wellfound") return "Wellfound";
+  if (s === "naukri") return "Naukri";
+  return s ? s.charAt(0).toUpperCase() + s.slice(1) : "Listing";
+}
+
 function formatBulletFlag(flag?: string): { badge: string; detail: string } {
   const clean = (flag || "").trim();
   if (!clean) {
@@ -572,15 +616,13 @@ export default function JobWorkspacePage() {
           );
         } else {
           setDispatchStatus(
-            `Successfully ${
-              data.status === "dry_run"
-                ? "simulated send (dry run)"
-                : action === "draft"
-                ? "drafted to Gmail"
-                : action === "send"
-                ? "sent live"
-                : "skipped"
-            }! (Status: ${data.status})`
+            data.status === "dry_run"
+              ? "Simulated send completed safely (Dry Run) — no real email was sent."
+              : action === "draft"
+              ? "Saved to Gmail Drafts — review in Gmail or click Approve & Send anytime."
+              : action === "send"
+              ? "Sent live via Gmail."
+              : "Opportunity skipped and moved out of your active queue."
           );
           setState(
             data.status === "dry_run"
@@ -612,9 +654,20 @@ export default function JobWorkspacePage() {
         <div>
           <div className="flex flex-wrap items-center gap-3">
             <h1 className="text-2xl font-bold tracking-tight text-foreground">{job?.title || "Role Workspace"}</h1>
-            <Badge variant="outline" className="font-mono">{(state || "discovered").toUpperCase()}</Badge>
+            <Badge
+              variant="outline"
+              className={`font-sans font-medium rounded-full px-3 py-0.5 ${
+                state === "sent" || state === "drafted" || state === "approved"
+                  ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                  : state === "tailor_failed" || state === "compose_blocked"
+                  ? "bg-red-50 text-red-700 border-red-200"
+                  : "bg-gray-50 text-gray-700 border-gray-200"
+              }`}
+            >
+              {formatPipelineStateLabel(state)}
+            </Badge>
             {state === "tailoring" && (
-              <Badge variant="warning" className="gap-1 font-mono text-xs animate-pulse">
+              <Badge variant="warning" className="gap-1 font-sans text-xs animate-pulse">
                 <Loader2 className="h-3 w-3 animate-spin" /> Tailoring...
               </Badge>
             )}
@@ -678,37 +731,39 @@ export default function JobWorkspacePage() {
         </div>
       </div>
 
-      {dispatchStatus && (() => {
-        const isErr = /error|failed|blocked|incomplete/i.test(dispatchStatus);
-        return (
-          <div
-            className={`p-3.5 rounded-lg border text-xs font-mono flex items-center justify-between gap-2 ${
-              isErr
-                ? "bg-red-50 border-red-200 text-red-700"
-                : "bg-primary/10 border-primary/30 text-primary"
-            }`}
-          >
-            <div className="flex items-center gap-2">
-              {isErr ? (
-                <AlertTriangle className="h-4 w-4 shrink-0" />
-              ) : (
-                <CheckCircle2 className="h-4 w-4 shrink-0" />
-              )}
-              <span>{dispatchStatus}</span>
-            </div>
-            <button
-              onClick={() => setDispatchStatus(null)}
-              className="opacity-70 hover:opacity-100 text-xs cursor-pointer"
+      {dispatchStatus &&
+        activeTab !== "email" &&
+        (() => {
+          const isErr = /error|failed|blocked|incomplete/i.test(dispatchStatus);
+          return (
+            <div
+              className={`p-3.5 rounded-xl border text-xs font-sans font-medium flex items-center justify-between gap-2 ${
+                isErr
+                  ? "bg-red-50 border-red-200 text-red-700"
+                  : "bg-emerald-50 border-emerald-200 text-emerald-800"
+              }`}
             >
-              ✕
-            </button>
-          </div>
-        );
-      })()}
+              <div className="flex items-center gap-2">
+                {isErr ? (
+                  <AlertTriangle className="h-4 w-4 shrink-0 text-red-600" />
+                ) : (
+                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+                )}
+                <span>{dispatchStatus}</span>
+              </div>
+              <button
+                onClick={() => setDispatchStatus(null)}
+                className="opacity-70 hover:opacity-100 text-xs cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+          );
+        })()}
 
       {/* ── TAB 1: ROLE DESCRIPTION ────────────────────────────────── */}
       {activeTab === "description" && (
-        <Card className="border-border/60 bg-card/60 backdrop-blur">
+        <Card className="border-gray-200/80 bg-white rounded-2xl shadow-xs">
           <CardHeader>
             <CardTitle className="flex items-center justify-between text-lg">
               <span>Role Description &amp; Requirements</span>
@@ -722,10 +777,10 @@ export default function JobWorkspacePage() {
                   Original Listing <ExternalLink className="h-3.5 w-3.5" />
                 </a>
               ) : (
-                <span className="text-xs text-muted-foreground font-mono">No direct link</span>
+                <span className="text-xs text-muted-foreground font-sans">No direct link</span>
               )}
             </CardTitle>
-            <CardDescription>Canonical normalized listing from {job.source}. HTML stripped, IDs minted.</CardDescription>
+            <CardDescription>Job details collected from {formatSourceLabel(job.source)}.</CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="p-4 rounded-lg bg-secondary/30 border border-border/40 space-y-2 text-sm">
@@ -755,8 +810,8 @@ export default function JobWorkspacePage() {
             </div>
 
             <div className="space-y-2">
-              <div className="font-semibold text-sm text-foreground">Job Description:</div>
-              <div className="p-4 rounded-lg bg-secondary/20 border border-border/40 font-mono text-xs text-muted-foreground whitespace-pre-wrap leading-relaxed">
+              <div className="font-semibold text-sm text-foreground">Job Description</div>
+              <div className="p-4 rounded-xl bg-gray-50/70 border border-gray-200/70 font-sans text-sm text-gray-700 whitespace-pre-wrap leading-relaxed">
                 {job.description}
               </div>
             </div>
@@ -829,148 +884,183 @@ export default function JobWorkspacePage() {
                 </div>
               ) : (
                 bullets.map((bullet, index) => {
-                const flagInfo = bullet.riskFlag ? formatBulletFlag(bullet.riskFlag) : null;
-                const isAcked = acknowledgedFlags.has(bullet.bullet_id);
-                return (
-                <div key={bullet.bullet_id} className="p-4 rounded-xl border border-border/60 bg-secondary/20 space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="inline-flex items-center gap-1.5 text-xs font-sans font-semibold text-gray-800">
-                      <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-gray-900 px-1.5 text-[11px] font-mono text-white">
-                        {index + 1}
-                      </span>
-                      <span>Bullet {index + 1}</span>
-                    </span>
-                    <div className="flex items-center gap-2">
-                      {flagInfo && (
-                        <span
-                          title={bullet.riskFlag}
-                          className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
-                            isAcked
-                              ? "border-emerald-200 bg-emerald-50 text-emerald-800"
-                              : "border-amber-200 bg-amber-50 text-amber-900"
-                          }`}
-                        >
-                          {isAcked ? (
-                            <CheckCircle2 className="h-3 w-3 text-emerald-600 shrink-0" />
-                          ) : (
-                            <AlertTriangle className="h-3 w-3 text-amber-600 shrink-0" />
-                          )}
-                          <span>{isAcked ? "Verified" : flagInfo.badge}</span>
-                        </span>
-                      )}
-                      <Badge variant="outline" className="text-[11px] font-mono capitalize">
-                        {bullet.confidence || "medium"} confidence
-                      </Badge>
-                    </div>
-                  </div>
+                  const flagInfo = bullet.riskFlag ? formatBulletFlag(bullet.riskFlag) : null;
+                  const isAcked = acknowledgedFlags.has(bullet.bullet_id);
+                  const serial = String(index + 1).padStart(2, "0");
+                  const isReverted = bullet.action === "revert";
+                  const isEdited = bullet.action === "edit";
+                  const isAccepted = bullet.action === "accept";
 
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-sm">
-                    <div className="min-w-0 p-3 rounded-lg bg-secondary/40 border border-border/40">
-                      <div className="text-xs font-semibold text-muted-foreground mb-1">ORIGINAL:</div>
-                      <div className="text-foreground/90 break-words [overflow-wrap:anywhere]">{bullet.original}</div>
-                    </div>
-                    <div className="min-w-0 p-3 rounded-lg bg-primary/5 border border-primary/20">
-                      <div className="text-xs font-semibold text-primary mb-1">
-                        {bullet.action === "revert"
-                          ? "USING ORIGINAL:"
-                          : bullet.action === "edit"
-                          ? "EDITED BULLET:"
-                          : "TAILORED REWRITE:"}
+                  return (
+                    <div
+                      key={bullet.bullet_id}
+                      className="rounded-2xl border border-gray-200/90 bg-white shadow-2xs overflow-hidden transition-all"
+                    >
+                      {/* Clean Card Header with Serial Number Only */}
+                      <div className="px-5 py-3 border-b border-gray-100 bg-gray-50/70 flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2.5">
+                          <span className="inline-flex h-6 min-w-7 items-center justify-center rounded-full bg-gray-900 px-2 text-xs font-sans font-semibold tabular-nums text-white">
+                            {serial}
+                          </span>
+                          <span className="text-xs font-medium text-gray-600">
+                            {isReverted
+                              ? "Keeping original wording"
+                              : isEdited
+                              ? "Custom edited rewrite"
+                              : isAccepted
+                              ? "Approved tailored rewrite"
+                              : "Suggested resume rewrite"}
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          {flagInfo && (
+                            <span
+                              title={bullet.riskFlag}
+                              className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${
+                                isAcked
+                                  ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                                  : "border-amber-200 bg-amber-50 text-amber-900"
+                              }`}
+                            >
+                              {isAcked ? (
+                                <CheckCircle2 className="h-3 w-3 text-emerald-600 shrink-0" />
+                              ) : (
+                                <AlertTriangle className="h-3 w-3 text-amber-600 shrink-0" />
+                              )}
+                              <span>{isAcked ? "Verified" : flagInfo.badge}</span>
+                            </span>
+                          )}
+                          <span className="inline-flex items-center rounded-full border border-gray-200 bg-white px-2.5 py-0.5 text-[11px] font-sans font-medium text-gray-600 capitalize">
+                            {bullet.confidence || "medium"} confidence
+                          </span>
+                        </div>
                       </div>
-                      {editingBulletId === bullet.bullet_id ? (
-                        <div className="space-y-2">
-                          <Textarea
-                            rows={3}
-                            value={editingText}
-                            onChange={(e) => setEditingText(e.target.value)}
-                            className="text-sm"
-                          />
-                          <div className="flex items-center gap-2">
-                            <Button
-                              size="sm"
-                              className="h-7 text-xs"
-                              onClick={() => {
-                                handleDecision(bullet.bullet_id, "edit", editingText.trim() || bullet.tailored);
-                                setEditingBulletId(null);
-                              }}
-                            >
-                              Save Edit
-                            </Button>
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              className="h-7 text-xs"
-                              onClick={() => setEditingBulletId(null)}
-                            >
-                              Cancel
-                            </Button>
+
+                      {/* Side-by-Side Comparison Layout */}
+                      <div className="p-5 grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_20px_minmax(0,1fr)] items-stretch gap-3 text-sm">
+                        <div className="min-w-0 p-4 rounded-xl bg-gray-50/80 border border-gray-200/80 flex flex-col gap-1.5">
+                          <div className="text-[11px] font-semibold uppercase tracking-wider text-gray-500">
+                            Original
+                          </div>
+                          <div className="text-gray-700 leading-relaxed break-words [overflow-wrap:anywhere]">
+                            {bullet.original}
                           </div>
                         </div>
-                      ) : (
-                        <div className="text-foreground break-words [overflow-wrap:anywhere]">
-                          {bullet.action === "revert"
-                            ? bullet.original
-                            : bullet.final_text || bullet.tailored}
+
+                        <div className="hidden md:flex items-center justify-center text-gray-300">
+                          <ArrowRight className="h-4 w-4" />
+                        </div>
+
+                        <div
+                          className={`min-w-0 p-4 rounded-xl border flex flex-col gap-1.5 transition-colors ${
+                            isReverted
+                              ? "bg-gray-50/70 border-gray-200"
+                              : "bg-emerald-50/45 border-emerald-200/90"
+                          }`}
+                        >
+                          <div
+                            className={`text-[11px] font-semibold uppercase tracking-wider ${
+                              isReverted ? "text-gray-600" : "text-emerald-700"
+                            }`}
+                          >
+                            {isReverted ? "Using Original" : isEdited ? "Edited" : "Tailored"}
+                          </div>
+                          {editingBulletId === bullet.bullet_id ? (
+                            <div className="space-y-2.5 pt-0.5">
+                              <Textarea
+                                rows={3}
+                                value={editingText}
+                                onChange={(e) => setEditingText(e.target.value)}
+                                className="text-sm bg-white"
+                              />
+                              <div className="flex items-center gap-2">
+                                <Button
+                                  size="sm"
+                                  className="h-7 text-xs rounded-full px-3.5"
+                                  onClick={() => {
+                                    handleDecision(bullet.bullet_id, "edit", editingText.trim() || bullet.tailored);
+                                    setEditingBulletId(null);
+                                  }}
+                                >
+                                  Save Edit
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  className="h-7 text-xs rounded-full"
+                                  onClick={() => setEditingBulletId(null)}
+                                >
+                                  Cancel
+                                </Button>
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="text-gray-900 leading-relaxed break-words [overflow-wrap:anywhere]">
+                              {isReverted ? bullet.original : bullet.final_text || bullet.tailored}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {flagInfo && (
+                        <div className="px-5 pb-3">
+                          <div
+                            className={`px-3.5 py-2.5 rounded-xl border flex flex-wrap items-center justify-between gap-2 text-xs transition-colors ${
+                              isAcked
+                                ? "bg-emerald-50/70 border-emerald-200 text-emerald-900"
+                                : "bg-amber-50/85 border-amber-200/90 text-amber-950"
+                            }`}
+                          >
+                            <span className="font-medium leading-snug">{flagInfo.detail}</span>
+                            <label className="flex items-center gap-2 cursor-pointer font-semibold shrink-0 select-none">
+                              <input
+                                type="checkbox"
+                                checked={isAcked}
+                                onChange={() => toggleAcknowledge(bullet.bullet_id)}
+                                className="h-3.5 w-3.5 rounded border-gray-300 accent-emerald-600 focus:ring-0 cursor-pointer"
+                              />
+                              <span>Confirm accurate</span>
+                            </label>
+                          </div>
                         </div>
                       )}
-                    </div>
-                  </div>
 
-                  {flagInfo && (
-                    <div
-                      className={`px-3 py-2 rounded-lg border flex flex-wrap items-center justify-between gap-2 text-xs transition-colors ${
-                        isAcked
-                          ? "bg-emerald-50/70 border-emerald-200 text-emerald-900"
-                          : "bg-amber-50/85 border-amber-200/90 text-amber-950"
-                      }`}
-                    >
-                      <span className="font-medium leading-snug">{flagInfo.detail}</span>
-                      <label className="flex items-center gap-2 cursor-pointer font-semibold shrink-0 select-none">
-                        <input
-                          type="checkbox"
-                          checked={isAcked}
-                          onChange={() => toggleAcknowledge(bullet.bullet_id)}
-                          className="h-3.5 w-3.5 rounded border-gray-300 accent-emerald-600 focus:ring-0 cursor-pointer"
-                        />
-                        <span>Confirm accurate</span>
-                      </label>
+                      {/* Bottom Toolbar */}
+                      <div className="px-5 py-3 border-t border-gray-100 bg-gray-50/40 flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <Button
+                            size="sm"
+                            variant={isAccepted ? "default" : "outline"}
+                            onClick={() => handleDecision(bullet.bullet_id, "accept")}
+                            className="text-xs h-7 rounded-full px-3.5"
+                          >
+                            {isAccepted ? "✓ Accepted" : "Accept"}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant={isReverted ? "secondary" : "outline"}
+                            onClick={() => handleDecision(bullet.bullet_id, "revert")}
+                            className="text-xs h-7 rounded-full px-3.5"
+                          >
+                            {isReverted ? "Reverted" : "Revert to Original"}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant={isEdited ? "secondary" : "outline"}
+                            onClick={() => {
+                              setEditingBulletId(bullet.bullet_id);
+                              setEditingText(bullet.final_text || bullet.tailored);
+                            }}
+                            className="text-xs h-7 rounded-full px-3.5"
+                          >
+                            Edit
+                          </Button>
+                        </div>
+                      </div>
                     </div>
-                  )}
-
-                  <div className="flex items-center justify-between pt-2 border-t border-border/40">
-                    <div className="flex items-center gap-2">
-                      <Button
-                        size="sm"
-                        variant={bullet.action === "accept" ? "default" : "outline"}
-                        onClick={() => handleDecision(bullet.bullet_id, "accept")}
-                        className="text-xs h-7"
-                      >
-                        Accept
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant={bullet.action === "revert" ? "secondary" : "outline"}
-                        onClick={() => handleDecision(bullet.bullet_id, "revert")}
-                        className="text-xs h-7"
-                      >
-                        Revert to Original
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant={bullet.action === "edit" ? "secondary" : "outline"}
-                        onClick={() => {
-                          setEditingBulletId(bullet.bullet_id);
-                          setEditingText(bullet.final_text || bullet.tailored);
-                        }}
-                        className="text-xs h-7"
-                      >
-                        Edit
-                      </Button>
-                    </div>
-                  </div>
-                </div>
-                );
-              }))}
+                  );
+                }))}
 
               <div className="flex items-center justify-between p-4 rounded-xl bg-card border border-border/80">
                 <div className="space-y-1">
@@ -1002,103 +1092,104 @@ export default function JobWorkspacePage() {
       {/* ── TAB 3: EMAIL OUTREACH ──────────────────────────────────── */}
       {activeTab === "email" && (
         <div className="space-y-6">
-          <Card className="border-border/60 bg-card/60 backdrop-blur">
-            <CardHeader>
+          <Card className="border-gray-200/90 bg-white rounded-2xl shadow-xs overflow-hidden">
+            <CardHeader className="border-b border-gray-100 bg-gray-50/60 pb-5">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <CardTitle className="text-lg">Ledger-Grounded Cold Outreach</CardTitle>
-                  <CardDescription>
-                    Only approved claims from the evidence ledger can be cited. Forbidden claims block send.
+                  <CardTitle className="text-lg text-gray-900">Founder Outreach</CardTitle>
+                  <CardDescription className="text-gray-600">
+                    Crafted strictly from your verified resume claims — review before sending.
                   </CardDescription>
                 </div>
                 <div className="flex items-center gap-2">
-                  <span className="text-[11px] font-mono text-muted-foreground bg-secondary/60 px-2.5 py-1 rounded-md border border-border/50">
-                    Remaining: <strong className="text-foreground">Daily {outreachLimits.dailyRemaining}</strong> / <strong className="text-foreground">Session {outreachLimits.sessionRemaining}</strong>
+                  <span className="text-xs font-sans text-gray-600 bg-white px-3 py-1 rounded-full border border-gray-200">
+                    Remaining: <strong className="text-gray-900">Daily {outreachLimits.dailyRemaining}</strong> / <strong className="text-gray-900">Session {outreachLimits.sessionRemaining}</strong>
                   </span>
                   <button
                     type="button"
                     onClick={() => setIsDryRun(!isDryRun)}
                     className="cursor-pointer"
                   >
-                    <Badge variant={isDryRun ? "warning" : "success"} className="font-mono text-xs gap-1">
-                      <Shield className="h-3 w-3" /> {isDryRun ? "DRY RUN ACTIVE" : "LIVE SEND ACTIVE"}
+                    <Badge variant={isDryRun ? "warning" : "success"} className="font-sans font-medium text-xs gap-1 rounded-full px-3 py-1">
+                      <Shield className="h-3 w-3" /> {isDryRun ? "Dry Run Active" : "Live Send Active"}
                     </Badge>
                   </button>
                 </div>
               </div>
             </CardHeader>
 
-            <CardContent className="space-y-6">
-              {/* Sender & Recipient inputs */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div className="space-y-2">
-                  <label className="text-xs font-semibold text-muted-foreground uppercase">Your Sender Name</label>
-                  <Input
-                    value={senderName}
-                    onChange={(e) => setSenderName(e.target.value)}
-                    placeholder="Your Full Name"
-                  />
+            <CardContent className="p-6 space-y-5">
+              {/* Structured Sender & Recipient Metadata Card */}
+              <div className="rounded-2xl border border-gray-200/80 bg-gray-50/55 p-4 sm:p-5 space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="space-y-1.5">
+                    <label className="text-[11px] font-semibold text-gray-500 uppercase tracking-wider">From Name</label>
+                    <Input
+                      value={senderName}
+                      onChange={(e) => setSenderName(e.target.value)}
+                      placeholder="Your Full Name"
+                      className="bg-white rounded-xl"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="text-[11px] font-semibold text-gray-500 uppercase tracking-wider">
+                      From Email <span className="text-destructive">*</span>
+                    </label>
+                    <Input
+                      value={senderEmail}
+                      onChange={(e) => setSenderEmail(e.target.value)}
+                      placeholder="you@gmail.com (must match OAuth/SMTP account)"
+                      className="bg-white rounded-xl"
+                    />
+                  </div>
                 </div>
-                <div className="space-y-2">
-                  <label className="text-xs font-semibold text-muted-foreground uppercase">
-                    Your Sender Email <span className="text-destructive">*</span>
-                  </label>
-                  <Input
-                    value={senderEmail}
-                    onChange={(e) => setSenderEmail(e.target.value)}
-                    placeholder="you@gmail.com (must match OAuth/SMTP account)"
-                  />
-                </div>
-              </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <div className="space-y-2">
-                  <label className="text-xs font-semibold text-muted-foreground uppercase">Recipient Email</label>
-                  <Input
-                    value={recipientEmail}
-                    onChange={(e) => setRecipientEmail(e.target.value)}
-                    placeholder="name@company.com"
-                  />
-                </div>
-                <div className="space-y-2">
-                  <label className="text-xs font-semibold text-muted-foreground uppercase">
-                    Contact Origin <span className="text-destructive">*</span>
-                  </label>
-                  <select
-                    value={recipientOrigin}
-                    onChange={(e) => setRecipientOrigin(e.target.value as any)}
-                    className="flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-sm focus:outline-none focus:ring-1 focus:ring-ring"
-                  >
-                    <option value="listing_text">listing_text (Found verbatim on job post)</option>
-                    <option value="user_provided">user_provided (Supplied by me directly)</option>
-                    <option value="user_research">user_research (Identified via research)</option>
-                  </select>
-                </div>
-              </div>
-
-              <div className="space-y-2">
-                <div className="flex items-center justify-between">
-                  <label className="text-xs font-semibold text-muted-foreground uppercase">Personalization Note</label>
-                  {personalizationNote && (
-                    <button
-                      type="button"
-                      onClick={() => setPersonalizationNote("")}
-                      className="text-[11px] text-muted-foreground hover:text-foreground cursor-pointer"
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="space-y-1.5">
+                    <label className="text-[11px] font-semibold text-gray-500 uppercase tracking-wider">To Email</label>
+                    <Input
+                      value={recipientEmail}
+                      onChange={(e) => setRecipientEmail(e.target.value)}
+                      placeholder="name@company.com"
+                      className="bg-white rounded-xl"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="text-[11px] font-semibold text-gray-500 uppercase tracking-wider">
+                      Contact Source <span className="text-destructive">*</span>
+                    </label>
+                    <select
+                      value={recipientOrigin}
+                      onChange={(e) => setRecipientOrigin(e.target.value as any)}
+                      className="flex h-9 w-full rounded-xl border border-input bg-white px-3 py-1 text-sm shadow-2xs focus:outline-none focus:ring-1 focus:ring-ring"
                     >
-                      Clear
-                    </button>
-                  )}
+                      <option value="listing_text">Found verbatim in job post</option>
+                      <option value="user_provided">Supplied directly by me</option>
+                      <option value="user_research">Identified via research</option>
+                    </select>
+                  </div>
                 </div>
-                <Input
-                  value={personalizationNote}
-                  onChange={(e) => setPersonalizationNote(e.target.value)}
-                  placeholder={`e.g. ${personalizationSuggestions[0]}`}
-                />
-                <div className="space-y-1.5 pt-1">
-                  <p className="text-[11px] text-muted-foreground">
-                    Role-based suggestions from this job description (click to apply, then keep or edit):
-                  </p>
-                  <div className="flex flex-wrap gap-1.5">
+
+                <div className="space-y-2 pt-1 border-t border-gray-200/70">
+                  <div className="flex items-center justify-between">
+                    <label className="text-[11px] font-semibold text-gray-500 uppercase tracking-wider">Personalization Hook</label>
+                    {personalizationNote && (
+                      <button
+                        type="button"
+                        onClick={() => setPersonalizationNote("")}
+                        className="text-[11px] text-gray-500 hover:text-gray-900 cursor-pointer"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                  <Input
+                    value={personalizationNote}
+                    onChange={(e) => setPersonalizationNote(e.target.value)}
+                    placeholder={`e.g. ${personalizationSuggestions[0]}`}
+                    className="bg-white rounded-xl"
+                  />
+                  <div className="flex flex-wrap gap-1.5 pt-0.5">
                     {personalizationSuggestions.map((suggestion, idx) => {
                       const isSelected = personalizationNote === suggestion;
                       return (
@@ -1106,10 +1197,10 @@ export default function JobWorkspacePage() {
                           key={idx}
                           type="button"
                           onClick={() => setPersonalizationNote(suggestion)}
-                          className={`text-left text-[11px] px-2.5 py-1 rounded-md border transition-colors cursor-pointer ${
+                          className={`text-left text-[11px] px-3 py-1 rounded-full border transition-colors cursor-pointer ${
                             isSelected
-                              ? "border-primary/60 bg-primary/10 text-foreground font-medium"
-                              : "border-border/60 bg-secondary/40 text-muted-foreground hover:text-foreground hover:bg-secondary/70"
+                              ? "border-emerald-300 bg-emerald-50 text-emerald-900 font-medium"
+                              : "border-gray-200 bg-white text-gray-600 hover:text-gray-900 hover:border-gray-300"
                           }`}
                         >
                           {suggestion}
@@ -1121,36 +1212,68 @@ export default function JobWorkspacePage() {
               </div>
 
               {!isComposed && (
-                <div className="p-4 rounded-xl bg-secondary/30 border border-border/50 flex items-center justify-between">
-                  <span className="text-xs text-muted-foreground">Ready to generate email draft grounded in verified resume claims.</span>
-                  <Button onClick={handleCompose} disabled={isComposing} className="gap-2 font-medium">
-                    {isComposing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Mail className="h-4 w-4" />}
-                    {isComposing ? "Composing..." : "Compose Draft"}
-                  </Button>
+                <div className="space-y-3">
+                  {dispatchStatus && (
+                    <div
+                      className={`p-3 rounded-xl border text-xs font-sans font-medium flex items-center justify-between gap-2 ${
+                        /error|failed|blocked|incomplete|skipped/i.test(dispatchStatus)
+                          ? "bg-red-50 border-red-200 text-red-700"
+                          : "bg-emerald-50 border-emerald-200 text-emerald-800"
+                      }`}
+                    >
+                      <span>{dispatchStatus}</span>
+                      <button
+                        type="button"
+                        onClick={() => setDispatchStatus(null)}
+                        className="opacity-70 hover:opacity-100 cursor-pointer"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                  )}
+                  <div className="p-5 rounded-2xl bg-gray-50/70 border border-gray-200/80 flex flex-wrap items-center justify-between gap-3">
+                    <span className="text-xs text-gray-600">Ready to compose an outreach draft grounded in your verified resume claims.</span>
+                    <Button onClick={handleCompose} disabled={isComposing} className="gap-2 font-medium rounded-full px-5">
+                      {isComposing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Mail className="h-4 w-4" />}
+                      {isComposing ? "Composing..." : "Compose Draft"}
+                    </Button>
+                  </div>
                 </div>
               )}
 
-              {/* Composed Email Editor */}
+              {/* Sleek Editorial Email Composer Window */}
               {isComposed && (
-                <div className="space-y-4 pt-4 border-t border-border/50">
-                  <div className="space-y-2">
-                    <label className="text-xs font-semibold text-muted-foreground uppercase">Subject Line</label>
-                    <Input value={emailSubject} onChange={(e) => setEmailSubject(e.target.value)} />
-                  </div>
-
-                  <div className="space-y-2">
-                    <label className="text-xs font-semibold text-muted-foreground uppercase">Email Body (Live Validator)</label>
-                    <Textarea
-                      rows={7}
-                      value={emailBody}
-                      onChange={(e) => setEmailBody(e.target.value)}
-                      className="font-mono text-sm leading-relaxed"
-                    />
+                <div className="space-y-4">
+                  <div className="rounded-2xl border border-gray-200 bg-white shadow-2xs overflow-hidden">
+                    <div className="px-4 py-2.5 border-b border-gray-100 bg-gray-50/50 flex items-center gap-3">
+                      <span className="text-xs font-medium text-gray-500 shrink-0">Subject</span>
+                      <input
+                        type="text"
+                        value={emailSubject}
+                        onChange={(e) => setEmailSubject(e.target.value)}
+                        className="w-full bg-transparent text-sm font-medium text-gray-900 focus:outline-none"
+                        placeholder="Email subject line"
+                      />
+                    </div>
+                    <div className="p-4 space-y-2">
+                      <textarea
+                        rows={8}
+                        value={emailBody}
+                        onChange={(e) => setEmailBody(e.target.value)}
+                        className="w-full resize-y bg-transparent font-sans text-sm text-gray-800 leading-relaxed focus:outline-none"
+                      />
+                      <div className="flex items-center justify-between pt-2 border-t border-gray-100 text-[11px] text-gray-500">
+                        <span>Grounded in verified resume bullets only</span>
+                        <span className="tabular-nums font-medium">
+                          {emailBody.trim() ? emailBody.trim().split(/\s+/).length : 0} / 150 words
+                        </span>
+                      </div>
+                    </div>
                   </div>
 
                   {/* Inline validator warnings */}
                   {forbiddenTermsFound.length > 0 && (
-                    <div className="p-3 rounded-lg bg-destructive/15 border border-destructive/40 text-xs text-destructive flex items-center gap-2">
+                    <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 flex items-center gap-2">
                       <XCircle className="h-4 w-4 shrink-0" />
                       <span>
                         Forbidden unapproved claims detected: <strong>{forbiddenTermsFound.join(", ")}</strong>. Sending is blocked until removed.
@@ -1158,51 +1281,66 @@ export default function JobWorkspacePage() {
                     </div>
                   )}
 
-                  {/* Validation checklist */}
-                  <div className="p-4 rounded-xl bg-secondary/30 border border-border/50 space-y-2 text-xs">
-                    <div className="font-semibold text-foreground mb-2">Automated Validation Checklist:</div>
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                      <span className="flex items-center gap-1.5 text-emerald-400">
-                        <CheckCircle2 className="h-3.5 w-3.5" /> Word Count (≤150)
+                  {/* Compact Automated Checks Bar */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 rounded-xl bg-gray-50/80 border border-gray-200/80 text-xs">
+                    <span className="font-semibold text-gray-700">Checks:</span>
+                    <div className="flex flex-wrap items-center gap-4">
+                      <span className="flex items-center gap-1.5 text-emerald-700 font-medium">
+                        <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" /> Word Count (≤150)
                       </span>
-                      <span className="flex items-center gap-1.5 text-emerald-400">
-                        <CheckCircle2 className="h-3.5 w-3.5" /> Single CTA
+                      <span className="flex items-center gap-1.5 text-emerald-700 font-medium">
+                        <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" /> Single CTA
                       </span>
-                      <span className="flex items-center gap-1.5 text-emerald-400">
-                        <CheckCircle2 className="h-3.5 w-3.5" /> Opt-Out Clear
+                      <span className="flex items-center gap-1.5 text-emerald-700 font-medium">
+                        <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" /> Opt-Out Clear
                       </span>
-                      <span className={forbiddenTermsFound.length === 0 ? "flex items-center gap-1.5 text-emerald-400" : "flex items-center gap-1.5 text-destructive"}>
-                        {forbiddenTermsFound.length === 0 ? <CheckCircle2 className="h-3.5 w-3.5" /> : <XCircle className="h-3.5 w-3.5" />} Ledger Grounded
+                      <span className={forbiddenTermsFound.length === 0 ? "flex items-center gap-1.5 text-emerald-700 font-medium" : "flex items-center gap-1.5 text-red-600 font-medium"}>
+                        {forbiddenTermsFound.length === 0 ? <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" /> : <XCircle className="h-3.5 w-3.5 text-red-600" />} Grounded Claims
                       </span>
                     </div>
                   </div>
 
+                  {/* Single Downside Status Line */}
                   {dispatchStatus && (() => {
                     const isErr = /error|failed|blocked|incomplete|skipped/i.test(dispatchStatus);
                     return (
                       <div
-                        className={`p-3 rounded-lg border text-xs font-mono ${
+                        className={`px-4 py-2.5 rounded-xl border text-xs font-sans font-medium flex items-center justify-between gap-2 ${
                           isErr
                             ? "bg-red-50 border-red-200 text-red-700"
-                            : "bg-primary/10 border-primary/30 text-primary"
+                            : "bg-emerald-50 border-emerald-200 text-emerald-800"
                         }`}
                       >
-                        {dispatchStatus}
+                        <div className="flex items-center gap-2">
+                          {isErr ? (
+                            <AlertTriangle className="h-4 w-4 shrink-0 text-red-600" />
+                          ) : (
+                            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
+                          )}
+                          <span>{dispatchStatus}</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setDispatchStatus(null)}
+                          className="opacity-70 hover:opacity-100 cursor-pointer"
+                        >
+                          ✕
+                        </button>
                       </div>
                     );
                   })()}
 
                   {/* Action Buttons */}
-                  <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-border/40">
-                    <div className="flex flex-wrap items-center gap-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <Button
                         variant="outline"
                         size="sm"
                         disabled={isDispatching !== null}
                         onClick={() => handleDispatch("skip")}
-                        className="text-xs"
+                        className="text-xs rounded-full"
                       >
-                        {isDispatching === "skip" ? "Skipping..." : "Skip Opportunity"}
+                        {isDispatching === "skip" ? "Skipping..." : "Skip"}
                       </Button>
 
                       <Button
@@ -1211,7 +1349,7 @@ export default function JobWorkspacePage() {
                         size="sm"
                         disabled={isComposing || state === "sent"}
                         onClick={handleCompose}
-                        className="gap-1.5 text-xs"
+                        className="gap-1.5 text-xs rounded-full"
                       >
                         <RefreshCw className={`h-3.5 w-3.5 ${isComposing ? "animate-spin" : ""}`} />
                         {isComposing ? "Regenerating..." : "Regenerate Email"}
@@ -1219,7 +1357,7 @@ export default function JobWorkspacePage() {
 
                       {/* Synced Live Send Toggle (matches top Navbar switch) */}
                       <label
-                        className={`flex items-center gap-2 cursor-pointer select-none border rounded-lg px-2.5 py-1.5 transition-colors ${
+                        className={`flex items-center gap-2 cursor-pointer select-none border rounded-full px-3 py-1.5 transition-colors ${
                           isDryRun
                             ? "border-amber-500/40 bg-amber-500/10 text-amber-700 hover:bg-amber-500/15"
                             : "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/15"
@@ -1231,18 +1369,18 @@ export default function JobWorkspacePage() {
                           onChange={(e) => setIsDryRun(!e.target.checked)}
                           className="h-3.5 w-3.5 rounded border-border accent-emerald-600 focus:ring-0 cursor-pointer"
                         />
-                        <span className="text-[11px] font-mono font-medium">
+                        <span className="text-xs font-sans font-medium">
                           {isDryRun ? "Live Send (Off — Dry Run)" : "Live Send (Active)"}
                         </span>
                       </label>
                     </div>
 
-                    <div className="flex items-center gap-3">
+                    <div className="flex items-center gap-2.5">
                       <Button
-                        variant="secondary"
+                        variant="outline"
                         disabled={!validationPassed || isDispatching !== null}
                         onClick={() => handleDispatch("draft")}
-                        className="gap-2 text-xs"
+                        className="gap-2 text-xs rounded-full px-4"
                       >
                         {isDispatching === "draft" ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1255,7 +1393,7 @@ export default function JobWorkspacePage() {
                         variant={isDryRun ? "secondary" : "default"}
                         disabled={!validationPassed || isDispatching !== null}
                         onClick={() => handleDispatch("send")}
-                        className="gap-2 text-xs font-semibold"
+                        className="gap-2 text-xs font-semibold rounded-full px-5"
                       >
                         {isDispatching === "send" ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />

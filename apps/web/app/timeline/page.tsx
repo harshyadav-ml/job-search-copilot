@@ -4,8 +4,6 @@ import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
   Search,
-  FileText,
-  Mail,
   ArrowUpRight,
   RefreshCw,
   Download,
@@ -13,13 +11,12 @@ import {
   ChevronDown,
   ChevronUp,
   Trash2,
-  Compass,
   CheckCircle2,
   AlertCircle,
-  AlertTriangle,
   Clock,
-  RotateCw,
-  FileCheck2,
+  FileText,
+  Mail,
+  Send,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -53,7 +50,7 @@ interface JobJourney {
 
 interface GroupedEntry {
   id: string;
-  category: "search" | "resume" | "email" | "cleanup";
+  category: "search" | "resume" | "composed" | "email" | "cleanup";
   label: string;
   detail: string;
   ts: string;
@@ -77,122 +74,6 @@ function formatRoleLabel(evt: TimelineEvent): string {
   if (title && company) return `${title} at ${company}`;
   if (title) return title;
   return "Role";
-}
-
-function getStageMeta(state: string): {
-  label: string;
-  step: number;
-  barColor: string;
-  pillClass: string;
-  isStalled?: boolean;
-  group: "in_progress_stage" | "review_stage" | "outreach_stage" | "attention_stage" | "removed";
-} {
-  switch (state) {
-    case "shortlisted":
-      return {
-        label: "In Queue",
-        step: 1,
-        barColor: "bg-slate-400",
-        pillClass: "bg-slate-100 text-slate-700 border-slate-200",
-        group: "in_progress_stage",
-      };
-    case "tailoring":
-      return {
-        label: "AI Tailoring",
-        step: 2,
-        barColor: "bg-amber-400",
-        pillClass: "bg-amber-50 text-amber-700 border-amber-200",
-        group: "in_progress_stage",
-      };
-    case "tailor_failed":
-      return {
-        label: "Tailor Paused",
-        step: 0,
-        barColor: "bg-rose-500",
-        pillClass: "bg-rose-50 text-rose-700 border-dashed border-rose-300",
-        isStalled: true,
-        group: "attention_stage",
-      };
-    case "tailored":
-      return {
-        label: "Resume Ready",
-        step: 3,
-        barColor: "bg-blue-500",
-        pillClass: "bg-blue-50 text-blue-700 border-blue-200",
-        group: "review_stage",
-      };
-    case "review_complete":
-      return {
-        label: "Email Unlocked",
-        step: 4,
-        barColor: "bg-indigo-500",
-        pillClass: "bg-indigo-50 text-indigo-700 border-indigo-200",
-        group: "review_stage",
-      };
-    case "composed":
-      return {
-        label: "Email Ready",
-        step: 4,
-        barColor: "bg-teal-500",
-        pillClass: "bg-teal-50 text-teal-700 border-teal-200",
-        group: "outreach_stage",
-      };
-    case "compose_blocked":
-      return {
-        label: "Email Blocked",
-        step: 0,
-        barColor: "bg-red-500",
-        pillClass: "bg-red-50 text-red-700 border-dashed border-red-300",
-        isStalled: true,
-        group: "attention_stage",
-      };
-    case "approved":
-    case "drafted":
-      return {
-        label: "Gmail Draft Saved",
-        step: 5,
-        barColor: "bg-emerald-500",
-        pillClass: "bg-emerald-50 text-emerald-700 border-emerald-200",
-        group: "outreach_stage",
-      };
-    case "sent":
-    case "replied":
-      return {
-        label: state === "replied" ? "Founder Replied" : "Email Sent",
-        step: 5,
-        barColor: "bg-emerald-600",
-        pillClass: "bg-emerald-100 text-emerald-800 border-emerald-300",
-        group: "outreach_stage",
-      };
-    case "skipped":
-      return {
-        label: "Removed",
-        step: 0,
-        barColor: "bg-gray-300",
-        pillClass: "bg-gray-100 text-gray-500 border-gray-200",
-        group: "removed",
-      };
-    default:
-      return {
-        label: state.replace(/_/g, " "),
-        step: 1,
-        barColor: "bg-slate-400",
-        pillClass: "bg-slate-100 text-slate-700 border-slate-200",
-        group: "in_progress_stage",
-      };
-  }
-}
-
-function formatRelativeTime(iso?: string | null): string {
-  if (!iso) return "—";
-  const ts = new Date(iso).getTime();
-  if (!Number.isFinite(ts)) return "—";
-  const diffMins = Math.floor((Date.now() - ts) / 60000);
-  if (diffMins < 1) return "Just now";
-  if (diffMins < 60) return `${diffMins}m ago`;
-  const diffHrs = Math.floor(diffMins / 60);
-  if (diffHrs < 24) return `${diffHrs}h ago`;
-  return new Date(iso).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
 function describeEvent(evt: TimelineEvent): {
@@ -255,8 +136,8 @@ function describeEvent(evt: TimelineEvent): {
   }
   if (t === "email.composed") {
     return {
-      category: "email",
-      label: `Drafted email for ${role}`,
+      category: "composed",
+      label: `Composed email for ${role}`,
       detail: p.recipient_email ? `To ${p.recipient_email}` : "Ready to approve",
     };
   }
@@ -271,7 +152,7 @@ function describeEvent(evt: TimelineEvent): {
     return { category: "cleanup", label: `Removed ${role}`, detail: "Cleared from queue" };
   }
   if (t === "email.validation_failed") {
-    return { category: "email", label: `Email paused for ${role}`, detail: "Needs quick verification" };
+    return { category: "composed", label: `Email paused for ${role}`, detail: "Needs quick verification" };
   }
   return { category: "resume", label: `Updated ${role}`, detail: "Status updated" };
 }
@@ -340,20 +221,16 @@ export default function TimelinePage() {
   const { isSearching, progressText, searchStatus } = usePipeline();
   const [events, setEvents] = useState<TimelineEvent[]>([]);
   const [journeys, setJourneys] = useState<JobJourney[]>([]);
-  const [viewMode, setViewMode] = useState<"roles" | "feed">("roles");
-  const [stageFilter, setStageFilter] = useState<string>("active");
-  const [feedFilter, setFeedFilter] = useState<"all" | GroupedEntry["category"]>("all");
+  const [feedFilter, setFeedFilter] = useState<"all" | "search" | "resume" | "composed" | "email" | "all_emails">("all");
   const [searchQuery, setSearchQuery] = useState("");
-  const [visibleLimit, setVisibleLimit] = useState(20);
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
   const [deletingId, setDeletingId] = useState<string | null>(null);
-  const [retryingId, setRetryingId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const liveRefreshRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const fetchTimeline = async () => {
     try {
-      const res = await fetch("/api/pipeline/timeline?limit=150");
+      const res = await fetch("/api/pipeline/timeline?limit=150", { cache: "no-store" });
       if (res.ok) {
         const data = await res.json();
         setEvents(data.events || []);
@@ -384,32 +261,39 @@ export default function TimelinePage() {
 
   const activeJourneys = journeys.filter((j) => j.state !== "skipped");
 
-  const pipelineCounts = {
-    all: activeJourneys.length,
-    in_progress_stage: activeJourneys.filter((j) => getStageMeta(j.state).group === "in_progress_stage").length,
-    review_stage: activeJourneys.filter((j) => getStageMeta(j.state).group === "review_stage").length,
-    outreach_stage: activeJourneys.filter((j) => getStageMeta(j.state).group === "outreach_stage").length,
-    attention_stage: activeJourneys.filter((j) => getStageMeta(j.state).group === "attention_stage").length,
-  };
-
-  const funnelTotal = Math.max(1, activeJourneys.length);
+  const searchesRunCount = events.filter((e) => e.type === "search.completed").length;
+  const resumesTailoredCount = Math.max(
+    activeJourneys.filter((j) =>
+      ["tailored", "review_complete", "composed", "compose_blocked", "approved", "drafted", "sent", "replied"].includes(
+        j.state
+      )
+    ).length,
+    new Set(events.filter((e) => e.type === "tailor.completed" && e.job_id).map((e) => e.job_id)).size
+  );
+  const emailsDraftedCount = Math.max(
+    activeJourneys.filter((j) => ["composed", "approved", "drafted", "sent", "replied"].includes(j.state)).length,
+    new Set(
+      events
+        .filter((e) => (e.type === "email.composed" || e.type === "email.drafted") && e.job_id)
+        .map((e) => e.job_id)
+    ).size
+  );
+  const emailsSentCount = Math.max(
+    activeJourneys.filter((j) => j.state === "sent" || j.state === "replied").length,
+    events.filter((e) => e.type === "email.sent").length
+  );
 
   const qLower = searchQuery.trim().toLowerCase();
-  const filteredRoles = journeys.filter((j) => {
-    const group = getStageMeta(j.state).group;
-    if (group === "removed") return false;
-    if (stageFilter !== "active" && stageFilter !== "all" && group !== stageFilter) return false;
-    if (!qLower) return true;
-    return `${cleanDisplayText(j.title)} ${cleanDisplayText(j.company)} ${j.location}`.toLowerCase().includes(qLower);
-  });
-
-  const shownRoles = filteredRoles.slice(0, visibleLimit);
 
   const dayBuckets = buildDayBuckets(events)
     .map((bucket) => ({
       ...bucket,
       entries: bucket.entries.filter((entry) => {
-        if (feedFilter !== "all" && entry.category !== feedFilter) return false;
+        if (feedFilter === "all_emails") {
+          if (entry.category !== "composed" && entry.category !== "email") return false;
+        } else if (feedFilter !== "all" && entry.category !== feedFilter) {
+          return false;
+        }
         if (!qLower) return true;
         const text = `${entry.label} ${entry.detail} ${entry.items.map(formatRoleLabel).join(" ")}`.toLowerCase();
         return text.includes(qLower);
@@ -424,40 +308,6 @@ export default function TimelinePage() {
       else next.add(id);
       return next;
     });
-  };
-
-  const handleDeleteJob = async (jobId: string) => {
-    setDeletingId(jobId);
-    try {
-      const res = await fetch(`/api/pipeline/jobs/${jobId}`, { method: "DELETE" });
-      if (res.ok) {
-        setJourneys((prev) => prev.filter((j) => j.job_id !== jobId));
-        setEvents((prev) => prev.filter((e) => e.job_id !== jobId));
-      }
-    } finally {
-      setDeletingId(null);
-    }
-  };
-
-  const handleRetryTailor = async (jobId: string) => {
-    setRetryingId(jobId);
-    try {
-      const res = await fetch(`/api/pipeline/jobs/${jobId}/tailor`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ profile_id: "prof_default" }),
-      });
-      if (res.ok) {
-        setJourneys((prev) =>
-          prev.map((j) =>
-            j.job_id === jobId ? { ...j, state: "tailoring", updated_at: new Date().toISOString() } : j
-          )
-        );
-        fetchTimeline();
-      }
-    } finally {
-      setRetryingId(null);
-    }
   };
 
   const handleDeleteEvents = async (groupId: string, eventIds: string[]) => {
@@ -478,15 +328,15 @@ export default function TimelinePage() {
   };
 
   return (
-    <div className="max-w-6xl mx-auto space-y-5 py-4 px-4 sm:px-6">
+    <div className="max-w-5xl mx-auto space-y-6 py-4 px-4 sm:px-6">
       {/* Header */}
       <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-foreground">
-            Job Tracker
+            Recent Activity
           </h1>
           <p className="text-muted-foreground text-sm">
-            See where every application stands and review your recent job search activity.
+            Chronological log of your job searches, tailored resumes, and sent outreach.
           </p>
         </div>
 
@@ -511,367 +361,130 @@ export default function TimelinePage() {
         </div>
       </div>
 
-      {isSearching && (
-        <div className="p-3 rounded-xl bg-blue-50 border border-blue-200 text-xs font-medium text-blue-700 flex items-center gap-2">
-          <Loader2 className="h-4 w-4 animate-spin shrink-0" />
-          <span>{progressText || searchStatus || "Searching job boards... Progress updates automatically."}</span>
-        </div>
-      )}
-
-      {/* Scalable Pipeline Funnel Overview Bar */}
-      <Card className="p-5 border border-gray-200/80 bg-white rounded-2xl shadow-2xs space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <div className="text-sm font-semibold text-gray-900">Pipeline Progress</div>
-            <div className="text-xs text-gray-500">
-              {activeJourneys.length} tracked job{activeJourneys.length === 1 ? "" : "s"} • Click any stage to filter
-            </div>
+      {/* Clean Minimal Summary Strip — accurate counts, 3 distinct category accents */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+        <button
+          type="button"
+          onClick={() => setFeedFilter(feedFilter === "search" ? "all" : "search")}
+          className={`text-left rounded-2xl border p-4 transition-all cursor-pointer ${
+            feedFilter === "search"
+              ? "border-sky-600 bg-sky-600 text-white shadow-xs"
+              : "border-sky-200/80 bg-sky-50/40 hover:border-sky-300"
+          }`}
+        >
+          <div className={`text-xs font-medium ${feedFilter === "search" ? "text-sky-100" : "text-sky-800"}`}>
+            Searches Run
           </div>
-          <div className="text-xs text-gray-500">
-            Searches run: <strong className="text-gray-900">{events.filter((e) => e.type === "search.completed").length}</strong>
+          <div className={`mt-1 text-2xl font-bold tracking-tight ${feedFilter === "search" ? "text-white" : "text-sky-700"}`}>
+            {searchesRunCount}
           </div>
-        </div>
+        </button>
 
-        {/* Single Horizontal Segmented Progress Bar matching the 5 pipeline filters */}
-        <div className="h-2.5 w-full rounded-full bg-gray-100 overflow-hidden flex">
-          {pipelineCounts.outreach_stage > 0 && (
-            <div
-              style={{ width: `${(pipelineCounts.outreach_stage / funnelTotal) * 100}%` }}
-              className="bg-emerald-500 transition-all"
-              title={`Outreach: ${pipelineCounts.outreach_stage}`}
-            />
-          )}
-          {pipelineCounts.review_stage > 0 && (
-            <div
-              style={{ width: `${(pipelineCounts.review_stage / funnelTotal) * 100}%` }}
-              className="bg-blue-500 transition-all"
-              title={`Resume Review: ${pipelineCounts.review_stage}`}
-            />
-          )}
-          {pipelineCounts.in_progress_stage > 0 && (
-            <div
-              style={{ width: `${(pipelineCounts.in_progress_stage / funnelTotal) * 100}%` }}
-              className="bg-amber-400 transition-all"
-              title={`In Progress: ${pipelineCounts.in_progress_stage}`}
-            />
-          )}
-          {pipelineCounts.attention_stage > 0 && (
-            <div
-              style={{ width: `${(pipelineCounts.attention_stage / funnelTotal) * 100}%` }}
-              className="bg-rose-500 transition-all"
-              title={`Needs Re-Tailor: ${pipelineCounts.attention_stage}`}
-            />
-          )}
-        </div>
+        <button
+          type="button"
+          onClick={() => setFeedFilter(feedFilter === "resume" ? "all" : "resume")}
+          className={`text-left rounded-2xl border p-4 transition-all cursor-pointer ${
+            feedFilter === "resume"
+              ? "border-amber-600 bg-amber-600 text-white shadow-xs"
+              : "border-amber-200/80 bg-amber-50/45 hover:border-amber-300"
+          }`}
+        >
+          <div className={`text-xs font-medium ${feedFilter === "resume" ? "text-amber-100" : "text-amber-800"}`}>
+            Resumes Tailored
+          </div>
+          <div className={`mt-1 text-2xl font-bold tracking-tight ${feedFilter === "resume" ? "text-white" : "text-amber-700"}`}>
+            {resumesTailoredCount}
+          </div>
+        </button>
 
-        {/* 5 Compact Pill Stage Filter Buttons */}
-        <div className="flex flex-wrap items-center gap-2 text-xs">
-          {(
-            [
-              {
-                id: "active",
-                label: "All Jobs",
-                count: pipelineCounts.all,
-                dot: "bg-gray-900",
-                activeClass: "bg-gray-900 text-white border-gray-900 shadow-xs",
-                badgeActive: "bg-white/20 text-white",
-              },
-              {
-                id: "in_progress_stage",
-                label: "In Progress",
-                count: pipelineCounts.in_progress_stage,
-                dot: "bg-amber-400",
-                activeClass: "bg-amber-50 text-amber-900 border-amber-300 shadow-xs",
-                badgeActive: "bg-amber-200/80 text-amber-900",
-              },
-              {
-                id: "review_stage",
-                label: "Resume Review",
-                count: pipelineCounts.review_stage,
-                dot: "bg-blue-500",
-                activeClass: "bg-blue-50 text-blue-900 border-blue-300 shadow-xs",
-                badgeActive: "bg-blue-200/80 text-blue-900",
-              },
-              {
-                id: "outreach_stage",
-                label: "Outreach",
-                count: pipelineCounts.outreach_stage,
-                dot: "bg-emerald-500",
-                activeClass: "bg-emerald-50 text-emerald-900 border-emerald-300 shadow-xs",
-                badgeActive: "bg-emerald-200/80 text-emerald-900",
-              },
-              {
-                id: "attention_stage",
-                label: "Needs Re-Tailor",
-                count: pipelineCounts.attention_stage,
-                dot: "bg-rose-500",
-                activeClass: "bg-rose-50 text-rose-900 border-rose-300 shadow-xs",
-                badgeActive: "bg-rose-200/80 text-rose-900",
-              },
-            ] as const
-          ).map((chip) => {
-            const selected = viewMode === "roles" && stageFilter === chip.id;
-            return (
-              <button
-                key={chip.id}
-                type="button"
-                onClick={() => {
-                  setViewMode("roles");
-                  setStageFilter(chip.id);
-                  setVisibleLimit(20);
-                }}
-                className={`inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full border transition-all cursor-pointer font-medium ${
-                  selected
-                    ? chip.activeClass
-                    : "bg-white text-gray-700 border-gray-200 hover:bg-gray-50 hover:border-gray-300"
-                }`}
-              >
-                <span className={`h-2 w-2 rounded-full ${selected && chip.id === "active" ? "bg-white" : chip.dot}`} />
-                <span>{chip.label}</span>
-                <span
-                  className={`px-1.5 py-0.2 rounded-full text-[11px] font-semibold ${
-                    selected ? chip.badgeActive : "bg-gray-100 text-gray-700"
-                  }`}
-                >
-                  {chip.count}
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      </Card>
+        <button
+          type="button"
+          onClick={() => setFeedFilter(feedFilter === "composed" ? "all" : "composed")}
+          className={`text-left rounded-2xl border p-4 transition-all cursor-pointer ${
+            feedFilter === "composed"
+              ? "border-emerald-500 bg-emerald-500 text-white shadow-xs"
+              : "border-emerald-200 bg-emerald-50/60 hover:border-emerald-300"
+          }`}
+        >
+          <div className={`text-xs font-medium ${feedFilter === "composed" ? "text-emerald-50" : "text-emerald-700"}`}>
+            Emails Composed
+          </div>
+          <div className={`mt-1 text-2xl font-bold tracking-tight ${feedFilter === "composed" ? "text-white" : "text-emerald-600"}`}>
+            {emailsDraftedCount}
+          </div>
+        </button>
 
-      {/* Main View Switcher + Search */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-gray-100/90 border border-gray-200/70 text-xs font-medium self-start">
-          <button
-            type="button"
-            onClick={() => setViewMode("roles")}
-            className={`px-3.5 py-1.5 rounded-lg transition-all cursor-pointer ${
-              viewMode === "roles" ? "bg-white text-gray-900 shadow-xs font-semibold" : "text-gray-600 hover:text-gray-900"
-            }`}
-          >
-            Tracked Jobs ({filteredRoles.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setViewMode("feed")}
-            className={`px-3.5 py-1.5 rounded-lg transition-all cursor-pointer ${
-              viewMode === "feed" ? "bg-white text-gray-900 shadow-xs font-semibold" : "text-gray-600 hover:text-gray-900"
-            }`}
-          >
-            Recent Activity
-          </button>
-        </div>
-
-        <div className="relative w-full sm:w-72">
-          <Search className="h-3.5 w-3.5 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
-          <Input
-            value={searchQuery}
-            onChange={(e) => {
-              setSearchQuery(e.target.value);
-              setVisibleLimit(20);
-            }}
-            placeholder="Filter by role, company, or search..."
-            className="h-8 pl-8 text-xs rounded-full bg-white"
-          />
-        </div>
+        <button
+          type="button"
+          onClick={() => setFeedFilter(feedFilter === "email" ? "all" : "email")}
+          className={`text-left rounded-2xl border p-4 transition-all cursor-pointer ${
+            feedFilter === "email"
+              ? "border-emerald-900 bg-emerald-900 text-white shadow-xs"
+              : "border-emerald-700/35 bg-emerald-900/[0.06] hover:border-emerald-700/60"
+          }`}
+        >
+          <div className={`text-xs font-medium ${feedFilter === "email" ? "text-emerald-100" : "text-emerald-900"}`}>
+            Outreach Sent
+          </div>
+          <div className={`mt-1 text-2xl font-bold tracking-tight ${feedFilter === "email" ? "text-white" : "text-emerald-900"}`}>
+            {emailsSentCount}
+          </div>
+        </button>
       </div>
 
-      {/* View Content */}
+      {/* Main Recent Activity Timeline Card */}
       {loading ? (
         <Card className="border border-gray-200/80 bg-white p-12 text-center text-gray-500 text-sm rounded-2xl">
           <Loader2 className="h-5 w-5 animate-spin mx-auto mb-2" />
-          Loading timeline...
+          Loading activity...
         </Card>
-      ) : viewMode === "roles" ? (
-        /* Scalable Compact Progress Table */
-        filteredRoles.length === 0 ? (
-          <Card className="border-dashed border-gray-300 bg-white p-12 text-center rounded-2xl space-y-3">
-            <Compass className="h-8 w-8 text-gray-400 mx-auto" />
-            <div className="text-base font-semibold text-gray-900">No roles match this filter</div>
-            <p className="text-sm text-gray-500">Try another stage chip above or shortlist roles in Discovered.</p>
-          </Card>
-        ) : (
-          <Card className="border border-gray-200/80 bg-white rounded-2xl shadow-xs overflow-hidden">
-            <div className="hidden md:grid md:grid-cols-[minmax(0,1fr)_68px_225px_86px_150px] items-center gap-4 border-b border-gray-100 bg-gray-50/80 py-2.5 px-5 text-[11px] text-gray-500 font-semibold uppercase tracking-wider">
-              <div>Role &amp; Company</div>
-              <div className="text-center">Match</div>
-              <div>Pipeline Stage</div>
-              <div>Updated</div>
-              <div className="text-right">Action</div>
-            </div>
-
-            <div className="divide-y divide-gray-100">
-              {shownRoles.map((job) => {
-                const meta = getStageMeta(job.state);
-                const title = cleanDisplayText(job.title);
-                const company = cleanDisplayText(job.company);
-
-                return (
-                  <div
-                    key={job.job_id}
-                    className="flex flex-col md:grid md:grid-cols-[minmax(0,1fr)_68px_225px_86px_150px] md:items-center gap-2 md:gap-4 py-3 px-5 hover:bg-gray-50/70 transition-colors text-sm"
-                  >
-                    <div className="min-w-0">
-                      <Link
-                        href={`/job/${job.job_id}`}
-                        className="font-semibold text-gray-900 hover:text-primary transition-colors truncate block"
-                        title={title}
-                      >
-                        {title}
-                      </Link>
-                      <div className="text-xs text-gray-500 truncate">
-                        {company} • {job.location} • <span className="capitalize">{job.source}</span>
-                      </div>
-                    </div>
-
-                    <div className="md:text-center">
-                      {job.match_score !== null ? (
-                        <span
-                          className={`inline-flex px-2 py-0.5 rounded text-xs font-mono font-semibold ${
-                            job.match_score >= 75
-                              ? "bg-emerald-50 text-emerald-700"
-                              : job.match_score >= 50
-                              ? "bg-amber-50 text-amber-700"
-                              : "bg-gray-100 text-gray-600"
-                          }`}
-                        >
-                          {job.match_score}%
-                        </span>
-                      ) : (
-                        <span className="text-xs text-gray-400">—</span>
-                      )}
-                    </div>
-
-                    {/* Distinct Pipeline Stage Visual: dashed stalled pill vs progress meter + colored badge */}
-                    <div className="flex items-center gap-2.5">
-                      {meta.isStalled ? (
-                        <span
-                          className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold border whitespace-nowrap ${meta.pillClass}`}
-                        >
-                          {job.state === "tailor_failed" ? (
-                            <RotateCw className="h-3 w-3 shrink-0" />
-                          ) : (
-                            <AlertTriangle className="h-3 w-3 shrink-0" />
-                          )}
-                          {meta.label}
-                        </span>
-                      ) : (
-                        <>
-                          <div className="flex items-center gap-0.5 w-14 shrink-0" title={`Step ${meta.step} of 5`}>
-                            {[1, 2, 3, 4, 5].map((n) => (
-                              <span
-                                key={n}
-                                className={`h-1.5 flex-1 rounded-full ${
-                                  n <= meta.step ? meta.barColor : "bg-gray-200"
-                                }`}
-                              />
-                            ))}
-                          </div>
-                          <span
-                            className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-medium border whitespace-nowrap ${meta.pillClass}`}
-                          >
-                            {job.state === "tailored" && <FileCheck2 className="h-3 w-3 shrink-0" />}
-                            {job.state === "tailoring" && <Loader2 className="h-3 w-3 animate-spin shrink-0" />}
-                            {meta.label}
-                          </span>
-                        </>
-                      )}
-                    </div>
-
-                    <div className="text-xs text-gray-500 whitespace-nowrap">
-                      {formatRelativeTime(job.updated_at)}
-                    </div>
-
-                    <div className="flex items-center md:justify-end gap-2 shrink-0">
-                      {job.state === "tailor_failed" && (
-                        <button
-                          type="button"
-                          onClick={() => handleRetryTailor(job.job_id)}
-                          disabled={retryingId === job.job_id}
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-rose-200 bg-rose-50/80 text-[11px] font-semibold text-rose-700 hover:bg-rose-100 transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
-                          title="Re-run AI resume tailoring for this role"
-                        >
-                          {retryingId === job.job_id ? (
-                            <Loader2 className="h-3 w-3 animate-spin" />
-                          ) : (
-                            <RotateCw className="h-3 w-3" />
-                          )}
-                          Re-Tailor
-                        </button>
-                      )}
-                      <Link
-                        href={`/job/${job.job_id}`}
-                        className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 hover:text-emerald-800 hover:underline whitespace-nowrap"
-                      >
-                        Open <ArrowUpRight className="h-3 w-3" />
-                      </Link>
-                      <button
-                        type="button"
-                        title="Permanently delete this role"
-                        aria-label={`Delete ${title}`}
-                        disabled={deletingId === job.job_id}
-                        onClick={() => handleDeleteJob(job.job_id)}
-                        className="inline-flex h-7 w-7 items-center justify-center rounded-md text-gray-400 hover:text-red-600 hover:bg-red-50 transition-colors cursor-pointer disabled:opacity-50"
-                      >
-                        {deletingId === job.job_id ? (
-                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <Trash2 className="h-3.5 w-3.5" />
-                        )}
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-
-            {filteredRoles.length > shownRoles.length && (
-              <div className="border-t border-gray-100 bg-gray-50/50 py-3 px-5 flex items-center justify-between text-xs text-gray-600">
-                <span>
-                  Showing {shownRoles.length} of {filteredRoles.length} roles
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setVisibleLimit((v) => v + 25)}
-                  className="px-3.5 py-1.5 rounded-full bg-white border border-gray-200 font-medium text-gray-800 hover:bg-gray-50 cursor-pointer"
-                >
-                  Show 25 more
-                </button>
-              </div>
-            )}
-          </Card>
-        )
       ) : (
-        /* Day-Grouped Chronological Vertical Timeline Rail */
         <Card className="border border-gray-200/80 bg-white rounded-2xl shadow-xs overflow-hidden">
-          <div className="flex flex-wrap items-center gap-1.5 px-5 py-3 border-b border-gray-100 bg-gray-50/70 text-xs font-medium">
-            {(
-              [
-                { id: "all", label: "All" },
-                { id: "search", label: "Job Searches" },
-                { id: "resume", label: "Resumes" },
-                { id: "email", label: "Emails" },
-              ] as const
-            ).map((f) => (
-              <button
-                key={f.id}
-                type="button"
-                onClick={() => setFeedFilter(f.id)}
-                className={`px-3 py-1 rounded-full border transition-colors cursor-pointer ${
-                  feedFilter === f.id
-                    ? "bg-gray-900 text-white border-gray-900"
-                    : "bg-white text-gray-600 border-gray-200 hover:text-gray-900"
-                }`}
-              >
-                {f.label}
-              </button>
-            ))}
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-5 py-3.5 border-b border-gray-100 bg-gray-50/70">
+            <div className="flex flex-wrap items-center gap-1.5 text-xs font-medium">
+              {(
+                [
+                  { id: "all", label: "All" },
+                  { id: "search", label: "Job Searches" },
+                  { id: "resume", label: "Resumes" },
+                  { id: "composed", label: "Composed" },
+                  { id: "email", label: "Outreach" },
+                ] as const
+              ).map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setFeedFilter(f.id)}
+                  className={`px-3 py-1 rounded-full border transition-colors cursor-pointer ${
+                    feedFilter === f.id
+                      ? "bg-gray-900 text-white border-gray-900"
+                      : "bg-white text-gray-600 border-gray-200 hover:text-gray-900"
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+              {isSearching && (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-emerald-200 bg-emerald-50 text-[11px] font-medium text-emerald-800 ml-1">
+                  <span className="h-1.5 w-1.5 rounded-full bg-[#25D366] animate-pulse shrink-0" />
+                  <span>{progressText || searchStatus || "Scanning live feeds"}</span>
+                </span>
+              )}
+            </div>
+
+            <div className="relative w-full sm:w-64">
+              <Search className="h-3.5 w-3.5 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <Input
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Filter by role, company, or search..."
+                className="h-8 pl-8 text-xs rounded-full bg-white"
+              />
+            </div>
           </div>
 
           {dayBuckets.length === 0 ? (
-            <div className="p-12 text-center text-sm text-gray-500">No chronological events match this filter.</div>
+            <div className="p-12 text-center text-sm text-gray-500">No recent activity matches this filter.</div>
           ) : (
             <div className="p-5 sm:p-6 space-y-8">
               {dayBuckets.map((bucket) => (
@@ -881,105 +494,149 @@ export default function TimelinePage() {
                     <span>{bucket.dateLabel}</span>
                   </div>
 
-                  <div className="relative pl-5 border-l-2 border-gray-200 space-y-4 ml-1.5">
+                  <div className="space-y-2.5">
                     {bucket.entries.map((entry) => {
                       const isExpanded = expandedGroups.has(entry.id);
                       const isMulti = entry.items.length > 1;
                       const singleJobId = !isMulti ? entry.items[0]?.job_id : undefined;
 
-                      const dotColor =
+                      const categoryTheme =
                         entry.category === "search"
-                          ? "bg-blue-500"
+                          ? {
+                              icon: Search,
+                              iconBox: "bg-sky-50 text-sky-600 border-sky-200",
+                              pill: "bg-sky-50 text-sky-700 border-sky-200",
+                              tag: "Search",
+                              openLink: "text-sky-700",
+                            }
+                          : entry.category === "composed"
+                          ? {
+                              icon: Mail,
+                              iconBox: "bg-emerald-50 text-emerald-600 border-emerald-200",
+                              pill: "bg-emerald-50 text-emerald-700 border-emerald-200",
+                              tag: "Composed",
+                              openLink: "text-emerald-600",
+                            }
                           : entry.category === "email"
-                          ? "bg-emerald-500"
+                          ? {
+                              icon: Send,
+                              iconBox: "bg-emerald-900 text-white border-emerald-900",
+                              pill: "bg-emerald-900 text-white border-emerald-900",
+                              tag: "Outreach",
+                              openLink: "text-emerald-900",
+                            }
                           : entry.category === "cleanup"
-                          ? "bg-gray-400"
-                          : "bg-violet-500";
+                          ? {
+                              icon: Trash2,
+                              iconBox: "bg-gray-100 text-gray-500 border-gray-200",
+                              pill: "bg-gray-100 text-gray-600 border-gray-200",
+                              tag: "Cleaned",
+                              openLink: "text-gray-700",
+                            }
+                          : {
+                              icon: FileText,
+                              iconBox: "bg-amber-50 text-amber-700 border-amber-200",
+                              pill: "bg-amber-50 text-amber-800 border-amber-200",
+                              tag: "Resume",
+                              openLink: "text-amber-700",
+                            };
+
+                      const CategoryIcon = categoryTheme.icon;
 
                       return (
-                        <div key={entry.id} className="relative">
-                          <span
-                            className={`absolute -left-[25px] top-1.5 h-2.5 w-2.5 rounded-full ring-4 ring-white ${dotColor}`}
-                          />
+                        <div key={entry.id}>
+                          <div className="rounded-xl border border-gray-200/80 bg-white px-4 py-3 hover:border-gray-300 transition-colors shadow-2xs">
+                            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                              <div className="flex items-start gap-3 min-w-0">
+                                <span
+                                  className={`mt-0.5 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border ${categoryTheme.iconBox}`}
+                                >
+                                  <CategoryIcon className="h-3.5 w-3.5" />
+                                </span>
+                                <div className="min-w-0">
+                                  <div className="flex flex-wrap items-center gap-2 text-sm">
+                                    <span
+                                      className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wide border ${categoryTheme.pill}`}
+                                    >
+                                      {categoryTheme.tag}
+                                    </span>
+                                    <span className="font-medium text-gray-900">{entry.label}</span>
+                                    {entry.detail && <span className="text-xs text-gray-500">— {entry.detail}</span>}
+                                  </div>
 
-                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                            <div className="min-w-0">
-                              <div className="flex flex-wrap items-center gap-2 text-sm">
-                                <span className="font-medium text-gray-900">{entry.label}</span>
-                                {entry.detail && <span className="text-xs text-gray-500">— {entry.detail}</span>}
+                                  {entry.chips && entry.chips.length > 0 && (
+                                    <div className="flex flex-wrap gap-1.5 mt-1.5">
+                                      {entry.chips.map((c) => (
+                                        <span
+                                          key={c.name}
+                                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium border ${
+                                            c.ok ? "bg-sky-50 text-sky-700 border-sky-200" : "bg-gray-100 text-gray-600 border-gray-200"
+                                          }`}
+                                        >
+                                          {c.ok ? <CheckCircle2 className="h-3 w-3 text-sky-600" /> : <AlertCircle className="h-3 w-3 text-gray-500" />}
+                                          {c.name}: {c.count}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  )}
+                                </div>
                               </div>
 
-                              {entry.chips && entry.chips.length > 0 && (
-                                <div className="flex flex-wrap gap-1.5 mt-1.5">
-                                  {entry.chips.map((c) => (
-                                    <span
-                                      key={c.name}
-                                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium border ${
-                                        c.ok ? "bg-emerald-50 text-emerald-700 border-emerald-200" : "bg-amber-50 text-amber-700 border-amber-200"
-                                      }`}
-                                    >
-                                      {c.ok ? <CheckCircle2 className="h-3 w-3" /> : <AlertCircle className="h-3 w-3" />}
-                                      {c.name}: {c.count}
-                                    </span>
-                                  ))}
-                                </div>
-                              )}
-                            </div>
+                              <div className="flex items-center gap-3 shrink-0 text-xs text-gray-500 pl-10 sm:pl-0">
+                                <span>
+                                  {new Date(entry.ts).toLocaleTimeString(undefined, {
+                                    hour: "numeric",
+                                    minute: "2-digit",
+                                  })}
+                                </span>
 
-                            <div className="flex items-center gap-3 shrink-0 text-xs text-gray-500">
-                              <span>
-                                {new Date(entry.ts).toLocaleTimeString(undefined, {
-                                  hour: "numeric",
-                                  minute: "2-digit",
-                                })}
-                              </span>
+                                {singleJobId && (
+                                  <Link
+                                    href={`/job/${singleJobId}`}
+                                    className={`font-semibold hover:underline inline-flex items-center gap-0.5 ${categoryTheme.openLink}`}
+                                  >
+                                    Open <ArrowUpRight className="h-3 w-3" />
+                                  </Link>
+                                )}
 
-                              {singleJobId && (
-                                <Link
-                                  href={`/job/${singleJobId}`}
-                                  className="text-emerald-700 font-semibold hover:underline inline-flex items-center gap-0.5"
-                                >
-                                  Open <ArrowUpRight className="h-3 w-3" />
-                                </Link>
-                              )}
+                                {isMulti && (
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleGroup(entry.id)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border border-gray-200 bg-white text-[11px] font-medium text-gray-700 hover:bg-gray-100 cursor-pointer"
+                                  >
+                                    {isExpanded ? (
+                                      <>
+                                        Hide <ChevronUp className="h-3 w-3" />
+                                      </>
+                                    ) : (
+                                      <>
+                                        {entry.items.length} roles <ChevronDown className="h-3 w-3" />
+                                      </>
+                                    )}
+                                  </button>
+                                )}
 
-                              {isMulti && (
                                 <button
                                   type="button"
-                                  onClick={() => toggleGroup(entry.id)}
-                                  className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full border border-gray-200 bg-gray-50 text-[11px] font-medium text-gray-700 hover:bg-gray-100 cursor-pointer"
+                                  title={isMulti ? `Permanently delete all ${entry.items.length} events` : "Permanently delete event"}
+                                  aria-label="Delete timeline item"
+                                  disabled={deletingId === entry.id}
+                                  onClick={() =>
+                                    handleDeleteEvents(
+                                      entry.id,
+                                      entry.items.map((i) => i.event_id)
+                                    )
+                                  }
+                                  className="inline-flex h-6 w-6 items-center justify-center rounded-md text-gray-400 hover:text-red-600 hover:bg-red-50 transition-colors cursor-pointer disabled:opacity-50"
                                 >
-                                  {isExpanded ? (
-                                    <>
-                                      Hide <ChevronUp className="h-3 w-3" />
-                                    </>
+                                  {deletingId === entry.id ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
                                   ) : (
-                                    <>
-                                      {entry.items.length} roles <ChevronDown className="h-3 w-3" />
-                                    </>
+                                    <Trash2 className="h-3.5 w-3.5" />
                                   )}
                                 </button>
-                              )}
-
-                              <button
-                                type="button"
-                                title={isMulti ? `Permanently delete all ${entry.items.length} events` : "Permanently delete event"}
-                                aria-label="Delete timeline item"
-                                disabled={deletingId === entry.id}
-                                onClick={() =>
-                                  handleDeleteEvents(
-                                    entry.id,
-                                    entry.items.map((i) => i.event_id)
-                                  )
-                                }
-                                className="inline-flex h-6 w-6 items-center justify-center rounded-md text-gray-400 hover:text-red-600 hover:bg-red-50 transition-colors cursor-pointer disabled:opacity-50"
-                              >
-                                {deletingId === entry.id ? (
-                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                ) : (
-                                  <Trash2 className="h-3.5 w-3.5" />
-                                )}
-                              </button>
+                              </div>
                             </div>
                           </div>
 

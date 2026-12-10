@@ -64,12 +64,12 @@ export const ALLOWED_TRANSITIONS: Record<PipelineState, PipelineState[]> = {
   tailor_failed: ["tailoring", "shortlisted", "skipped"],
   tailored: ["review_complete", "tailoring", "shortlisted", "skipped"],
   review_complete: ["composed", "compose_blocked", "tailoring", "skipped"],
-  composed: ["approved", "compose_blocked", "skipped"],
-  compose_blocked: ["composed", "skipped"],
+  composed: ["approved", "compose_blocked", "tailoring", "skipped"],
+  compose_blocked: ["composed", "tailoring", "skipped"],
   approved: ["drafted", "sent", "skipped"],
   drafted: ["sent", "skipped"],
   sent: ["replied", "opted_out", "skipped"],
-  skipped: [],
+  skipped: ["shortlisted"],
   replied: [],
   opted_out: [],
 };
@@ -384,12 +384,12 @@ export class GatewayOrchestrator {
     }
     const profId = profileId || pJob?.profile_id || "prof_default";
 
-    // Advance to shortlisted first if not already there
+    // Advance to shortlisted first if not already there (also re-activate skipped roles)
     const currentState = (pJobAsync?.state || pJob?.state || "discovered") as PipelineState;
     if (currentState === "discovered") {
       await this.transition(jobId, "matched");
       await this.transition(jobId, "shortlisted");
-    } else if (currentState === "matched") {
+    } else if (currentState === "matched" || currentState === "skipped") {
       await this.transition(jobId, "shortlisted");
     }
 

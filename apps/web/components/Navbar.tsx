@@ -9,7 +9,8 @@ import { usePipeline } from "@/context/PipelineContext";
 
 export function Navbar() {
   const pathname = usePathname();
-  const { isDryRun, toggleDryRun, outreachLimits } = usePipeline();
+  const { isSearching, searchPhase, lastSearchFoundCount, activeSearchJobIds, isDryRun, toggleDryRun, outreachLimits } = usePipeline();
+  const liveCount = lastSearchFoundCount > 0 ? lastSearchFoundCount : activeSearchJobIds.length;
 
   const navItems = [
     { href: "/", label: "Search", icon: Search },
@@ -56,6 +57,17 @@ export function Navbar() {
                 >
                   <Icon className={`h-3.5 w-3.5 shrink-0 ${isActive ? "text-gray-900" : "text-gray-400"}`} />
                   <span>{item.label}</span>
+                  {item.href === "/shortlist" && isSearching && (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 leading-none">
+                      <span className="h-1.5 w-1.5 rounded-full bg-[#25D366] animate-pulse shrink-0" />
+                      {liveCount > 0 ? liveCount : null}
+                    </span>
+                  )}
+                  {item.href === "/shortlist" && !isSearching && searchPhase === "completed" && liveCount > 0 && (
+                    <span className="inline-flex items-center rounded-full bg-[#25D366]/15 border border-emerald-200 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 leading-none">
+                      {liveCount}
+                    </span>
+                  )}
                 </Link>
               );
             })}
@@ -124,6 +136,11 @@ export function Navbar() {
             >
               <Icon className="h-3 w-3 shrink-0" />
               <span>{item.label}</span>
+              {item.href === "/shortlist" && !isSearching && searchPhase === "completed" && liveCount > 0 && (
+                <span className="inline-flex items-center rounded-full bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold leading-none">
+                  {liveCount}
+                </span>
+              )}
             </Link>
           );
         })}

@@ -310,9 +310,9 @@ export default function JobsIndexPage() {
       </div>
 
       {isSearching && (
-        <div className="p-3.5 rounded-xl bg-blue-50 border border-blue-200 text-xs font-medium text-blue-700 flex items-center gap-2">
-          <Loader2 className="h-4 w-4 animate-spin shrink-0" />
-          <span>{progressText || searchStatus || "Scraping sources... Jobs will appear as each source completes."}</span>
+        <div className="inline-flex items-center gap-2 rounded-full border border-emerald-200 bg-emerald-50/90 px-4 py-1.5 text-xs font-sans font-medium text-emerald-900">
+          <span className="h-2 w-2 rounded-full bg-[#25D366] animate-pulse shrink-0" />
+          <span>{progressText || searchStatus || "Scraping sources... New roles will appear shortly."}</span>
         </div>
       )}
 
@@ -425,7 +425,11 @@ export default function JobsIndexPage() {
                       {job.source && (
                         <>
                           <span>•</span>
-                          <span className="capitalize">{job.source}</span>
+                          <span>
+                            {job.source.toLowerCase() === "remoteok"
+                              ? "RemoteOK"
+                              : job.source.charAt(0).toUpperCase() + job.source.slice(1)}
+                          </span>
                         </>
                       )}
                     </div>

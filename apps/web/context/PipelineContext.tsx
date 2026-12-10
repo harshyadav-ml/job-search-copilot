@@ -51,9 +51,17 @@ export interface PipelineJob {
   updated_at?: string;
 }
 
+export type SearchPhase = "idle" | "searching" | "completed" | "failed";
+
 interface PipelineContextValue {
   /** Whether a search is currently running (queued or running). */
   isSearching: boolean;
+  /** Current search lifecycle phase for clear UI feedback. */
+  searchPhase: SearchPhase;
+  /** Number of roles found in the most recently completed search. */
+  lastSearchFoundCount: number;
+  /** Reset the completed/failed banner state back to idle when starting a fresh query edit. */
+  resetSearchFeedback: () => void;
   /** Active or most recent search ID, or null if none. */
   activeSearchId: string | null;
   /** Query string for the active/most recent search. */
@@ -91,6 +99,9 @@ interface PipelineContextValue {
 
 const PipelineContext = createContext<PipelineContextValue>({
   isSearching: false,
+  searchPhase: "idle",
+  lastSearchFoundCount: 0,
+  resetSearchFeedback: () => {},
   activeSearchId: null,
   activeSearchQuery: null,
   activeSearchJobIds: [],
@@ -118,6 +129,8 @@ const MAX_POLL_ATTEMPTS = 60;  // 60 × 2.5s = 2.5 minutes max
 
 export function PipelineProvider({ children }: { children: React.ReactNode }) {
   const [isSearching, setIsSearching] = useState(false);
+  const [searchPhase, setSearchPhase] = useState<SearchPhase>("idle");
+  const [lastSearchFoundCount, setLastSearchFoundCount] = useState(0);
   const [activeSearchId, setActiveSearchId] = useState<string | null>(null);
   const [activeSearchQuery, setActiveSearchQuery] = useState<string | null>(null);
   const [activeSearchJobIds, setActiveSearchJobIds] = useState<string[]>([]);
@@ -246,12 +259,15 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
           stopPolling();
           setIsSearching(false);
           const jobCount = Array.isArray(data.jobs) ? data.jobs.length : 0;
-          setSearchStatus(`Done — found ${jobCount} matching jobs.`);
+          setLastSearchFoundCount(jobCount);
+          setSearchPhase("completed");
+          setSearchStatus(`Done — found ${jobCount} matching roles.`);
           // Final full refresh from DB to get all pipeline metadata
           await refreshJobs();
         } else if (data.status === "failed") {
           stopPolling();
           setIsSearching(false);
+          setSearchPhase("failed");
           setSearchStatus(`Search failed: ${data.error || "Please try again."}`);
         }
         // If status is "queued" or "running", keep polling
@@ -270,6 +286,8 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
       stopPolling();
 
       setIsSearching(true);
+      setSearchPhase("searching");
+      setLastSearchFoundCount(0);
       setActiveSearchQuery(query);
       setActiveSearchJobIds([]);
       setSearchStatus("Scraping live startup feeds across platforms...");
@@ -308,6 +326,7 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
       } catch (err) {
         setSearchStatus(`Error: ${(err as Error).message}`);
         setIsSearching(false);
+        setSearchPhase("failed");
         return;
       }
 
@@ -346,12 +365,19 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
     };
   }, [stopPolling]);
 
+  const resetSearchFeedback = useCallback(() => {
+    setSearchPhase((prev) => (prev === "completed" || prev === "failed" ? "idle" : prev));
+  }, []);
+
   // ── Context value ─────────────────────────────────────────────────────────
 
   return (
     <PipelineContext.Provider
       value={{
         isSearching,
+        searchPhase,
+        lastSearchFoundCount,
+        resetSearchFeedback,
         activeSearchId,
         activeSearchQuery,
         activeSearchJobIds,
