@@ -7,13 +7,18 @@
 
 # ── Secrets & tokens — NEVER in an image ─────────────────────────────────────
 **/.env
-**/.env.local
-**/.env.*.local
+**/.env.*
 **/secrets/
 **/*token*.json
 **/*credentials*.json
 **/*.pem
 **/*.key
+
+# ── Generated exports & runtime var directories — NEVER in an image ──────────
+**/var/
+**/var/exports/
+**/public/exports/
+public/exports/
 
 # ── Local databases ───────────────────────────────────────────────────────────
 **/*.db

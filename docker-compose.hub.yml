@@ -1,0 +1,142 @@
+# ==============================================================================
+# docker-compose.hub.yml — Multi-PC Prebuilt Image Stack (Docker Hub)
+# ==============================================================================
+# Deploy on ANY PC (Windows/Linux amd64 or macOS arm64) without source code or
+# local Node/Python builds. Only these files are needed on the target machine:
+#   - docker-compose.hub.yml
+#   - db/migrations/001_init.sql
+#   - .env
+#
+# Usage:
+#   docker compose -f docker-compose.hub.yml pull
+#   docker compose -f docker-compose.hub.yml up -d
+#
+# LAN / Wi-Fi Access (optional):
+#   Set BIND_HOST=0.0.0.0 in .env, then open http://<host-ip>:3000
+# ==============================================================================
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: copilot_postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-job_pipeline}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./db/migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-postgres} -d $${POSTGRES_DB:-job_pipeline}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  discovery:
+    image: ${DOCKERHUB_USER:?Set DOCKERHUB_USER in .env}/job-copilot-discovery:${IMAGE_TAG:-latest}
+    pull_policy: always
+    container_name: copilot_discovery
+    environment:
+      - DATABASE_URL=postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-job_pipeline}
+      - SERVICE_TOKEN=${SERVICE_TOKEN:?Set SERVICE_TOKEN in .env}
+      - FIRECRAWL_API_KEY=${FIRECRAWL_API_KEY:-}
+      - SCRAPE_DELAY_SECONDS=${SCRAPE_DELAY_SECONDS:-2.5}
+      - CORS_ALLOWED_ORIGINS=${CORS_ALLOWED_ORIGINS:-http://localhost:3000}
+    ports:
+      - "127.0.0.1:8001:8001"
+    shm_size: "512m"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  tailoring:
+    image: ${DOCKERHUB_USER:?Set DOCKERHUB_USER in .env}/job-copilot-tailoring:${IMAGE_TAG:-latest}
+    pull_policy: always
+    container_name: copilot_tailoring
+    environment:
+      - DATABASE_URL=postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-job_pipeline}
+      - SERVICE_TOKEN=${SERVICE_TOKEN:?Set SERVICE_TOKEN in .env}
+      - PORT=8002
+      - FILE_STORAGE_PATH=/var/lib/tailoring/files
+      - GROQ_API_KEY=${GROQ_API_KEY:-}
+      - GROQ_MODEL=${GROQ_MODEL:-llama-3.3-70b-versatile}
+      - LLM_TIMEOUT=${LLM_TIMEOUT:-30}
+      - CORS_ALLOWED_ORIGINS=${CORS_ALLOWED_ORIGINS:-http://localhost:3000}
+    volumes:
+      - tailoring_files:/var/lib/tailoring/files
+    ports:
+      - "127.0.0.1:8002:8002"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  outreach:
+    image: ${DOCKERHUB_USER:?Set DOCKERHUB_USER in .env}/job-copilot-outreach:${IMAGE_TAG:-latest}
+    pull_policy: always
+    container_name: copilot_outreach
+    environment:
+      - DATABASE_URL=postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-job_pipeline}
+      - SERVICE_TOKEN=${SERVICE_TOKEN:?Set SERVICE_TOKEN in .env}
+      - APPROVAL_TOKEN_SECRET=${APPROVAL_TOKEN_SECRET:-}
+      - GROQ_API_KEY=${GROQ_API_KEY:-}
+      - GROQ_MODEL=${GROQ_MODEL:-llama-3.3-70b-versatile}
+      - SEND_METHOD=${SEND_METHOD:-gmail_api}
+      - SENDER_NAME=${SENDER_NAME:-Alex Chen}
+      - DRY_RUN=${DRY_RUN:-true}
+      - ALLOW_LIVE_DISPATCH=${ALLOW_LIVE_DISPATCH:-false}
+      - MAX_SENDS_PER_SESSION=${MAX_SENDS_PER_SESSION:-5}
+      - MAX_SENDS_PER_DAY=${MAX_SENDS_PER_DAY:-10}
+      - SEND_DELAY_MIN=${SEND_DELAY_MIN:-3}
+      - SEND_DELAY_MAX=${SEND_DELAY_MAX:-8}
+      - SMTP_HOST=${SMTP_HOST:-smtp.gmail.com}
+      - SMTP_PORT=${SMTP_PORT:-587}
+      - SMTP_USER=${SMTP_USER:-}
+      - SMTP_PASSWORD=${SMTP_PASSWORD:-}
+      - GMAIL_TOKEN_JSON=${GMAIL_TOKEN_JSON:-}
+      - CORS_ALLOWED_ORIGINS=${CORS_ALLOWED_ORIGINS:-http://localhost:3000}
+    volumes:
+      - outreach_state:/var/lib/outreach
+    ports:
+      - "127.0.0.1:8003:8003"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  web:
+    image: ${DOCKERHUB_USER:?Set DOCKERHUB_USER in .env}/job-copilot-web:${IMAGE_TAG:-latest}
+    pull_policy: always
+    container_name: copilot_web
+    environment:
+      - DATABASE_URL=postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-job_pipeline}
+      - SERVICE_TOKEN=${SERVICE_TOKEN:?Set SERVICE_TOKEN in .env}
+      - APP_ACCESS_KEY=${APP_ACCESS_KEY:?Set APP_ACCESS_KEY in .env}
+      - APPROVAL_TOKEN_SECRET=${APPROVAL_TOKEN_SECRET:-}
+      - ALLOW_LIVE_DISPATCH=${ALLOW_LIVE_DISPATCH:-false}
+      - NEXT_PUBLIC_GATEWAY_URL=${NEXT_PUBLIC_GATEWAY_URL:-http://localhost:3000}
+      - DISCOVERY_URL=http://discovery:8001
+      - TAILORING_URL=http://tailoring:8002
+      - OUTREACH_URL=http://outreach:8003
+      - DISCOVERY_SERVICE_URL=http://discovery:8001
+      - TAILORING_SERVICE_URL=http://tailoring:8002
+      - OUTREACH_SERVICE_URL=http://outreach:8003
+    ports:
+      - "${BIND_HOST:-127.0.0.1}:3000:3000"
+    depends_on:
+      discovery:
+        condition: service_healthy
+      tailoring:
+        condition: service_healthy
+      outreach:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  tailoring_files:
+  outreach_state:
