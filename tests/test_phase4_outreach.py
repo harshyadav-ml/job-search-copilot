@@ -34,6 +34,7 @@ Acceptance Criteria:
 from __future__ import annotations
 
 import base64
+import csv
 from datetime import datetime, timedelta, timezone
 from email import policy
 from email.parser import BytesParser
@@ -729,4 +730,48 @@ class TestOutreachServiceAuth:
         monkeypatch.setenv("SERVICE_TOKEN", "dev_service_token")
         res_placeholder = client.get("/v1/status", headers={"Authorization": "Bearer dev_service_token"})
         assert res_placeholder.status_code == 401
+
+
+class TestCsvFormulaInjection:
+    """Verify CSV log export neutralizes spreadsheet formula triggers."""
+
+    def test_export_attempts_csv_prefixes_formula_triggers(self, sample_compose_request):
+        from src.closer.storage.db import _sanitize_csv_cell, export_attempts_csv
+
+        for payload in ("=cmd|' /C calc'!A0", "+SUM(A1:A2)", "-1+1", "@SUM(1+1)", "\t=1", "\r=1"):
+            assert _sanitize_csv_cell(payload) == f"'{payload}"
+        assert _sanitize_csv_cell("2026-12-10T10:00:00Z") == "2026-12-10T10:00:00Z"
+
+        client = TestClient(app)
+        sample_compose_request.recipient.name = "=cmd|' /C calc'!A0"
+        compose_res = client.post(
+            "/v1/emails/compose",
+            headers=TEST_AUTH_HEADERS,
+            json=sample_compose_request.model_dump(mode="json"),
+        )
+        assert compose_res.status_code == 200
+        draft_id = compose_res.json()["draft_id"]
+
+        dispatch_res = client.post(
+            f"/v1/emails/{draft_id}/dispatch",
+            headers=TEST_AUTH_HEADERS,
+            json={
+                "action": "send",
+                "final_subject": "Safe subject",
+                "final_body": "Hi there,\n\nQuick question about Python work?\n\nBest,\nAlex",
+                "user_approved": True,
+            },
+        )
+        assert dispatch_res.status_code == 200
+
+        export_res = client.get("/v1/logs/export", headers=TEST_AUTH_HEADERS)
+        assert export_res.status_code == 200
+        rows = list(csv.reader(io.StringIO(export_res.text)))
+        assert len(rows) >= 2
+        row = rows[1]
+        assert row[4].startswith("'=cmd")
+        assert not row[0].startswith("'")
+
+        csv_direct = export_attempts_csv()
+        assert "'=cmd" in csv_direct
 

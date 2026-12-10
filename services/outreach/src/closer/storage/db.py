@@ -718,6 +718,14 @@ def count_sent_today() -> int:
 
 # ── CSV Export ─────────────────────────────────────────────────────────
 
+def _sanitize_csv_cell(value: Any) -> str:
+    """Prefix leading spreadsheet formula triggers to mitigate CSV injection."""
+    text = "" if value is None else str(value)
+    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return f"'{text}"
+    return text
+
+
 def export_attempts_csv() -> str:
     """Export attempts joined with drafts as CSV string."""
     output = io.StringIO()
@@ -750,17 +758,17 @@ def export_attempts_csv() -> str:
             )
             for r in cur.fetchall():
                 writer.writerow([
-                    r["timestamp"],
-                    r["attempt_id"],
-                    r["draft_id"],
-                    r["recipient_email"] or "",
-                    r["recipient_name"] or "",
-                    r["recipient_origin"] or "",
-                    r["subject"] or "",
-                    r["status"],
-                    r["provider"] or "",
-                    "true" if r["dry_run"] else "false",
-                    r["error"] or "",
+                    _sanitize_csv_cell(r["timestamp"]),
+                    _sanitize_csv_cell(r["attempt_id"]),
+                    _sanitize_csv_cell(r["draft_id"]),
+                    _sanitize_csv_cell(r["recipient_email"] or ""),
+                    _sanitize_csv_cell(r["recipient_name"] or ""),
+                    _sanitize_csv_cell(r["recipient_origin"] or ""),
+                    _sanitize_csv_cell(r["subject"] or ""),
+                    _sanitize_csv_cell(r["status"]),
+                    _sanitize_csv_cell(r["provider"] or ""),
+                    _sanitize_csv_cell("true" if r["dry_run"] else "false"),
+                    _sanitize_csv_cell(r["error"] or ""),
                 ])
     except Exception as exc:
         logger.warning(f"Error exporting attempts CSV: {exc}")

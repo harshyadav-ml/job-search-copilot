@@ -13,17 +13,54 @@ import type { TailoringRun } from "@/types";
 // In-memory cache for fast file serving
 const _PDF_BUFFER_CACHE = new Map<string, { buffer: Buffer; contentType: string }>();
 
+export const RUN_ID_REGEX = /^run_[a-f0-9]+$/i;
+export const ALLOWED_EXPORT_FILENAMES = new Set([
+  "tailored-resume.pdf",
+  "comparison.pdf",
+  "tailoring-comparison.pdf",
+]);
+
+export function resolveExportBaseDir(): string {
+  const configured = process.env.FILE_STORAGE_PATH?.trim();
+  return path.resolve(configured || path.join(process.cwd(), "var", "exports"));
+}
+
+export function sanitizeContentDispositionFilename(filename: string): string {
+  const base = path.basename(filename);
+  const clean = base.replace(/[^a-zA-Z0-9._-]/g, "_");
+  return clean || "document.pdf";
+}
+
+export function resolveSafeExportPath(
+  runId: string,
+  filename: string
+): { baseDir: string; runDir: string; filePath: string } | null {
+  if (!RUN_ID_REGEX.test(runId) || !ALLOWED_EXPORT_FILENAMES.has(filename)) {
+    return null;
+  }
+  const baseDir = resolveExportBaseDir();
+  const runDir = path.resolve(baseDir, runId);
+  const filePath = path.resolve(runDir, filename);
+  if (!filePath.startsWith(baseDir + path.sep)) {
+    return null;
+  }
+  return { baseDir, runDir, filePath };
+}
+
 export function getCachedPdf(runId: string, filename: string): { buffer: Buffer; contentType: string } | null {
+  const safePath = resolveSafeExportPath(runId, filename);
+  if (!safePath) {
+    return null;
+  }
+
   const key = `${runId}:${filename}`;
   if (_PDF_BUFFER_CACHE.has(key)) {
     return _PDF_BUFFER_CACHE.get(key)!;
   }
 
-  // Check filesystem
-  const exportsDir = path.join(process.cwd(), "public", "exports", runId);
-  const filePath = path.join(exportsDir, filename);
-  if (fs.existsSync(filePath)) {
-    const buffer = fs.readFileSync(filePath);
+  // Check filesystem outside public/
+  if (fs.existsSync(safePath.filePath)) {
+    const buffer = fs.readFileSync(safePath.filePath);
     return { buffer, contentType: "application/pdf" };
   }
 
@@ -31,15 +68,19 @@ export function getCachedPdf(runId: string, filename: string): { buffer: Buffer;
 }
 
 export function cachePdf(runId: string, filename: string, buffer: Buffer): void {
+  const safePath = resolveSafeExportPath(runId, filename);
+  if (!safePath) {
+    return;
+  }
+
   const key = `${runId}:${filename}`;
   _PDF_BUFFER_CACHE.set(key, { buffer, contentType: "application/pdf" });
 
   try {
-    const exportsDir = path.join(process.cwd(), "public", "exports", runId);
-    if (!fs.existsSync(exportsDir)) {
-      fs.mkdirSync(exportsDir, { recursive: true });
+    if (!fs.existsSync(safePath.runDir)) {
+      fs.mkdirSync(safePath.runDir, { recursive: true });
     }
-    fs.writeFileSync(path.join(exportsDir, filename), buffer);
+    fs.writeFileSync(safePath.filePath, buffer);
   } catch (err) {
     console.warn(`[pdf-server] Warning: could not write PDF to disk for run ${runId}:`, err);
   }
@@ -310,13 +351,12 @@ export async function generateServerPdfs(
     comparisonBuffer = buildComparisonFallbackPdf(run);
   }
 
-  cachePdf(runId, "tailored.pdf", tailoredBuffer);
   cachePdf(runId, "tailored-resume.pdf", tailoredBuffer);
   cachePdf(runId, "comparison.pdf", comparisonBuffer);
   cachePdf(runId, "tailoring-comparison.pdf", comparisonBuffer);
 
   return {
     tailored_pdf_url: `/v1/tailor-runs/${runId}/files/tailored-resume.pdf`,
-    comparison_pdf_url: `/v1/tailor-runs/${runId}/files/tailoring-comparison.pdf`,
+    comparison_pdf_url: `/v1/tailor-runs/${runId}/files/comparison.pdf`,
   };
 }

@@ -32,7 +32,7 @@ export async function GET(
     }
 
     const runId = detailed.run_id;
-    const filename = type === "comparison" ? "tailoring-comparison.pdf" : "tailored-resume.pdf";
+    const filename = type === "comparison" ? "comparison.pdf" : "tailored-resume.pdf";
     const safeCompanySlug = (detailed.job?.company || "role")
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "-")

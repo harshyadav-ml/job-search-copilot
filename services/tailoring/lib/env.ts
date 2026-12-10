@@ -23,7 +23,7 @@ const tailoringEnvSchema = z.object({
   GROQ_MODEL: z.string().default("openai/gpt-oss-120b"),
   LLM_TIMEOUT: z.coerce.number().positive().default(30),
   LLM_MAX_CONCURRENCY: z.coerce.number().positive().default(2),
-  FILE_STORAGE_PATH: z.string().default("./public/exports"),
+  FILE_STORAGE_PATH: z.string().default("./var/exports"),
   CORS_ALLOWED_ORIGINS: z.string().default("http://localhost:3000"),
   PORT: z.coerce.number().default(8002),
 });

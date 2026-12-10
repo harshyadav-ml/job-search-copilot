@@ -1030,6 +1030,44 @@ test("HTTP Route: Full Tailoring Run lifecycle (POST run -> GET run -> POST deci
   });
   assert.equal(fileRes.status, 200);
   assert.equal(fileRes.headers.get("content-type"), "application/pdf");
+
+  const compReq = new NextRequest(`http://localhost/v1/tailor-runs/${accepted.run_id}/files/comparison.pdf`, {
+    headers: TEST_AUTH_HEADERS,
+  });
+  const compRes = await handleGetFile(compReq, {
+    params: { id: accepted.run_id, filename: "comparison.pdf" },
+  });
+  assert.equal(compRes.status, 200);
+  assert.equal(compRes.headers.get("content-type"), "application/pdf");
+});
+
+test("SEC-02: PDF export storage stays outside public/ and rejects path traversal & unapproved filenames", async () => {
+  const { resolveExportBaseDir } = await import("../lib/pdf-server.js");
+  const baseDir = resolveExportBaseDir();
+  assert.ok(!baseDir.includes(`${path.sep}public${path.sep}exports`), "Export base dir must be outside public/");
+
+  // Direct helper checks
+  assert.equal(getCachedPdf("../etc", "tailored-resume.pdf"), null);
+  assert.equal(getCachedPdf("run_0123abcd", "../.env"), null);
+  assert.equal(getCachedPdf("run_0123abcd", "arbitrary.pdf"), null);
+  assert.equal(getCachedPdf("invalid_id", "tailored-resume.pdf"), null);
+
+  // Route handler checks
+  const traversalCases = [
+    { id: "../etc", filename: "tailored-resume.pdf" },
+    { id: "run_0123abcd", filename: "../.env" },
+    { id: "run_0123abcd", filename: "../../package.json" },
+    { id: "run_0123abcd", filename: "tailored.pdf" },
+    { id: "bad_run", filename: "comparison.pdf" },
+  ];
+
+  for (const tc of traversalCases) {
+    const req = new NextRequest(`http://localhost/v1/tailor-runs/${tc.id}/files/${tc.filename}`, {
+      headers: TEST_AUTH_HEADERS,
+    });
+    const res = await handleGetFile(req, { params: tc });
+    assert.equal(res.status, 400, `Expected 400 for id=${tc.id}, filename=${tc.filename}`);
+  }
 });
 
 

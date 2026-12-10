@@ -63,6 +63,16 @@ export function getSafeJobUrl(job: JobUrlInput | null | undefined): string {
     return generatePlatformSearchUrl(source, title, company);
   }
 
+  // Explicitly reject dangerous URI schemes (including whitespace/control-char obfuscated variants)
+  const schemeCheck = rawUrl.replace(/[\u0000-\u0020]+/g, "").toLowerCase();
+  if (
+    schemeCheck.startsWith("javascript:") ||
+    schemeCheck.startsWith("data:") ||
+    schemeCheck.startsWith("vbscript:")
+  ) {
+    return "";
+  }
+
   // Handle protocol-relative URL (e.g. //remoteok.com/...)
   if (rawUrl.startsWith("//")) {
     rawUrl = `https:${rawUrl}`;

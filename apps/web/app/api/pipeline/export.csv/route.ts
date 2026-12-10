@@ -10,6 +10,7 @@ import { NextRequest } from "next/server";
 import { getEventsAsync, getJobAsync } from "@/lib/storage/pipeline-db";
 import { jsonError } from "@/lib/api-response";
 import { checkRateLimit } from "@/lib/rate-limit";
+import { sanitizeCsvCell } from "@/lib/csv";
 
 export async function GET(req: NextRequest) {
   const rate = checkRateLimit(req, 20, 60_000, "pipeline_export_csv");
@@ -55,20 +56,18 @@ export async function GET(req: NextRequest) {
     const runId = (ref.run_id as string) || "";
     const draftId = (ref.draft_id as string) || "";
 
-    const escapeCsv = (str: string) => `"${str.replace(/"/g, '""')}"`;
-
     return [
-      escapeCsv(evt.ts),
-      escapeCsv(recipientEmail),
-      escapeCsv(company),
-      escapeCsv(role),
-      escapeCsv(subject),
-      escapeCsv(status),
-      escapeCsv(errorMsg),
-      escapeCsv(wordCount),
-      escapeCsv(jid),
-      escapeCsv(runId),
-      escapeCsv(draftId),
+      sanitizeCsvCell(evt.ts),
+      sanitizeCsvCell(recipientEmail),
+      sanitizeCsvCell(company),
+      sanitizeCsvCell(role),
+      sanitizeCsvCell(subject),
+      sanitizeCsvCell(status),
+      sanitizeCsvCell(errorMsg),
+      sanitizeCsvCell(wordCount),
+      sanitizeCsvCell(jid),
+      sanitizeCsvCell(runId),
+      sanitizeCsvCell(draftId),
     ].join(",");
   }));
 

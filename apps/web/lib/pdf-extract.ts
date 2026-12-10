@@ -489,12 +489,13 @@ export function extractTextFromPdfBuffer(buffer: Buffer): string {
     }
 
     const sliceBuf = buffer.subarray(dataStart, dataEnd);
+    const MAX_PDF_STREAM_BYTES = 10 * 1024 * 1024;
     let textStream = "";
     try {
-      textStream = zlib.inflateSync(sliceBuf).toString("latin1");
+      textStream = zlib.inflateSync(sliceBuf, { maxOutputLength: MAX_PDF_STREAM_BYTES }).toString("latin1");
     } catch {
       try {
-        textStream = zlib.inflateRawSync(sliceBuf).toString("latin1");
+        textStream = zlib.inflateRawSync(sliceBuf, { maxOutputLength: MAX_PDF_STREAM_BYTES }).toString("latin1");
       } catch {
         textStream = sliceBuf.toString("latin1");
       }

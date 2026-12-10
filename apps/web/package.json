@@ -12,7 +12,7 @@
     "test:phase6": "tsx --test test/phase6.test.ts",
     "test:phase7": "tsx --test test/phase7.test.ts",
     "test:phase8": "tsx --test test/phase8.test.ts",
-    "test:security": "tsx --test test/wave1-security.test.ts"
+    "test:security": "tsx --test test/wave1-security.test.ts test/wave2-security.test.ts"
   },
   "dependencies": {
     "@copilot/contracts": "*",

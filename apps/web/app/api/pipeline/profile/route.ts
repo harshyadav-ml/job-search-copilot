@@ -20,6 +20,8 @@ import {
 import { extractResumeSnapshot } from "@/lib/matching";
 import { extractTextFromPdfBuffer, isCorruptOrBinaryResume } from "@/lib/pdf-extract";
 
+const MAX_RESUME_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MB
+
 function normalizeResumeText(text: string): string {
   return text
     .replace(/\r\n/g, "\n")
@@ -43,6 +45,18 @@ export async function POST(req: NextRequest) {
     let providedEmail: string | undefined;
 
     if (contentType.includes("multipart/form-data")) {
+      const contentLengthHeader = req.headers.get("content-length");
+      if (contentLengthHeader) {
+        const declaredLength = Number(contentLengthHeader);
+        if (Number.isFinite(declaredLength) && declaredLength > MAX_RESUME_UPLOAD_BYTES + 1024 * 1024) {
+          return jsonError(
+            "file_too_large",
+            "Uploaded file exceeds the 5 MB size limit.",
+            413
+          );
+        }
+      }
+
       const formData = await req.formData();
       const uploaded = formData.get("file");
       const formText = formData.get("resume_text");
@@ -71,9 +85,24 @@ export async function POST(req: NextRequest) {
 
       if (uploaded && typeof uploaded === "object" && "arrayBuffer" in uploaded) {
         const fileObj = uploaded as File;
+        if (typeof fileObj.size === "number" && fileObj.size > MAX_RESUME_UPLOAD_BYTES) {
+          return jsonError(
+            "file_too_large",
+            "Uploaded file exceeds the 5 MB size limit.",
+            413
+          );
+        }
+
         const fileName = (fileObj.name || "").toLowerCase();
         const fileType = (fileObj.type || "").toLowerCase();
         const buffer = Buffer.from(await fileObj.arrayBuffer());
+        if (buffer.byteLength > MAX_RESUME_UPLOAD_BYTES) {
+          return jsonError(
+            "file_too_large",
+            "Uploaded file exceeds the 5 MB size limit.",
+            413
+          );
+        }
 
         if (fileType === "application/pdf" || fileName.endsWith(".pdf")) {
           resumeText = extractTextFromPdfBuffer(buffer);
