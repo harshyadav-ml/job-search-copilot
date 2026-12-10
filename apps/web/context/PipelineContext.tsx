@@ -26,6 +26,7 @@ import React, {
   useRef,
   useState,
 } from "react";
+import { usePathname, useRouter } from "next/navigation";
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -85,6 +86,7 @@ interface PipelineContextValue {
     dailyRemaining: number;
     sessionRemaining: number;
     outreachOnline: boolean;
+    allowLiveDispatch: boolean;
   };
   refreshOutreachStatus: () => Promise<void>;
   /** Start a new search — delegates lifecycle management to the context. */
@@ -112,7 +114,7 @@ const PipelineContext = createContext<PipelineContextValue>({
   isDryRun: true,
   setIsDryRun: () => {},
   toggleDryRun: () => {},
-  outreachLimits: { dailyRemaining: 10, sessionRemaining: 5, outreachOnline: false },
+  outreachLimits: { dailyRemaining: 10, sessionRemaining: 5, outreachOnline: false, allowLiveDispatch: false },
   refreshOutreachStatus: async () => {},
   startSearch: async () => {},
   refreshJobs: async () => {},
@@ -128,6 +130,8 @@ const POLL_INTERVAL_MS = 2500; // How often to poll while search is running
 const MAX_POLL_ATTEMPTS = 60;  // 60 × 2.5s = 2.5 minutes max
 
 export function PipelineProvider({ children }: { children: React.ReactNode }) {
+  const pathname = usePathname();
+  const router = useRouter();
   const [isSearching, setIsSearching] = useState(false);
   const [searchPhase, setSearchPhase] = useState<SearchPhase>("idle");
   const [lastSearchFoundCount, setLastSearchFoundCount] = useState(0);
@@ -143,7 +147,30 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
     dailyRemaining: 10,
     sessionRemaining: 5,
     outreachOnline: false,
+    allowLiveDispatch: false,
   });
+
+  // Refs for the polling interval and auth rehydration
+  const pollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const pollAttemptsRef = useRef(0);
+  const didRehydrateRef = useRef(false);
+
+  const stopPolling = useCallback(() => {
+    if (pollIntervalRef.current) {
+      clearInterval(pollIntervalRef.current);
+      pollIntervalRef.current = null;
+    }
+    pollAttemptsRef.current = 0;
+  }, []);
+
+  const handleUnauthorized = useCallback(() => {
+    stopPolling();
+    setIsSearching(false);
+    didRehydrateRef.current = false;
+    if (pathname !== "/unlock") {
+      router.push("/unlock");
+    }
+  }, [pathname, router, stopPolling]);
 
   const setIsDryRun = useCallback((value: boolean) => {
     setIsDryRunState(value);
@@ -163,8 +190,13 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const refreshOutreachStatus = useCallback(async () => {
+    if (pathname === "/unlock") return;
     try {
       const res = await fetch("/api/pipeline/status", { cache: "no-store" });
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
       if (res.ok) {
         const data = await res.json();
         const isOnline = Boolean(data.outreach_online);
@@ -178,28 +210,22 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
               ? data.session_sends_remaining
               : prev.sessionRemaining,
           outreachOnline: isOnline,
+          allowLiveDispatch: isOnline ? Boolean(data.allow_live_dispatch) : prev.allowLiveDispatch,
         }));
       }
     } catch {}
-  }, []);
-
-  // Refs for the polling interval — not stored in state so they don't cause re-renders
-  const pollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const pollAttemptsRef = useRef(0);
+  }, [handleUnauthorized, pathname]);
 
   // ── Helpers ───────────────────────────────────────────────────────────────
 
-  const stopPolling = useCallback(() => {
-    if (pollIntervalRef.current) {
-      clearInterval(pollIntervalRef.current);
-      pollIntervalRef.current = null;
-    }
-    pollAttemptsRef.current = 0;
-  }, []);
-
   const refreshJobs = useCallback(async () => {
+    if (pathname === "/unlock") return;
     try {
       const res = await fetch("/api/pipeline/jobs");
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
       if (res.ok) {
         const data = await res.json();
         if (Array.isArray(data.jobs)) {
@@ -209,7 +235,7 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // Non-fatal
     }
-  }, []);
+  }, [handleUnauthorized, pathname]);
 
   // ── Core polling function ─────────────────────────────────────────────────
 
@@ -226,6 +252,10 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
 
       try {
         const res = await fetch(`/api/pipeline/search/${searchId}`);
+        if (res.status === 401) {
+          handleUnauthorized();
+          return;
+        }
         if (!res.ok) return;
 
         const data = await res.json();
@@ -275,7 +305,7 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
         // Keep polling on transient errors
       }
     },
-    [stopPolling, refreshJobs]
+    [stopPolling, refreshJobs, handleUnauthorized]
   );
 
   // ── startSearch ───────────────────────────────────────────────────────────
@@ -306,6 +336,10 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
           body: JSON.stringify({ query, sources, limit_per_source: limitPerSource }),
         });
 
+        if (res.status === 401) {
+          handleUnauthorized();
+          return;
+        }
         if (!res.ok) {
           const errJson = await res.json().catch(() => null);
           throw new Error(
@@ -337,7 +371,7 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
         pollSearch(searchId);
       }, POLL_INTERVAL_MS);
     },
-    [stopPolling, pollSearch]
+    [stopPolling, pollSearch, handleUnauthorized]
   );
 
   // ── Rehydrate on mount ────────────────────────────────────────────────────
@@ -353,9 +387,18 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
         if (parsed?.query) setActiveSearchQuery(parsed.query);
       }
     } catch {}
+
+    if (pathname === "/unlock") {
+      stopPolling();
+      setIsSearching(false);
+      didRehydrateRef.current = false;
+      return;
+    }
+    if (didRehydrateRef.current) return;
+    didRehydrateRef.current = true;
     refreshJobs();
     refreshOutreachStatus();
-  }, [refreshJobs, refreshOutreachStatus]);
+  }, [pathname, refreshJobs, refreshOutreachStatus, stopPolling]);
 
   // ── Cleanup on unmount (page navigation outside the app won't trigger this) ──
 

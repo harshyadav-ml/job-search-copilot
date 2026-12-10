@@ -81,30 +81,23 @@ export async function GET(req: NextRequest) {
       await syncSearchJobsToPipelineAsync(searchId);
     }
     const rawPipelineJobs = await listPipelineJobsAsync({ state, profileId });
-    const pipelineJobs = searchId
-      ? (() => {
-          return null;
-        })()
+    const searchJobIds = searchId ? await getJobIdsBySearchIdAsync(searchId) : null;
+    const scopedPipelineJobs = searchJobIds
+      ? rawPipelineJobs.filter((pj) => searchJobIds.has(pj.job_id))
       : rawPipelineJobs;
-    const searchScopedJobs = searchId
-      ? await (async () => {
-          const searchJobIds = await getJobIdsBySearchIdAsync(searchId);
-          return rawPipelineJobs.filter((pj) => searchJobIds.has(pj.job_id));
-        })()
-      : pipelineJobs!;
     const scoreUpdates: Array<{ job_id: string; match_score: number }> = [];
     const computedAnalysis = new Map<string, MatchAnalysis>();
     const effectiveScores = new Map<string, number | null>();
 
     // Only fetch full job records up front for rows missing a persisted match_score
     const jobsToScoreIds = profileInput
-      ? searchScopedJobs
-          .filter((pj) => pj.match_score === null || pj.match_score === undefined)
-          .map((pj) => pj.job_id)
+      ? scopedPipelineJobs
+        .filter((pj) => pj.match_score === null || pj.match_score === undefined)
+        .map((pj) => pj.job_id)
       : [];
     const jobsMap = jobsToScoreIds.length > 0 ? await getJobsMapAsync(jobsToScoreIds) : new Map();
 
-    for (const pj of searchScopedJobs) {
+    for (const pj of scopedPipelineJobs) {
       const hasPersistedScore = pj.match_score !== null && pj.match_score !== undefined;
       if (profileInput) {
         if (hasPersistedScore) {
@@ -139,14 +132,14 @@ export async function GET(req: NextRequest) {
     }
 
     if (scoreUpdates.length > 0) {
-      batchUpdateMatchScoresAsync(scoreUpdates).catch(() => {});
+      batchUpdateMatchScoresAsync(scoreUpdates).catch(() => { });
     }
 
     const orderedJobs = hasResume
-      ? [...searchScopedJobs].sort(
-          (a, b) => (effectiveScores.get(b.job_id) ?? -1) - (effectiveScores.get(a.job_id) ?? -1)
-        )
-      : searchScopedJobs;
+      ? [...scopedPipelineJobs].sort(
+        (a, b) => (effectiveScores.get(b.job_id) ?? -1) - (effectiveScores.get(a.job_id) ?? -1)
+      )
+      : scopedPipelineJobs;
 
     const total = orderedJobs.length;
     const pagedJobs = orderedJobs.slice(offset, offset + limit);
@@ -170,16 +163,16 @@ export async function GET(req: NextRequest) {
         cachedAnalysis ??
         (profileInput && jobListing
           ? computeJobMatch(
-              {
-                title: jobListing.title || "Role",
-                company: jobListing.company,
-                description: jobListing.description,
-                tags: jobListing.tags,
-                source: jobListing.source,
-                location: jobListing.location,
-              },
-              profileInput
-            )
+            {
+              title: jobListing.title || "Role",
+              company: jobListing.company,
+              description: jobListing.description,
+              tags: jobListing.tags,
+              source: jobListing.source,
+              location: jobListing.location,
+            },
+            profileInput
+          )
           : undefined);
       const isPostTailor = POST_TAILOR_STATES.has(pj.state);
 
@@ -189,8 +182,8 @@ export async function GET(req: NextRequest) {
         ? cachedAnalysis
           ? cachedAnalysis.explanation
           : isPostTailor
-          ? "Updated from tailored resume evaluation."
-          : skillAnalysis?.explanation || "Match score loaded from saved resume evaluation."
+            ? "Updated from tailored resume evaluation."
+            : skillAnalysis?.explanation || "Match score loaded from saved resume evaluation."
         : "Drop or paste your resume to calculate personalized match scores.";
 
       return {

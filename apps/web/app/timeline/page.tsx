@@ -2,6 +2,7 @@
 
 import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   Search,
   ArrowUpRight,
@@ -224,6 +225,7 @@ function buildDayBuckets(events: TimelineEvent[]): DayBucket[] {
 }
 
 export default function TimelinePage() {
+  const router = useRouter();
   const { isSearching, progressText, searchStatus } = usePipeline();
   const [events, setEvents] = useState<TimelineEvent[]>([]);
   const [journeys, setJourneys] = useState<JobJourney[]>([]);
@@ -231,12 +233,22 @@ export default function TimelinePage() {
   const [searchQuery, setSearchQuery] = useState("");
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [exportingCsv, setExportingCsv] = useState(false);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const liveRefreshRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const fetchTimeline = async () => {
     try {
       const res = await fetch("/api/pipeline/timeline?limit=150", { cache: "no-store" });
+      if (res.status === 401) {
+        router.push("/unlock");
+        return;
+      }
+      if (res.status === 429) {
+        setErrorBanner("Rate limit reached while refreshing timeline. Please wait a moment.");
+        return;
+      }
       if (res.ok) {
         const data = await res.json();
         setEvents(data.events || []);
@@ -318,18 +330,71 @@ export default function TimelinePage() {
 
   const handleDeleteEvents = async (groupId: string, eventIds: string[]) => {
     setDeletingId(groupId);
+    setErrorBanner(null);
     try {
       const res = await fetch("/api/pipeline/timeline", {
         method: "DELETE",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ event_ids: eventIds }),
       });
+      if (res.status === 401) {
+        router.push("/unlock");
+        return;
+      }
       if (res.ok) {
         const idSet = new Set(eventIds);
         setEvents((prev) => prev.filter((e) => !idSet.has(e.event_id)));
+      } else {
+        const err = await res.json().catch(() => null);
+        if (res.status === 409) {
+          setErrorBanner(
+            err?.error?.message ||
+              "Audit timeline events are immutable and cannot be deleted."
+          );
+        } else if (res.status === 429) {
+          setErrorBanner("Too many delete requests. Please wait a moment and try again.");
+        } else {
+          setErrorBanner(err?.error?.message || `Could not delete event (HTTP ${res.status}).`);
+        }
       }
+    } catch (err) {
+      setErrorBanner((err as Error).message || "Failed to delete timeline event.");
     } finally {
       setDeletingId(null);
+    }
+  };
+
+  const handleExportCsv = async () => {
+    setExportingCsv(true);
+    setErrorBanner(null);
+    try {
+      const res = await fetch("/api/pipeline/export.csv", { cache: "no-store" });
+      if (res.status === 401) {
+        router.push("/unlock");
+        return;
+      }
+      if (!res.ok) {
+        const err = await res.json().catch(() => null);
+        setErrorBanner(
+          res.status === 429
+            ? "Rate limit reached while exporting CSV. Please wait a moment."
+            : err?.error?.message || `Failed to export CSV (HTTP ${res.status}).`
+        );
+        return;
+      }
+      const blob = await res.blob();
+      const url = window.URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "pipeline-export.csv";
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.URL.revokeObjectURL(url);
+    } catch (err) {
+      setErrorBanner((err as Error).message || "Failed to download CSV export.");
+    } finally {
+      setExportingCsv(false);
     }
   };
 
@@ -351,6 +416,7 @@ export default function TimelinePage() {
             variant="outline"
             size="sm"
             onClick={() => {
+              setErrorBanner(null);
               setLoading(true);
               fetchTimeline();
             }}
@@ -359,13 +425,41 @@ export default function TimelinePage() {
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} /> Refresh
           </Button>
-          <a href="/api/pipeline/export.csv" download>
-            <Button variant="default" size="sm" className="gap-1.5 text-xs font-semibold rounded-full">
-              <Download className="h-3.5 w-3.5" /> Export CSV
-            </Button>
-          </a>
+          <Button
+            variant="default"
+            size="sm"
+            disabled={exportingCsv}
+            onClick={handleExportCsv}
+            className="gap-1.5 text-xs font-semibold rounded-full"
+          >
+            {exportingCsv ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Download className="h-3.5 w-3.5" />
+            )}
+            Export CSV
+          </Button>
         </div>
       </div>
+
+      {errorBanner && (
+        <div
+          role="alert"
+          className="rounded-xl border border-red-200 bg-red-50/80 px-4 py-3 flex items-center justify-between gap-3 text-xs text-red-800"
+        >
+          <div className="flex items-center gap-2">
+            <AlertCircle className="h-4 w-4 text-red-600 shrink-0" />
+            <span>{errorBanner}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setErrorBanner(null)}
+            className="text-red-500 hover:text-red-800 font-medium cursor-pointer shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Clean Minimal Summary Strip — accurate counts, 3 distinct category accents */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">

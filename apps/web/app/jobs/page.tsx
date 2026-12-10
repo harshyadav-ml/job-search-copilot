@@ -2,6 +2,7 @@
 
 import React, { useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   Briefcase,
   ArrowUpRight,
@@ -52,6 +53,7 @@ function formatErrorSummary(rawError: string | null | undefined): string {
 }
 
 export default function JobsIndexPage() {
+  const router = useRouter();
   const { isSearching, progressText, searchStatus } = usePipeline();
   const [jobs, setJobs] = useState<PipelineJobItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -63,9 +65,17 @@ export default function JobsIndexPage() {
   const loadInbox = async () => {
     try {
       const [jobsRes, inboxRes] = await Promise.all([
-        fetch("/api/pipeline/jobs"),
+        fetch("/api/pipeline/jobs?limit=500"),
         fetch("/api/pipeline/inbox").catch(() => null),
       ]);
+
+      if (jobsRes.status === 401 || inboxRes?.status === 401) {
+        router.push("/unlock");
+        return;
+      }
+      if (jobsRes.status === 429) {
+        setActionMessage("Rate limit reached while loading jobs. Please wait a moment.");
+      }
 
       const mergedMap = new Map<string, PipelineJobItem>();
 
@@ -158,13 +168,27 @@ export default function JobsIndexPage() {
 
   const handleRetryTailor = async (jobId: string) => {
     setBusyJobId(jobId);
+    setActionMessage(null);
     try {
-      await fetch(`/api/pipeline/jobs/${jobId}/tailor`, {
+      const res = await fetch(`/api/pipeline/jobs/${jobId}/tailor`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ profile_id: "prof_default" }),
       });
+      if (res.status === 401) {
+        router.push("/unlock");
+        return;
+      }
+      if (!res.ok) {
+        const err = await res.json().catch(() => null);
+        setActionMessage(
+          err?.error?.message || err?.message || `Could not restart tailoring (HTTP ${res.status}).`
+        );
+        return;
+      }
       await loadInbox();
+    } catch (err) {
+      setActionMessage((err as Error).message || "Failed to retry tailoring.");
     } finally {
       setBusyJobId(null);
     }
@@ -179,6 +203,10 @@ export default function JobsIndexPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action: "skip" }),
       });
+      if (res.status === 401) {
+        router.push("/unlock");
+        return;
+      }
       if (res.ok) {
         setJobs((prev) => prev.filter((j) => j.job_id !== jobId));
       } else {

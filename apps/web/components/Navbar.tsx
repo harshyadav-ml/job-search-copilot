@@ -12,6 +12,10 @@ export function Navbar() {
   const { isSearching, searchPhase, lastSearchFoundCount, activeSearchJobIds, isDryRun, toggleDryRun, outreachLimits } = usePipeline();
   const liveCount = lastSearchFoundCount > 0 ? lastSearchFoundCount : activeSearchJobIds.length;
 
+  if (pathname === "/unlock") {
+    return null;
+  }
+
   const navItems = [
     { href: "/", label: "Search", icon: Search },
     { href: "/shortlist", label: "Discovered", icon: Compass },

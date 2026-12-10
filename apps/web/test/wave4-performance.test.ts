@@ -263,3 +263,51 @@ test("PERF-01 Jobs Pagination & Persisted Score Reuse: GET /api/pipeline/jobs pa
   assert.equal(page2.jobs[0].job_id, "job_pg_3");
   assert.equal(page2.jobs[0].match_score, 64);
 });
+
+test("Batch B: GET /api/pipeline/jobs preserves top_matches/top_gaps on refresh and supports search_id filtering", async () => {
+  setupInMemoryDb();
+
+  await upsertCandidateProfileAsync({
+    profile_id: "prof_default",
+    candidate: { name: "Jane Doe", email: "jane@example.com" },
+    resume_raw:
+      "Jane Doe — Backend Engineer skilled in Python, TypeScript, FastAPI, PostgreSQL, Docker, and React.",
+    target_roles: ["Backend Engineer"],
+  });
+
+  upsertJob({
+    ...makeJob("job_hist_1", "Older Role", "HistCo", "https://remoteok.com/jobs/20"),
+    search_id: "search_hist",
+    description: "Legacy system",
+  });
+  upsertPipelineJob({ job_id: "job_hist_1", state: "discovered", match_score: 95 });
+
+  upsertJob({
+    ...makeJob("job_live_1", "Backend Engineer", "LiveCo", "https://remoteok.com/jobs/21"),
+    search_id: "search_live_1",
+    description: "Build Python and FastAPI microservices on PostgreSQL with Kubernetes.",
+    tags: ["Python", "FastAPI", "PostgreSQL", "Kubernetes"],
+  });
+  // Persisted score already present (simulates page refresh)
+  upsertPipelineJob({ job_id: "job_live_1", state: "discovered", match_score: 84 });
+
+  const searchReq = new NextRequest(
+    "http://localhost:3000/api/pipeline/jobs?search_id=search_live_1&limit=500"
+  );
+  const searchRes = await handleListJobs(searchReq);
+  assert.equal(searchRes.status, 200);
+  const data = await searchRes.json();
+
+  assert.equal(data.total, 1);
+  assert.equal(data.jobs.length, 1);
+  assert.equal(data.jobs[0].job_id, "job_live_1");
+  assert.equal(data.jobs[0].match_score, 84, "Must preserve persisted match_score");
+  assert.ok(
+    Array.isArray(data.jobs[0].top_matches) && data.jobs[0].top_matches.length > 0,
+    "Must still populate top_matches badges on refresh"
+  );
+  assert.ok(
+    Array.isArray(data.jobs[0].top_gaps) && data.jobs[0].top_gaps.includes("Kubernetes"),
+    "Must still populate top_gaps badges on refresh"
+  );
+});

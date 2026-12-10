@@ -1,7 +1,8 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
-import { useParams } from "next/navigation";
+import React, { useEffect, useRef, useState } from "react";
+import Link from "next/link";
+import { useParams, useRouter } from "next/navigation";
 import {
   Briefcase,
   FileText,
@@ -152,9 +153,12 @@ function formatBulletFlag(flag?: string): { badge: string; detail: string } {
 
 export default function JobWorkspacePage() {
   const params = useParams();
+  const router = useRouter();
   const jobId = params.jobId as string;
 
   const [activeTab, setActiveTab] = useState<"description" | "resume" | "email">("description");
+  const [notFound, setNotFound] = useState<boolean>(false);
+  const tailorPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   // Job Details
   interface ListingContactItem { value: string; origin?: string }
@@ -219,6 +223,10 @@ export default function JobWorkspacePage() {
     setDispatchStatus(`Generating and downloading ${type === "comparison" ? "Comparison" : "Tailored Resume"} PDF...`);
     try {
       const res = await fetch(`/api/pipeline/jobs/${jobId}/pdf?type=${type}`);
+      if (res.status === 401) {
+        router.push("/unlock");
+        return;
+      }
       if (!res.ok) {
         throw new Error(`Failed to fetch ${type} PDF (status ${res.status})`);
       }
@@ -252,9 +260,18 @@ export default function JobWorkspacePage() {
     async function fetchJobDetails() {
       try {
         const res = await fetch(`/api/pipeline/jobs/${jobId}`);
+        if (res.status === 401) {
+          router.push("/unlock");
+          return;
+        }
+        if (res.status === 404) {
+          setNotFound(true);
+          return;
+        }
         if (!res.ok) {
           return;
         }
+        setNotFound(false);
         const data = await res.json();
         if (data.job) {
           setJob(data.job);
@@ -360,10 +377,18 @@ export default function JobWorkspacePage() {
 
     return () => {
       if (timer) clearTimeout(timer);
+      if (tailorPollRef.current) {
+        clearInterval(tailorPollRef.current);
+        tailorPollRef.current = null;
+      }
     };
-  }, [jobId]);
+  }, [jobId, router]);
 
   const handleStartTailor = async () => {
+    if (tailorPollRef.current) {
+      clearInterval(tailorPollRef.current);
+      tailorPollRef.current = null;
+    }
     const previousState = state;
     setState("tailoring");
     setDispatchStatus("Initiating resume tailoring pipeline via Groq LLM...");
@@ -373,6 +398,10 @@ export default function JobWorkspacePage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ profile_id: "prof_default" }),
       });
+      if (res.status === 401) {
+        router.push("/unlock");
+        return;
+      }
       if (res.ok) {
         setDispatchStatus("Tailoring started! Analyzing JD & rewriting bullets via Groq...");
         let attempts = 0;
@@ -380,15 +409,23 @@ export default function JobWorkspacePage() {
           attempts++;
           if (attempts > 90) {
             clearInterval(intervalId);
+            if (tailorPollRef.current === intervalId) tailorPollRef.current = null;
             setDispatchStatus("Tailoring is still finishing on the server — click Refresh or check back shortly.");
             return;
           }
           try {
             const checkRes = await fetch(`/api/pipeline/jobs/${jobId}`);
+            if (checkRes.status === 401) {
+              clearInterval(intervalId);
+              if (tailorPollRef.current === intervalId) tailorPollRef.current = null;
+              router.push("/unlock");
+              return;
+            }
             if (checkRes.ok) {
               const data = await checkRes.json();
               if (data.state && data.state !== "tailoring") {
                 clearInterval(intervalId);
+                if (tailorPollRef.current === intervalId) tailorPollRef.current = null;
                 setState(data.state);
                 if (data.match_score !== undefined && data.match_score !== null) {
                   setMatchScore(data.match_score);
@@ -426,6 +463,7 @@ export default function JobWorkspacePage() {
             // Keep polling
           }
         }, 1500);
+        tailorPollRef.current = intervalId;
       } else {
         const err = await res.json().catch(() => ({}));
         setState(previousState);
@@ -607,6 +645,10 @@ export default function JobWorkspacePage() {
           dry_run: isDryRun,
         }),
       });
+      if (res.status === 401) {
+        router.push("/unlock");
+        return;
+      }
       if (res.ok) {
         const data = await res.json();
         if (data.status === "failed" || data.status === "opted_out") {
@@ -650,6 +692,36 @@ export default function JobWorkspacePage() {
       setIsDispatching(null);
     }
   };
+
+  const trimmedEmailBody = emailBody.trim();
+  const emailWordCount = trimmedEmailBody ? trimmedEmailBody.split(/\s+/).length : 0;
+  const wordCountValid = emailWordCount > 0 && emailWordCount <= 150;
+
+  if (notFound) {
+    return (
+      <div className="max-w-3xl mx-auto py-16 px-4 sm:px-6">
+        <Card className="border-gray-200/90 bg-white rounded-2xl shadow-xs p-8 text-center space-y-4">
+          <div className="h-12 w-12 rounded-2xl bg-red-50 border border-red-100 flex items-center justify-center mx-auto">
+            <AlertTriangle className="h-6 w-6 text-red-600" />
+          </div>
+          <div className="space-y-1.5">
+            <h1 className="text-xl font-bold text-gray-900">Role not found</h1>
+            <p className="text-sm text-gray-500">
+              We couldn&apos;t find a role with ID <code className="text-xs bg-gray-100 px-1.5 py-0.5 rounded">{jobId}</code>.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+            <Link href="/shortlist">
+              <Button variant="outline" size="sm">Back to Discovered</Button>
+            </Link>
+            <Link href="/jobs">
+              <Button size="sm">Open Tailoring &amp; Outreach</Button>
+            </Link>
+          </div>
+        </Card>
+      </div>
+    );
+  }
 
   return (
     <div className="max-w-6xl mx-auto space-y-6 py-2 px-4 sm:px-6">
@@ -827,7 +899,7 @@ export default function JobWorkspacePage() {
       {activeTab === "resume" && (
         <div className="space-y-6">
           <Card className="border-border/60 bg-card/60 backdrop-blur">
-            <CardHeader className="flex flex-row items-center justify-between">
+            <CardHeader className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
                 <CardTitle className="text-lg">Resume Review Gate</CardTitle>
                 <CardDescription>
@@ -835,12 +907,12 @@ export default function JobWorkspacePage() {
                 </CardDescription>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <Button
                   variant="outline"
                   size="sm"
                   onClick={() => handleDownloadPdf("tailored")}
-                  disabled={downloadingPdf !== null}
+                  disabled={bullets.length === 0 || downloadingPdf !== null}
                   className="gap-1.5 text-xs font-medium cursor-pointer"
                 >
                   {downloadingPdf === "tailored" ? (
@@ -854,7 +926,7 @@ export default function JobWorkspacePage() {
                   variant="outline"
                   size="sm"
                   onClick={() => handleDownloadPdf("comparison")}
-                  disabled={downloadingPdf !== null}
+                  disabled={bullets.length === 0 || downloadingPdf !== null}
                   className="gap-1.5 text-xs font-medium cursor-pointer"
                 >
                   {downloadingPdf === "comparison" ? (
@@ -1066,7 +1138,7 @@ export default function JobWorkspacePage() {
                   );
                 }))}
 
-              <div className="flex items-center justify-between p-4 rounded-xl bg-card border border-border/80">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 rounded-xl bg-card border border-border/80">
                 <div className="space-y-1">
                   <div className="font-semibold text-sm">Gate Preconditions:</div>
                   <div className="text-xs text-muted-foreground">
@@ -1123,6 +1195,18 @@ export default function JobWorkspacePage() {
             </CardHeader>
 
             <CardContent className="p-6 space-y-5">
+              {!isDryRun && outreachLimits.outreachOnline && !outreachLimits.allowLiveDispatch && (
+                <div
+                  role="status"
+                  className="rounded-xl border border-amber-200 bg-amber-50/90 px-4 py-3 flex items-start gap-2.5 text-xs text-amber-900"
+                >
+                  <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+                  <span>
+                    <strong>Live Send disabled on server:</strong> <code className="font-mono text-[11px] bg-amber-100 px-1 py-0.5 rounded">ALLOW_LIVE_DISPATCH</code> is set to <code className="font-mono text-[11px] bg-amber-100 px-1 py-0.5 rounded">false</code> on the outreach service. Dispatches will simulate in Dry Run mode instead of sending real emails.
+                  </span>
+                </div>
+              )}
+
               {/* Structured Sender & Recipient Metadata Card */}
               <div className="rounded-2xl border border-gray-200/80 bg-gray-50/55 p-4 sm:p-5 space-y-4">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -1293,8 +1377,19 @@ export default function JobWorkspacePage() {
                   <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 rounded-xl bg-gray-50/80 border border-gray-200/80 text-xs">
                     <span className="font-semibold text-gray-700">Checks:</span>
                     <div className="flex flex-wrap items-center gap-4">
-                      <span className="flex items-center gap-1.5 text-emerald-700 font-medium">
-                        <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" /> Word Count (≤150)
+                      <span
+                        className={
+                          wordCountValid
+                            ? "flex items-center gap-1.5 text-emerald-700 font-medium"
+                            : "flex items-center gap-1.5 text-red-600 font-medium"
+                        }
+                      >
+                        {wordCountValid ? (
+                          <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
+                        ) : (
+                          <XCircle className="h-3.5 w-3.5 text-red-600" />
+                        )}{" "}
+                        Word Count (≤150{emailWordCount > 0 ? `: ${emailWordCount}` : ""})
                       </span>
                       <span className="flex items-center gap-1.5 text-emerald-700 font-medium">
                         <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" /> Single CTA
