@@ -9,6 +9,7 @@ import { NextRequest } from "next/server";
 import {
   listPipelineJobsAsync,
   getJobsMapAsync,
+  getJobIdsBySearchIdAsync,
   batchUpdateMatchScoresAsync,
   getCandidateProfileAsync,
   getLatestSearchAsync,
@@ -43,6 +44,7 @@ export async function GET(req: NextRequest) {
     const url = new URL(req.url);
     const state = url.searchParams.get("state") || undefined;
     const profileId = url.searchParams.get("profile_id") || undefined;
+    const searchId = url.searchParams.get("search_id") || undefined;
     const limit = parsePositiveIntParam(url.searchParams.get("limit"), DEFAULT_JOBS_LIMIT, 1, MAX_JOBS_LIMIT);
     const offset = parsePositiveIntParam(url.searchParams.get("offset"), 0, 0, Number.MAX_SAFE_INTEGER);
 
@@ -75,20 +77,34 @@ export async function GET(req: NextRequest) {
     if (latestSearch?.search_id) {
       await syncSearchJobsToPipelineAsync(latestSearch.search_id);
     }
-    const pipelineJobs = await listPipelineJobsAsync({ state, profileId });
+    if (searchId && searchId !== latestSearch?.search_id) {
+      await syncSearchJobsToPipelineAsync(searchId);
+    }
+    const rawPipelineJobs = await listPipelineJobsAsync({ state, profileId });
+    const pipelineJobs = searchId
+      ? (() => {
+          return null;
+        })()
+      : rawPipelineJobs;
+    const searchScopedJobs = searchId
+      ? await (async () => {
+          const searchJobIds = await getJobIdsBySearchIdAsync(searchId);
+          return rawPipelineJobs.filter((pj) => searchJobIds.has(pj.job_id));
+        })()
+      : pipelineJobs!;
     const scoreUpdates: Array<{ job_id: string; match_score: number }> = [];
     const computedAnalysis = new Map<string, MatchAnalysis>();
     const effectiveScores = new Map<string, number | null>();
 
     // Only fetch full job records up front for rows missing a persisted match_score
     const jobsToScoreIds = profileInput
-      ? pipelineJobs
+      ? searchScopedJobs
           .filter((pj) => pj.match_score === null || pj.match_score === undefined)
           .map((pj) => pj.job_id)
       : [];
     const jobsMap = jobsToScoreIds.length > 0 ? await getJobsMapAsync(jobsToScoreIds) : new Map();
 
-    for (const pj of pipelineJobs) {
+    for (const pj of searchScopedJobs) {
       const hasPersistedScore = pj.match_score !== null && pj.match_score !== undefined;
       if (profileInput) {
         if (hasPersistedScore) {
@@ -127,10 +143,10 @@ export async function GET(req: NextRequest) {
     }
 
     const orderedJobs = hasResume
-      ? [...pipelineJobs].sort(
+      ? [...searchScopedJobs].sort(
           (a, b) => (effectiveScores.get(b.job_id) ?? -1) - (effectiveScores.get(a.job_id) ?? -1)
         )
-      : pipelineJobs;
+      : searchScopedJobs;
 
     const total = orderedJobs.length;
     const pagedJobs = orderedJobs.slice(offset, offset + limit);
@@ -149,17 +165,32 @@ export async function GET(req: NextRequest) {
     const enriched = pagedJobs.map((pj) => {
       const jobListing = jobsMap.get(pj.job_id) ?? null;
       const effectiveScore = effectiveScores.get(pj.job_id) ?? null;
-      const analysis = computedAnalysis.get(pj.job_id);
+      const cachedAnalysis = computedAnalysis.get(pj.job_id);
+      const skillAnalysis =
+        cachedAnalysis ??
+        (profileInput && jobListing
+          ? computeJobMatch(
+              {
+                title: jobListing.title || "Role",
+                company: jobListing.company,
+                description: jobListing.description,
+                tags: jobListing.tags,
+                source: jobListing.source,
+                location: jobListing.location,
+              },
+              profileInput
+            )
+          : undefined);
       const isPostTailor = POST_TAILOR_STATES.has(pj.state);
 
-      const topMatches = analysis ? analysis.top_matches : [];
-      const topGaps = analysis ? analysis.top_gaps : [];
+      const topMatches = skillAnalysis ? skillAnalysis.top_matches : [];
+      const topGaps = skillAnalysis ? skillAnalysis.top_gaps : [];
       const explanation = profileInput
-        ? analysis
-          ? analysis.explanation
+        ? cachedAnalysis
+          ? cachedAnalysis.explanation
           : isPostTailor
           ? "Updated from tailored resume evaluation."
-          : "Match score loaded from saved resume evaluation."
+          : skillAnalysis?.explanation || "Match score loaded from saved resume evaluation."
         : "Drop or paste your resume to calculate personalized match scores.";
 
       return {

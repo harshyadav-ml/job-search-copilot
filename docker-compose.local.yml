@@ -11,8 +11,6 @@
 #   docker compose -f docker-compose.local.yml down -v   # full teardown
 # ==============================================================================
 
-version: "3.9"
-
 volumes:
   postgres_data:
   tailoring_files:
@@ -35,7 +33,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
     ports:
-      - "5432:5432"            # exposed so psql / Prisma Studio work from host
+      - "127.0.0.1:5432:5432"            # exposed so psql / Prisma Studio work from host
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -83,7 +81,7 @@ services:
       DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-job_pipeline}
       CORS_ALLOWED_ORIGINS: "http://localhost:3000"
     ports:
-      - "8001:8001"
+      - "127.0.0.1:8001:8001"
     # Chrome shared memory — required even by API for health-check startup
     shm_size: "512m"
     depends_on:
@@ -108,6 +106,12 @@ services:
       DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-job_pipeline}
     # Chrome requires at least 512 MB of /dev/shm; default Docker limit is 64 MB
     shm_size: "512m"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import glob; assert any('src.worker' in open(p,'rb').read().decode(errors='ignore') for p in glob.glob('/proc/[0-9]*/cmdline'))"]
+      interval: 30s
+      timeout: 10s
+      start_period: 15s
+      retries: 3
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -129,7 +133,7 @@ services:
     volumes:
       - tailoring_files:/var/lib/tailoring/files
     ports:
-      - "8002:8002"
+      - "127.0.0.1:8002:8002"
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -150,6 +154,12 @@ services:
       DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-job_pipeline}
     volumes:
       - tailoring_files:/var/lib/tailoring/files
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://localhost:8092',r=>{process.exit(r.statusCode===200?0:1)})"]
+      interval: 30s
+      timeout: 10s
+      start_period: 15s
+      retries: 3
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -172,7 +182,7 @@ services:
     volumes:
       - outreach_state:/var/lib/outreach
     ports:
-      - "8003:8003"
+      - "127.0.0.1:8003:8003"
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -193,6 +203,12 @@ services:
       DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-job_pipeline}
     volumes:
       - outreach_state:/var/lib/outreach
+    healthcheck:
+      test: ["CMD", "python", "-c", "import glob; assert any('src.closer.worker' in open(p,'rb').read().decode(errors='ignore') for p in glob.glob('/proc/[0-9]*/cmdline'))"]
+      interval: 30s
+      timeout: 10s
+      start_period: 15s
+      retries: 3
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -217,7 +233,7 @@ services:
       TAILORING_URL: "http://tailoring:8002"
       OUTREACH_URL:  "http://outreach:8003"
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     depends_on:
       - discovery
       - tailoring

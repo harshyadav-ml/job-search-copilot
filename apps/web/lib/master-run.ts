@@ -12,7 +12,7 @@
 import { DiscoveryClient, TailoringClient, OutreachClient } from "./clients";
 import { GatewayOrchestrator } from "./orchestrator";
 import {
-  getPipelineJob,
+  getPipelineJobAsync,
   listPipelineJobs,
   listPipelineJobsAsync,
   recordEventAsync,
@@ -97,6 +97,19 @@ export function getDailyTailoredCount(): number {
     return row?.count ?? 0;
   } catch {
     return 0;
+  }
+}
+
+export async function getDailyTailoredCountAsync(): Promise<number> {
+  try {
+    const jobs = await listPipelineJobsAsync();
+    const today = new Date().toISOString().slice(0, 10);
+    const excluded = new Set(["discovered", "matched", "shortlisted"]);
+    return jobs.filter(
+      (j) => !excluded.has(j.state) && (j.updated_at || "").slice(0, 10) >= today
+    ).length;
+  } catch {
+    return getDailyTailoredCount();
   }
 }
 
@@ -233,7 +246,7 @@ export async function masterRun(
       tailored_count: 0,
       failed_count: 0,
       aborted: false,
-      inbox: buildInbox(profileId),
+      inbox: await buildInboxAsync(profileId),
     };
   }
 
@@ -244,7 +257,7 @@ export async function masterRun(
 
   // ── Step 3: Select top matches (match_score >= threshold) ───────────────────
   // Calculate remaining daily allowance
-  const todayTailored = getDailyTailoredCount();
+  const todayTailored = await getDailyTailoredCountAsync();
   const dailyRemaining = Math.max(0, dailyCeiling - todayTailored);
   const effectiveMax = Math.min(maxAutoTailor, dailyRemaining);
 
@@ -256,7 +269,7 @@ export async function masterRun(
   const picksToTailor: Array<{ job_id: string; match_score: number }> = [];
   for (const pick of eligiblePicks) {
     if (picksToTailor.length >= effectiveMax) break;
-    const pJob = getPipelineJob(pick.job_id);
+    const pJob = await getPipelineJobAsync(pick.job_id);
     // If not already tailored or beyond
     if (pJob && (pJob.state === "discovered" || pJob.state === "matched" || pJob.state === "shortlisted")) {
       picksToTailor.push({ job_id: pick.job_id, match_score: pick.match_score });
@@ -264,7 +277,7 @@ export async function masterRun(
   }
 
   for (const pick of picksToTailor) {
-    const current = getPipelineJob(pick.job_id);
+    const current = await getPipelineJobAsync(pick.job_id);
     if (current && current.state === "matched") {
       await orchestrator.shortlistJob(pick.job_id);
     }
@@ -313,7 +326,7 @@ export async function masterRun(
   }
 
   // Return review inbox containing jobs awaiting human attention
-  const inbox = buildInbox(profileId);
+  const inbox = await buildInboxAsync(profileId);
 
   return {
     search_id: searchId,

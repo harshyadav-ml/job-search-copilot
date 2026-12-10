@@ -71,6 +71,9 @@ export default function ShortlistPage() {
     activeSearchJobIds,
   } = usePipeline();
   const [jobs, setJobs] = useState<JobRow[]>([]);
+  const [totalJobs, setTotalJobs] = useState<number>(0);
+  const [hasMoreJobs, setHasMoreJobs] = useState<boolean>(false);
+  const [loadingMore, setLoadingMore] = useState<boolean>(false);
   const [latestSearch, setLatestSearch] = useState<{ search_id: string; query: string } | null>(null);
   const [viewMode, setViewMode] = useState<"live" | "in_progress" | "all">("live");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -91,11 +94,23 @@ export default function ShortlistPage() {
   const [resumeError, setResumeError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const fetchJobs = useCallback(async () => {
-    if (isFetchingJobsRef.current) return;
-    isFetchingJobsRef.current = true;
+  const fetchJobs = useCallback(async (offsetToAppend = 0) => {
+    if (isFetchingJobsRef.current && offsetToAppend === 0) return;
+    if (offsetToAppend === 0) {
+      isFetchingJobsRef.current = true;
+    } else {
+      setLoadingMore(true);
+    }
     try {
-      const res = await fetch("/api/pipeline/jobs", { cache: "no-store" });
+      const res = await fetch(`/api/pipeline/jobs?limit=500&offset=${offsetToAppend}`, { cache: "no-store" });
+      if (res.status === 401) {
+        router.push("/unlock");
+        return;
+      }
+      if (res.status === 429) {
+        setActionStatus("Rate limit reached while loading jobs — please wait a moment and try again.");
+        return;
+      }
       if (res.ok) {
         const data = await res.json();
         if (typeof data.has_resume === "boolean") {
@@ -104,22 +119,60 @@ export default function ShortlistPage() {
         if (data.latest_search?.search_id) {
           setLatestSearch(data.latest_search);
         }
-        if (Array.isArray(data.jobs)) {
-          setJobs(data.jobs);
-          setLoading(false);
-          return;
+        const total = typeof data.total === "number" ? data.total : (Array.isArray(data.jobs) ? data.jobs.length : 0);
+        setTotalJobs(total);
+        setHasMoreJobs(Boolean(data.has_more));
+
+        let nextJobs: JobRow[] = Array.isArray(data.jobs) ? data.jobs : [];
+        const liveSearchTarget = activeSearchId || data.latest_search?.search_id || null;
+        if (offsetToAppend === 0 && data.has_more && liveSearchTarget) {
+          try {
+            const liveRes = await fetch(
+              `/api/pipeline/jobs?search_id=${encodeURIComponent(liveSearchTarget)}&limit=500`,
+              { cache: "no-store" }
+            );
+            if (liveRes.ok) {
+              const liveData = await liveRes.json();
+              if (Array.isArray(liveData.jobs) && liveData.jobs.length > 0) {
+                const seen = new Set(nextJobs.map((j) => j.job_id));
+                const extras = (liveData.jobs as JobRow[]).filter((j) => !seen.has(j.job_id));
+                if (extras.length > 0) {
+                  nextJobs = [...extras, ...nextJobs];
+                }
+              }
+            }
+          } catch {}
         }
+
+        if (offsetToAppend > 0) {
+          setJobs((prev) => {
+            const seen = new Set(prev.map((j) => j.job_id));
+            return [...prev, ...nextJobs.filter((j) => !seen.has(j.job_id))];
+          });
+        } else {
+          setJobs(nextJobs);
+        }
+        setLoading(false);
+        return;
       }
     } catch {}
     finally {
-      isFetchingJobsRef.current = false;
+      if (offsetToAppend === 0) {
+        isFetchingJobsRef.current = false;
+      } else {
+        setLoadingMore(false);
+      }
     }
     setLoading(false);
-  }, []);
+  }, [activeSearchId, router]);
 
   const checkProfile = useCallback(async () => {
     try {
       const res = await fetch("/api/pipeline/profile");
+      if (res.status === 401) {
+        router.push("/unlock");
+        return;
+      }
       if (res.ok) {
         const data = await res.json();
         setHasResume(Boolean(data.has_resume));
@@ -130,7 +183,7 @@ export default function ShortlistPage() {
         }
       }
     } catch {}
-  }, []);
+  }, [router]);
 
   // Initial load
   useEffect(() => {
@@ -148,6 +201,15 @@ export default function ShortlistPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ resume_text: textToSave }),
       });
+      if (res.status === 401) {
+        router.push("/unlock");
+        return;
+      }
+      if (res.status === 413) {
+        setResumeError("Resume text exceeds the 5 MB upload limit. Please shorten it and try again.");
+        setShowResumeModal(true);
+        return;
+      }
       const data = await res.json().catch(() => null);
       if (res.ok && data) {
         setHasResume(true);
@@ -166,8 +228,19 @@ export default function ShortlistPage() {
     }
   };
 
+  const MAX_RESUME_FILE_BYTES = 5 * 1024 * 1024;
+
   const processResumeFile = async (file: File) => {
     setResumeError(null);
+    if (file.size > MAX_RESUME_FILE_BYTES) {
+      const sizeMb = (file.size / (1024 * 1024)).toFixed(1);
+      setResumeError(
+        `Resume file is too large (${sizeMb} MB). Maximum allowed size is 5 MB.`
+      );
+      setShowResumeModal(true);
+      return;
+    }
+
     const lowerName = file.name.toLowerCase();
     if (file.type === "text/plain" || lowerName.endsWith(".txt")) {
       const text = await file.text();
@@ -185,6 +258,15 @@ export default function ShortlistPage() {
           method: "POST",
           body: formData,
         });
+        if (res.status === 401) {
+          router.push("/unlock");
+          return;
+        }
+        if (res.status === 413) {
+          setResumeError("Resume PDF exceeds the 5 MB server upload limit. Please compress or paste text.");
+          setShowResumeModal(true);
+          return;
+        }
         const data = await res.json().catch(() => null);
         if (res.ok && data) {
           setResumeText(data.resume_text || data.resume_preview || "");
@@ -349,6 +431,10 @@ export default function ShortlistPage() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ profile_id: "prof_default" }),
         });
+        if (tailorRes.status === 401) {
+          router.push("/unlock");
+          return;
+        }
         if (tailorRes.ok) {
           started++;
         } else {
@@ -704,7 +790,7 @@ export default function ShortlistPage() {
                 : "text-muted-foreground hover:text-foreground"
             }`}
           >
-            All History ({jobs.length})
+            All History ({totalJobs > jobs.length ? `${jobs.length}/${totalJobs}` : jobs.length})
           </button>
         </div>
 
@@ -923,6 +1009,30 @@ export default function ShortlistPage() {
             </tbody>
           </table>
         </div>
+        {viewMode === "all" && hasMoreJobs && (
+          <div className="border-t border-gray-100 px-4 py-3 flex items-center justify-between bg-gray-50/40">
+            <span className="text-xs text-muted-foreground font-sans">
+              Showing {jobs.length} of {totalJobs} historical roles
+            </span>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              disabled={loadingMore}
+              onClick={() => fetchJobs(jobs.length)}
+              className="text-xs h-8"
+            >
+              {loadingMore ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" />
+                  Loading...
+                </>
+              ) : (
+                "Load more history"
+              )}
+            </Button>
+          </div>
+        )}
       </Card>
     </div>
   );

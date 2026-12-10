@@ -11,8 +11,6 @@
 # See scripts/deploy.sh for the automated release helper.
 # ==============================================================================
 
-version: "3.9"
-
 # ── Named volumes ───────────────────────────────────────────────────────────────
 volumes:
   tailoring_files:   # Generated PDFs (mounted into tailoring api + worker)
@@ -90,6 +88,12 @@ services:
     shm_size: "1gb"
     networks:
       - internal
+    healthcheck:
+      test: ["CMD", "python", "-c", "import glob; assert any('src.worker' in open(p,'rb').read().decode(errors='ignore') for p in glob.glob('/proc/[0-9]*/cmdline'))"]
+      interval: 30s
+      timeout: 10s
+      start_period: 15s
+      retries: 3
     restart: unless-stopped
     logging: *default-logging
 
@@ -134,6 +138,12 @@ services:
         condition: service_completed_successfully
     networks:
       - internal
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('http').get('http://localhost:8092',r=>{process.exit(r.statusCode===200?0:1)})"]
+      interval: 30s
+      timeout: 10s
+      start_period: 15s
+      retries: 3
     restart: unless-stopped
     logging: *default-logging
 
@@ -180,6 +190,7 @@ services:
       - ./services/outreach/.env
     volumes:
       - outreach_state:/var/lib/outreach
+      - ./secrets/credentials.json:/run/secrets/credentials.json:ro
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -187,6 +198,12 @@ services:
       - internal
     deploy:
       replicas: 1          # single worker — matches single API replica
+    healthcheck:
+      test: ["CMD", "python", "-c", "import glob; assert any('src.closer.worker' in open(p,'rb').read().decode(errors='ignore') for p in glob.glob('/proc/[0-9]*/cmdline'))"]
+      interval: 30s
+      timeout: 10s
+      start_period: 15s
+      retries: 3
     restart: unless-stopped
     logging: *default-logging
 

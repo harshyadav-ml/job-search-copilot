@@ -61,7 +61,6 @@ tests/
 **/pytest.ini
 **/pyproject.toml
 **/vitest.config.*
-**/.eslintrc*
 **/.prettierrc*
 
 # ── OS artifacts ──────────────────────────────────────────────────────────────

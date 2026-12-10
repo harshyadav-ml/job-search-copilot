@@ -21,6 +21,14 @@ function timingSafeSecretCompare(provided: string, expected: string): boolean {
   return crypto.timingSafeEqual(a, b);
 }
 
+function isHttpsRequest(req: NextRequest): boolean {
+  const forwardedProto = req.headers.get("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase();
+  if (forwardedProto) {
+    return forwardedProto === "https";
+  }
+  return req.nextUrl.protocol === "https:";
+}
+
 export async function POST(req: NextRequest) {
   const rate = checkRateLimit(req, 10, 60_000);
   if (!rate.allowed) {
@@ -52,19 +60,19 @@ export async function POST(req: NextRequest) {
   res.cookies.set(WEB_SESSION_COOKIE, sessionToken, {
     httpOnly: true,
     sameSite: "lax",
-    secure: process.env.NODE_ENV === "production",
+    secure: isHttpsRequest(req),
     path: "/",
     maxAge: 60 * 60 * 24 * 7,
   });
   return res;
 }
 
-export async function DELETE() {
+export async function DELETE(req: NextRequest) {
   const res = NextResponse.json({ authenticated: false }, { status: 200 });
   res.cookies.set(WEB_SESSION_COOKIE, "", {
     httpOnly: true,
     sameSite: "lax",
-    secure: process.env.NODE_ENV === "production",
+    secure: isHttpsRequest(req),
     path: "/",
     maxAge: 0,
   });

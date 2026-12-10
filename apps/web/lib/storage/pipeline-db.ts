@@ -1062,6 +1062,38 @@ export async function getJobsMapAsync(jobIds: string[]): Promise<Map<string, Job
   return result;
 }
 
+export async function getJobIdsBySearchIdAsync(searchId: string): Promise<Set<string>> {
+  const result = new Set<string>();
+  const cleanSearchId = searchId.trim();
+  if (!cleanSearchId) return result;
+
+  if (isPostgresConfigured()) {
+    try {
+      const pool = getPgPool();
+      const res = await pool.query("SELECT job_id FROM jobs WHERE search_id = $1;", [cleanSearchId]);
+      for (const row of res.rows) {
+        if (row.job_id) result.add(String(row.job_id));
+      }
+    } catch (err) {
+      console.warn("[pipeline-db-pg] getJobIdsBySearchIdAsync error:", (err as Error).message);
+    }
+  }
+
+  try {
+    const db = getDatabase();
+    const rows = db
+      .prepare("SELECT job_id FROM jobs WHERE search_id = ?")
+      .all(cleanSearchId) as Array<{ job_id?: string }>;
+    for (const row of rows) {
+      if (row.job_id) result.add(String(row.job_id));
+    }
+  } catch {
+    // Safe fallback
+  }
+
+  return result;
+}
+
 export async function upsertSearchRecordAsync(searchId: string, query: string): Promise<void> {
   const cleanId = searchId?.trim();
   if (!cleanId) return;

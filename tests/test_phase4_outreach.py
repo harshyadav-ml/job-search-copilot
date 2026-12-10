@@ -894,3 +894,21 @@ def test_sqlite_outreach_attempts_indexes_exist(tmp_path):
     finally:
         conn.close()
 
+
+def test_outreach_status_exposes_allow_live_dispatch(monkeypatch):
+    """#12: GET /v1/status reports allow_live_dispatch reflecting ALLOW_LIVE_DISPATCH."""
+    from fastapi.testclient import TestClient
+    from src.closer.api import app
+
+    client = TestClient(app)
+
+    monkeypatch.delenv("ALLOW_LIVE_DISPATCH", raising=False)
+    res_false = client.get("/v1/status", headers=TEST_AUTH_HEADERS)
+    assert res_false.status_code == 200
+    assert res_false.json()["allow_live_dispatch"] is False
+
+    monkeypatch.setenv("ALLOW_LIVE_DISPATCH", "true")
+    res_true = client.get("/v1/status", headers=TEST_AUTH_HEADERS)
+    assert res_true.status_code == 200
+    assert res_true.json()["allow_live_dispatch"] is True
+

@@ -717,6 +717,7 @@ def get_service_status(_token: str = Depends(verify_auth)) -> Dict[str, Any]:
         "service": "outreach",
         "version": "2.0.0",
         "dry_run": settings.DRY_RUN,
+        "allow_live_dispatch": os.getenv("ALLOW_LIVE_DISPATCH", "false").strip().lower() == "true",
         "send_method": settings.SEND_METHOD,
         "session_sends_remaining": session_rem,
         "daily_sends_remaining": daily_rem,

@@ -30,6 +30,7 @@ export async function GET() {
         {
           outreach_online: true,
           dry_run_default: Boolean(data.dry_run ?? true),
+          allow_live_dispatch: Boolean(data.allow_live_dispatch ?? false),
           daily_sends_remaining:
             typeof data.daily_sends_remaining === "number" ? data.daily_sends_remaining : 10,
           session_sends_remaining:
@@ -48,6 +49,7 @@ export async function GET() {
     {
       outreach_online: false,
       dry_run_default: true,
+      allow_live_dispatch: false,
       daily_sends_remaining: 10,
       session_sends_remaining: 5,
       max_daily_sends: 10,

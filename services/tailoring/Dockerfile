@@ -74,6 +74,9 @@ RUN useradd -m -u 1001 app \
  && mkdir -p /var/lib/tailoring/files \
  && chown -R app:app /var/lib/tailoring /repo
 
+ENV PORT=8002
+ENV FILE_STORAGE_PATH=/var/lib/tailoring/files
+
 USER app
 
 # ── Health check ───────────────────────────────────────────────────────────────

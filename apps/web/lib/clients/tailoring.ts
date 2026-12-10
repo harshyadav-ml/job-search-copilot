@@ -19,7 +19,7 @@ import {
   TailoringRun,
   TailoringRunSchema,
 } from "@copilot/contracts";
-import { BaseServiceClient, ClientConfig } from "./base";
+import { BaseServiceClient, ClientConfig, ServiceClientError } from "./base";
 
 export class TailoringClient extends BaseServiceClient {
   constructor(config?: Partial<ClientConfig>) {
@@ -168,11 +168,21 @@ export class TailoringClient extends BaseServiceClient {
   }
 
   async getPdf(runId: string, filename: string): Promise<Buffer> {
+    if (process.env.NODE_ENV === "production" && !this.serviceToken) {
+      throw new ServiceClientError(
+        "SERVICE_TOKEN must be configured in production",
+        "config_error",
+        500,
+        this.generateRequestId(),
+        false
+      );
+    }
     const url = `${this.baseUrl}/v1/tailor-runs/${runId}/files/${filename}`;
     const res = await fetch(url, {
       headers: {
         Authorization: `Bearer ${this.serviceToken}`,
       },
+      signal: AbortSignal.timeout(this.timeoutMs),
     });
     if (!res.ok) {
       throw new Error(`Failed to fetch PDF: ${res.status} ${res.statusText}`);

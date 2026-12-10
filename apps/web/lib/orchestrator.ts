@@ -22,6 +22,7 @@ import {
   getPipelineJobAsync,
   getJob,
   getJobAsync,
+  getJobsMapAsync,
   upsertPipelineJob,
   upsertPipelineJobAsync,
   ingestDiscoveredJobsAsync,
@@ -306,10 +307,11 @@ export class GatewayOrchestrator {
    * Match: calculate match scores for candidate profile and advance jobs to 'matched'
    */
   async matchJobs(profileId: string, jobIds: string[]): Promise<MatchResult> {
+    const jobsMap = await getJobsMapAsync(jobIds);
     const jobsToScore: Array<{ job_id: string; title: string; company: string; description: string }> = [];
 
     for (const jid of jobIds) {
-      const canonicalJob = getJob(jid);
+      const canonicalJob = jobsMap.get(jid) || getJob(jid);
       if (canonicalJob) {
         jobsToScore.push({
           job_id: canonicalJob.job_id,
@@ -327,7 +329,7 @@ export class GatewayOrchestrator {
     const matchOutcome = await this.tailoring.match(profileId, jobsToScore);
 
     for (const item of matchOutcome.results) {
-      const pJob = getPipelineJob(item.job_id);
+      const pJob = (await getPipelineJobAsync(item.job_id).catch(() => null)) || getPipelineJob(item.job_id);
       if (pJob && pJob.state === "discovered") {
         await this.transition(item.job_id, "matched", {
           match_score: item.match_score,
@@ -483,7 +485,7 @@ export class GatewayOrchestrator {
    * Check run progress and transition to 'tailored' when successful
    */
   async checkTailorProgress(jobId: string): Promise<PipelineJobRecord> {
-    const pJob = getPipelineJob(jobId);
+    const pJob = (await getPipelineJobAsync(jobId).catch(() => null)) || getPipelineJob(jobId);
     if (!pJob || !pJob.run_id) {
       throw new Error(`Job '${jobId}' has no active tailoring run`);
     }
@@ -511,7 +513,7 @@ export class GatewayOrchestrator {
       }
     }
 
-    return getPipelineJob(jobId)!;
+    return (await getPipelineJobAsync(jobId).catch(() => null)) || getPipelineJob(jobId) || pJob;
   }
 
   /**
@@ -773,36 +775,26 @@ export class GatewayOrchestrator {
 
     const isDryRun = params.dry_run !== undefined ? params.dry_run : true;
     const idempKey = `${detailed.draft_id}:dispatch:${action}:${isDryRun ? "dry" : "live"}`;
-
-    // If a draft was previously simulated (dry_run) or saved as a draft, allow promoting to live send
-    if (
-      detailed.state === "drafted" &&
-      action === "send" &&
-      params.user_approved === true &&
-      params.user_action === "approve_click"
-    ) {
-      const result = await this.outreach.dispatch(detailed.draft_id, {
-        action,
-        final_subject: params.final_subject,
-        final_body: params.final_body,
-        user_approved: params.user_approved,
-        dry_run: isDryRun,
-        idempotency_key: idempKey,
-      });
-      if (result.status === "sent") {
-        await this.transition(jobId, "sent", { user_action: params.user_action });
-      }
-      return result;
-    }
-
-    // Transition composed -> approved
-    await this.transition(jobId, "approved", {
+    const approvalEvidence: TransitionEvidence = {
       validation: { passed: validationPassed },
       guards: { optout: optoutClear ? "clear" : "blocked" },
       user_action: params.user_action,
-    });
+    };
 
-    // Call Outreach dispatch
+    // Allow saving/regenerating draft or promoting to live send when already in 'drafted',
+    // or retrying when an earlier attempt landed in 'approved'. Validate 'composed -> approved'
+    // preconditions in memory BEFORE dispatching so failures never trap the job in 'approved'.
+    if (detailed.state === "composed") {
+      validateTransition("composed", "approved", approvalEvidence);
+    } else if (detailed.state === "approved") {
+      validateTransition("composed", "approved", approvalEvidence);
+    } else if (detailed.state === "drafted") {
+      validateTransition("composed", "approved", approvalEvidence);
+    } else {
+      throw new IllegalTransitionError(detailed.state, "approved");
+    }
+
+    // Call Outreach dispatch FIRST; persist transitions only on successful delivery/draft outcome
     const result = await this.outreach.dispatch(detailed.draft_id, {
       action,
       final_subject: params.final_subject,
@@ -813,9 +805,38 @@ export class GatewayOrchestrator {
     });
 
     if (result.status === "sent") {
+      if (detailed.state === "composed") {
+        await this.transition(jobId, "approved", approvalEvidence);
+      }
       await this.transition(jobId, "sent", { user_action: params.user_action });
     } else if (result.status === "drafted" || result.status === "dry_run") {
-      await this.transition(jobId, "drafted", { user_action: params.user_action });
+      if (detailed.state === "composed") {
+        await this.transition(jobId, "approved", approvalEvidence);
+        await this.transition(jobId, "drafted", { user_action: params.user_action });
+      } else if (detailed.state === "approved") {
+        await this.transition(jobId, "drafted", { user_action: params.user_action });
+      } else if (detailed.state === "drafted") {
+        // Already in 'drafted' (e.g., saving a Gmail draft after dry_run); record audit event cleanly
+        await recordEventAsync({
+          event_id: `evt_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+          ts: new Date().toISOString(),
+          job_id: jobId,
+          profile_id: detailed.profile_id || undefined,
+          service: "gateway",
+          type: "email.drafted",
+          ref: {
+            run_id: detailed.run_id || undefined,
+            draft_id: detailed.draft_id,
+          },
+          actor: "user",
+          payload: {
+            from: "drafted",
+            to: "drafted",
+            action,
+            dry_run: isDryRun,
+          },
+        });
+      }
     }
 
     return result;

@@ -6,7 +6,8 @@
  */
 
 import { NextRequest } from "next/server";
-import { GatewayOrchestrator } from "@/lib/orchestrator";
+import { GatewayOrchestrator, GateError, IllegalTransitionError } from "@/lib/orchestrator";
+import { ServiceClientError } from "@/lib/clients";
 import { jsonError, jsonOk } from "@/lib/api-response";
 import { checkRateLimit } from "@/lib/rate-limit";
 
@@ -35,8 +36,16 @@ export async function POST(
     const result = await orchestrator.startTailor(jobId, profileId);
     return jsonOk(result, 202);
   } catch (err) {
-    const message = (err as Error).message || "Failed to start tailoring run";
-    return jsonError("tailor_failed", message, 500);
+    if (err instanceof IllegalTransitionError || err instanceof GateError) {
+      return jsonError("invalid_state", err.message, 409);
+    }
+    if (err instanceof ServiceClientError) {
+      return jsonError(err.code, err.message, err.statusCode || 502);
+    }
+    const error = err as { code?: string; statusCode?: number; message?: string };
+    const status = error.statusCode || 500;
+    const code = error.code || "tailor_failed";
+    return jsonError(code, error.message || "Failed to start tailoring run", status);
   }
 }
 
