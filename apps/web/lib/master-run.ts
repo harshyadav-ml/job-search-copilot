@@ -16,7 +16,7 @@ import {
   getPipelineJob,
   listPipelineJobs,
   listPipelineJobsAsync,
-  recordEvent,
+  recordEventAsync,
   getJob,
   getJobAsync,
   upsertJob,
@@ -295,7 +295,7 @@ export async function masterRun(
   let aborted = false;
   if (picksToTailor.length > 0 && failedCount / picksToTailor.length > 0.5) {
     aborted = true;
-    recordEvent({
+    await recordEventAsync({
       event_id: `evt_abort_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
       ts: new Date().toISOString(),
       profile_id: profileId,

@@ -94,18 +94,31 @@ let _pgDisabledUntil = 0;
 let _sqliteDb: any = null;
 let _sqliteDbPath: string | null = null;
 
-function resolveSqlitePath(): string {
-  const dbUrl = process.env.DATABASE_URL || "";
-  const fileFromUrl = dbUrl.startsWith("file:") || dbUrl.startsWith("sqlite:") ? dbUrl : "";
-  const envUrl = process.env.SQLITE_DB_PATH || fileFromUrl || "db/dev.db";
-  let clean = envUrl.replace(/^(sqlite:\/\/\/|file:)/, "");
-  if (!path.isAbsolute(clean)) {
-    const cwdCandidate = path.resolve(process.cwd(), clean);
-    const rootCandidate = path.resolve(process.cwd(), "..", "..", clean);
-    if (fs.existsSync(rootCandidate)) return rootCandidate;
-    return cwdCandidate;
+function findMonorepoRoot(startDir: string): string {
+  let current = path.resolve(startDir);
+  for (let i = 0; i < 5; i++) {
+    if (
+      fs.existsSync(path.join(current, "db", "schema_sqlite.sql")) ||
+      fs.existsSync(path.join(current, "db", "migrations"))
+    ) {
+      return current;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
   }
-  return clean;
+  return path.resolve(startDir);
+}
+
+function resolveSqlitePath(): string {
+  const dbUrl = (process.env.DATABASE_URL || "").trim();
+  const fileFromUrl = dbUrl.startsWith("file:") || dbUrl.startsWith("sqlite:") ? dbUrl : "";
+  const envUrl = (process.env.SQLITE_DB_PATH || fileFromUrl || "db/dev.db").trim();
+  const clean = envUrl.replace(/^(sqlite:\/\/\/|file:)/, "");
+  if (clean === ":memory:" || path.isAbsolute(clean)) {
+    return clean;
+  }
+  return path.resolve(findMonorepoRoot(process.cwd()), clean);
 }
 
 function persistToSqlite(event: AuditEvent): void {

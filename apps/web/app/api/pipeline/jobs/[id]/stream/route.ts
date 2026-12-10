@@ -8,7 +8,7 @@
 
 import { NextRequest } from "next/server";
 import { GatewayOrchestrator } from "@/lib/orchestrator";
-import { getDetailedJob } from "@/lib/storage/pipeline-db";
+import { getDetailedJobAsync } from "@/lib/storage/pipeline-db";
 
 const orchestrator = new GatewayOrchestrator();
 
@@ -43,7 +43,7 @@ export async function GET(
 
         try {
           // Check progress if job is currently tailoring
-          const detailed = getDetailedJob(jobId);
+          const detailed = await getDetailedJobAsync(jobId);
           if (!detailed) {
             controller.enqueue(encoder.encode(`event: error\ndata: ${JSON.stringify({ error: "job_not_found" })}\n\n`));
             clearInterval(intervalId);
@@ -55,7 +55,7 @@ export async function GET(
             await orchestrator.checkTailorProgress(jobId).catch(() => {});
           }
 
-          const current = getDetailedJob(jobId);
+          const current = await getDetailedJobAsync(jobId);
           const update = {
             job_id: jobId,
             state: current?.state,

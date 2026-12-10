@@ -8,7 +8,7 @@
  */
 
 import Groq from "groq-sdk";
-import { ZodSchema, ZodError } from "zod";
+import { ZodError, type ZodType } from "zod";
 
 // ── Singleton ────────────────────────────────────────────────────────────────
 
@@ -40,16 +40,15 @@ function getClient(): Groq {
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
-interface CallGroqOptions {
+export interface CallGroqOptions {
   model?: string;
   temperature?: number;
-  maxRetries?: number;
   maxTokens?: number;
+  maxRetries?: number;
+  client?: Groq;
 }
 
-// ── Main Function ────────────────────────────────────────────────────────────
-
-export type ZodLike<T> = { parse(data: unknown): T };
+export type ZodLike<T> = ZodType<T, any, any> | { parse(data: unknown): T };
 
 function isModelNotFoundError(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
@@ -108,7 +107,7 @@ export async function callGroq<T>(
     new Set([primaryModel, ...FALLBACK_MODELS])
   );
 
-  const client = getClient();
+  const client = opts.client ?? getClient();
   let lastError: Error | null = null;
 
   for (const currentModel of candidateModels) {
@@ -181,9 +180,19 @@ export async function callGroq<T>(
           break; // Break inner retry loop; immediately try next candidate model
         }
 
-        if (err instanceof ZodError) {
-          const errorSummary = err.issues
-            .map((e) => `Field "${e.path.join(".")}": ${e.message}`)
+        const isZodValidationError =
+          err instanceof ZodError ||
+          Boolean(
+            err &&
+              typeof err === "object" &&
+              (err as any).name === "ZodError" &&
+              Array.isArray((err as any).issues)
+          );
+
+        if (isZodValidationError) {
+          const issues = (err as ZodError).issues || [];
+          const errorSummary = issues
+            .map((e) => `Field "${(e.path || []).join(".")}": ${e.message}`)
             .join("; ");
           console.warn(
             `[Groq] Zod validation failed (attempt ${attempt}): ${errorSummary}`

@@ -70,8 +70,8 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ ok: true, skipped: true, reason: "sqlite_unavailable" }, { status: 200 });
     }
 
-    // Unexpected DB error — still non-fatal but log loudly.
+    // Unexpected DB error — surface HTTP 500
     console.error("[history/save] DB save failed:", err);
-    return NextResponse.json({ ok: false, error: message }, { status: 200 });
+    return NextResponse.json({ ok: false, error: message }, { status: 500 });
   }
 }

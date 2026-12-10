@@ -17,13 +17,19 @@ logger = logging.getLogger("discovery.db")
 
 
 def _resolve_sqlite_path(db_url: Optional[str] = None) -> str:
-    path = db_url or os.environ.get("SQLITE_DB_PATH", "db/dev.db")
-    clean = path.replace("file:", "").replace("sqlite:///", "").replace("sqlite://", "")
-    if clean.startswith("postgres://") or clean.startswith("postgresql://") or not clean:
+    env_sqlite = os.environ.get("SQLITE_DB_PATH", "").strip()
+    raw = (db_url or "").strip()
+    if raw and not (raw.startswith("postgres://") or raw.startswith("postgresql://")):
+        clean = raw.replace("file:", "").replace("sqlite:///", "").replace("sqlite://", "")
+    elif env_sqlite:
+        clean = env_sqlite.replace("file:", "").replace("sqlite:///", "").replace("sqlite://", "")
+    else:
         clean = "db/dev.db"
-    if not os.path.isabs(clean):
-        root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
-        clean = os.path.join(root, "db", "dev.db")
+    if not clean:
+        clean = "db/dev.db"
+    if clean != ":memory:" and not os.path.isabs(clean):
+        root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
+        clean = os.path.join(root, clean)
     return clean
 
 
@@ -201,11 +207,106 @@ def persist_search_and_jobs(
         logger.warning("Database persistence error for search %s: %s", search_id, exc)
 
 
+def _row_to_job_dict(row: Any, is_pg: bool = False) -> Dict[str, Any]:
+    return {
+        "job_id": row[0],
+        "search_id": row[1],
+        "title": row[2],
+        "company": row[3],
+        "location": row[4],
+        "description": row[5],
+        "description_html_removed": row[6] if is_pg else bool(row[6]),
+        "salary": row[7],
+        "url": row[8],
+        "apply_url": row[9],
+        "posted_date": row[10],
+        "job_type": row[11],
+        "tags": (row[12] if isinstance(row[12], list) else json.loads(row[12] or "[]")),
+        "source": row[13],
+        "also_found_on": (row[14] if isinstance(row[14], list) else json.loads(row[14] or "[]")),
+        "listing_contacts": (row[15] if isinstance(row[15], list) else json.loads(row[15] or "[]")),
+        "scraped_at": str(row[16]),
+    }
+
+
+def get_search_by_id(search_id: str) -> Optional[Dict[str, Any]]:
+    """Retrieve a persisted search and its jobs from Postgres or SQLite fallback."""
+    if not search_id:
+        return None
+    db_url = os.environ.get("DATABASE_URL", "")
+    search_sql_pg = "SELECT search_id, query, parsed_query, source_status, created_at FROM searches WHERE search_id = %s;"
+    jobs_sql_pg = """
+        SELECT job_id, search_id, title, company, location, description,
+               description_html_removed, salary, url, apply_url, posted_date,
+               job_type, tags, source, also_found_on, listing_contacts, scraped_at
+        FROM jobs WHERE search_id = %s ORDER BY scraped_at DESC;
+    """
+    if db_url.startswith("postgres://") or db_url.startswith("postgresql://"):
+        try:
+            import psycopg
+
+            with psycopg.connect(db_url, connect_timeout=5) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(search_sql_pg, (search_id,))
+                    srow = cur.fetchone()
+                    if srow:
+                        cur.execute(jobs_sql_pg, (search_id,))
+                        jrows = cur.fetchall()
+                        parsed_q = srow[2] if isinstance(srow[2], dict) else json.loads(srow[2] or "{}")
+                        src_status = srow[3] if isinstance(srow[3], dict) else json.loads(srow[3] or "{}")
+                        return {
+                            "search_id": srow[0],
+                            "query": srow[1],
+                            "parsed_query": parsed_q,
+                            "source_status": src_status,
+                            "jobs": [_row_to_job_dict(r, is_pg=True) for r in jrows],
+                        }
+        except Exception as pg_err:
+            logger.info("PostgreSQL unavailable for search lookup (%s); checking SQLite.", pg_err)
+
+    try:
+        raw_path = _resolve_sqlite_path(db_url)
+        if not os.path.exists(raw_path):
+            return None
+        conn = sqlite3.connect(raw_path)
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT search_id, query, parsed_query, source_status, created_at FROM searches WHERE search_id = ?;",
+                (search_id,),
+            )
+            srow = cur.fetchone()
+            if not srow:
+                return None
+            cur.execute(
+                """
+                SELECT job_id, search_id, title, company, location, description,
+                       description_html_removed, salary, url, apply_url, posted_date,
+                       job_type, tags, source, also_found_on, listing_contacts, scraped_at
+                FROM jobs WHERE search_id = ? ORDER BY scraped_at DESC;
+                """,
+                (search_id,),
+            )
+            jrows = cur.fetchall()
+            parsed_q = json.loads(srow[2] or "{}") if isinstance(srow[2], str) else (srow[2] or {})
+            src_status = json.loads(srow[3] or "{}") if isinstance(srow[3], str) else (srow[3] or {})
+            return {
+                "search_id": srow[0],
+                "query": srow[1],
+                "parsed_query": parsed_q,
+                "source_status": src_status,
+                "jobs": [_row_to_job_dict(r, is_pg=False) for r in jrows],
+            }
+        finally:
+            conn.close()
+    except Exception as exc:
+        logger.warning("Error fetching search %s from SQLite: %s", search_id, exc)
+        return None
+
+
 def get_job_by_id(job_id: str) -> Optional[Dict[str, Any]]:
     """Retrieves a single Job from database by job_id."""
-    db_url = os.environ.get("DATABASE_URL")
-    if not db_url:
-        return None
+    db_url = os.environ.get("DATABASE_URL", "")
 
     try:
         if db_url.startswith("postgres://") or db_url.startswith("postgresql://"):

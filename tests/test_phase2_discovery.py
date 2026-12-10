@@ -447,6 +447,51 @@ def test_api_fail_closed_in_production_without_service_token(monkeypatch):
     assert health.status_code == 200
 
 
+def test_get_search_falls_back_to_database_when_not_in_memory(tmp_path, monkeypatch):
+    """Verify GET /v1/searches/{id} retrieves persisted searches from DB after memory eviction."""
+    from services.discovery.src.api import _ACTIVE_SEARCHES, _SEARCH_OUTCOMES
+    from services.discovery.src.storage.db import persist_search_and_jobs
+
+    db_file = tmp_path / "discovery_lookup.db"
+    monkeypatch.setenv("DATABASE_URL", str(db_file))
+    search_id = "srch_db_fallback_1"
+    test_job = {
+        "job_id": "job_0123456789abcdef",
+        "search_id": search_id,
+        "title": "ML Engineer",
+        "company": "DataCorp",
+        "location": "Remote",
+        "description": "Python and SQL systems.",
+        "description_html_removed": True,
+        "salary": "Competitive",
+        "url": "https://remoteok.com/jobs/123",
+        "apply_url": "https://remoteok.com/jobs/123",
+        "posted_date": "2026-12-10",
+        "job_type": "full-time",
+        "tags": ["python"],
+        "source": "remoteok",
+        "also_found_on": [],
+        "listing_contacts": [],
+        "scraped_at": "2026-12-10T10:00:00Z",
+    }
+    persist_search_and_jobs(
+        search_id=search_id,
+        query="ml engineer",
+        parsed_query={"role": "ml engineer"},
+        source_status={"remoteok": {"status": "ok", "count": 1, "error": None}},
+        jobs=[test_job],
+    )
+    _SEARCH_OUTCOMES.pop(search_id, None)
+    _ACTIVE_SEARCHES.pop(search_id, None)
+
+    res = client.get(f"/v1/searches/{search_id}", headers=TEST_AUTH_HEADERS)
+    assert res.status_code == 200
+    body = res.json()
+    assert body["search_id"] == search_id
+    assert len(body["jobs"]) == 1
+    assert body["jobs"][0]["job_id"] == "job_0123456789abcdef"
+
+
 def test_api_validates_request_body_with_pydantic():
     """Verify request validation using generated Pydantic schema."""
     # Empty payload

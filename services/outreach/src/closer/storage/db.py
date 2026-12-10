@@ -16,7 +16,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("closer.storage.db")
 
@@ -81,17 +81,93 @@ def _mark_pg_unreachable(exc: Exception) -> None:
     logger.warning(f"PostgreSQL unavailable ({exc}); using SQLite fallback for 30s.")
 
 
-def _get_sqlite_connection(db_url: str = "") -> sqlite3.Connection:
-    if not db_url or _is_pg_url(db_url):
-        sqlite_path = str(_REPO_ROOT / "db" / "dev.db")
-    else:
+def _resolve_sqlite_path(db_url: str = "") -> str:
+    env_sqlite = os.environ.get("SQLITE_DB_PATH", "").strip()
+    if db_url and not _is_pg_url(db_url):
         sqlite_path = db_url.replace("sqlite:///", "").replace("sqlite://", "").replace("file:", "")
-        if not os.path.isabs(sqlite_path):
-            sqlite_path = str(_REPO_ROOT / sqlite_path)
+    elif env_sqlite:
+        sqlite_path = env_sqlite.replace("sqlite:///", "").replace("sqlite://", "").replace("file:", "")
+    else:
+        sqlite_path = "db/dev.db"
+    if not os.path.isabs(sqlite_path):
+        sqlite_path = str(_REPO_ROOT / sqlite_path)
+    return sqlite_path
+
+
+def _ensure_sqlite_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript("""
+    CREATE TABLE IF NOT EXISTS optouts (
+        email TEXT PRIMARY KEY,
+        reason TEXT,
+        added_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS outreach_drafts (
+        draft_id TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        recipient_email TEXT NOT NULL,
+        recipient_name TEXT,
+        recipient_origin TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        body TEXT NOT NULL,
+        word_count INTEGER NOT NULL DEFAULT 0,
+        generation_mode TEXT NOT NULL DEFAULT 'llm',
+        fallback_used BOOLEAN NOT NULL DEFAULT 0,
+        validation TEXT NOT NULL,
+        guards TEXT,
+        generation_count INTEGER NOT NULL DEFAULT 1,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS outreach_attempts (
+        attempt_id TEXT PRIMARY KEY,
+        draft_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        provider TEXT,
+        provider_message_id TEXT,
+        provider_draft_id TEXT,
+        dry_run BOOLEAN NOT NULL DEFAULT 1,
+        sender_alignment TEXT,
+        error TEXT,
+        idempotency_key TEXT,
+        timestamp TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS one_send_per_draft
+        ON outreach_attempts(draft_id) WHERE status = 'sent';
+    CREATE INDEX IF NOT EXISTS idx_outreach_attempts_draft_status
+        ON outreach_attempts(draft_id, status);
+    CREATE INDEX IF NOT EXISTS idx_outreach_attempts_idempotency_key
+        ON outreach_attempts(idempotency_key);
+    """)
+
+
+class DuplicateSendError(RuntimeError):
+    """Raised when a draft already has an active ('pending') or completed ('sent') attempt."""
+
+
+def _is_integrity_error(exc: Exception) -> bool:
+    if isinstance(exc, sqlite3.IntegrityError):
+        return True
+    mod = getattr(type(exc), "__module__", "")
+    name = type(exc).__name__
+    if "psycopg" in mod and (
+        "Integrity" in name
+        or "UniqueViolation" in name
+        or "ForeignKeyViolation" in name
+        or "CheckViolation" in name
+    ):
+        return True
+    sqlstate = getattr(exc, "sqlstate", None)
+    return isinstance(sqlstate, str) and sqlstate.startswith("23")
+
+
+def _get_sqlite_connection(db_url: str = "") -> sqlite3.Connection:
+    sqlite_path = _resolve_sqlite_path(db_url)
     os.makedirs(os.path.dirname(sqlite_path), exist_ok=True)
     conn = sqlite3.connect(sqlite_path, timeout=10.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = OFF;")  # Allows isolated service unit tests & resilient cross-service writes
+    _ensure_sqlite_schema(conn)
     return conn
 
 
@@ -163,44 +239,7 @@ def init_db() -> None:
                 schema_sql = _SCHEMA_SQLITE_PATH.read_text(encoding="utf-8")
                 conn.executescript(schema_sql)
             else:
-                conn.executescript("""
-                CREATE TABLE IF NOT EXISTS optouts (
-                    email TEXT PRIMARY KEY,
-                    reason TEXT,
-                    added_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-                );
-                CREATE TABLE IF NOT EXISTS outreach_drafts (
-                    draft_id TEXT PRIMARY KEY,
-                    job_id TEXT NOT NULL,
-                    run_id TEXT NOT NULL,
-                    recipient_email TEXT NOT NULL,
-                    recipient_name TEXT,
-                    recipient_origin TEXT NOT NULL,
-                    subject TEXT NOT NULL,
-                    body TEXT NOT NULL,
-                    word_count INTEGER NOT NULL DEFAULT 0,
-                    generation_mode TEXT NOT NULL DEFAULT 'llm',
-                    fallback_used BOOLEAN NOT NULL DEFAULT 0,
-                    validation TEXT NOT NULL,
-                    guards TEXT,
-                    generation_count INTEGER NOT NULL DEFAULT 1,
-                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-                    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-                );
-                CREATE TABLE IF NOT EXISTS outreach_attempts (
-                    attempt_id TEXT PRIMARY KEY,
-                    draft_id TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    provider TEXT,
-                    provider_message_id TEXT,
-                    provider_draft_id TEXT,
-                    dry_run BOOLEAN NOT NULL DEFAULT 1,
-                    sender_alignment TEXT,
-                    error TEXT,
-                    idempotency_key TEXT,
-                    timestamp TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-                );
-                """)
+                _ensure_sqlite_schema(conn)
     except Exception as exc:
         logger.warning(f"Error initializing outreach db: {exc}")
 
@@ -547,10 +586,23 @@ def get_evidence_ledger_by_run_id(run_id: str) -> Optional[Dict[str, Any]]:
 
 # ── Attempts & Idempotency ─────────────────────────────────────────────
 
+_CLAIM_LOCK = threading.Lock()
+
+
+def _query_sqlite_attempt_by_idempotency_key(db_url: str, idempotency_key: str) -> Optional[Dict[str, Any]]:
+    with _get_sqlite_connection(db_url) as sconn:
+        row = sconn.execute(
+            "SELECT * FROM outreach_attempts WHERE idempotency_key = ? LIMIT 1;",
+            (idempotency_key,),
+        ).fetchone()
+        return _row_to_attempt(row) if row else None
+
+
 def get_attempt_by_idempotency_key(idempotency_key: str) -> Optional[Dict[str, Any]]:
-    """Look up an existing dispatch attempt by idempotency_key."""
+    """Look up an existing dispatch attempt by idempotency_key; check SQLite deterministically or fail closed."""
     if not idempotency_key:
         return None
+    db_url = os.environ.get("DATABASE_URL", "")
     try:
         with _get_connection() as conn:
             cur = _execute(
@@ -559,12 +611,331 @@ def get_attempt_by_idempotency_key(idempotency_key: str) -> Optional[Dict[str, A
                 (idempotency_key,),
             )
             row = cur.fetchone()
-            if not row:
-                return None
-            return _row_to_attempt(row)
+            if row:
+                return _row_to_attempt(row)
+            if _is_postgres(conn):
+                return _query_sqlite_attempt_by_idempotency_key(db_url, idempotency_key)
+            return None
     except Exception as exc:
-        logger.warning(f"Error checking idempotency key {idempotency_key}: {exc}")
-        return None
+        if _is_pg_url(db_url):
+            _mark_pg_unreachable(exc)
+            try:
+                return _query_sqlite_attempt_by_idempotency_key(db_url, idempotency_key)
+            except Exception as sexc:
+                logger.error(f"SQLite fallback failed checking idempotency key {idempotency_key}: {sexc}")
+                raise RuntimeError("Database unavailable during idempotency check") from sexc
+        logger.error(f"Error checking idempotency key {idempotency_key}: {exc}")
+        raise RuntimeError("Database unavailable during idempotency check") from exc
+
+
+def _attempt_dict(
+    attempt_id: str,
+    draft_id: str,
+    status: str,
+    provider: Optional[str],
+    provider_message_id: Optional[str],
+    provider_draft_id: Optional[str],
+    dry_run: bool,
+    sender_alignment: Optional[Dict[str, Any]],
+    error: Optional[Dict[str, Any]],
+    idempotency_key: Optional[str],
+    timestamp: str,
+) -> Dict[str, Any]:
+    return {
+        "attempt_id": attempt_id,
+        "draft_id": draft_id,
+        "status": status,
+        "provider": provider,
+        "provider_message_id": provider_message_id,
+        "provider_draft_id": provider_draft_id,
+        "dry_run": dry_run,
+        "sender_alignment": sender_alignment,
+        "error": error,
+        "idempotency_key": idempotency_key,
+        "timestamp": timestamp,
+    }
+
+
+def _claim_pending_sqlite(
+    db_url: str,
+    attempt_id: str,
+    draft_id: str,
+    provider: Optional[str],
+    dry_run: bool,
+    alignment_json: Optional[str],
+    idempotency_key: Optional[str],
+    ts: str,
+) -> Tuple[str, Dict[str, Any]]:
+    sql = """
+        INSERT INTO outreach_attempts (
+            attempt_id, draft_id, status, provider, provider_message_id,
+            provider_draft_id, dry_run, sender_alignment, error, idempotency_key, timestamp
+        ) VALUES (?, ?, 'pending', ?, NULL, NULL, ?, ?, NULL, ?, ?);
+    """
+    params = (attempt_id, draft_id, provider, 1 if dry_run else 0, alignment_json, idempotency_key, ts)
+    sconn = _get_sqlite_connection(db_url)
+    try:
+        sconn.execute("BEGIN IMMEDIATE;")
+        if idempotency_key:
+            existing = sconn.execute(
+                "SELECT * FROM outreach_attempts WHERE idempotency_key = ? LIMIT 1;",
+                (idempotency_key,),
+            ).fetchone()
+            if existing and not (bool(existing["dry_run"]) and not dry_run):
+                sconn.rollback()
+                return ("existing", _row_to_attempt(existing))
+
+        active = sconn.execute(
+            "SELECT status FROM outreach_attempts WHERE draft_id = ? AND status IN ('sent', 'pending') LIMIT 1;",
+            (draft_id,),
+        ).fetchone()
+        if active:
+            sconn.rollback()
+            raise DuplicateSendError(
+                f"Draft '{draft_id}' already has an attempt with status '{active['status']}'."
+            )
+
+        sconn.execute(sql, params)
+        sconn.commit()
+        return ("claimed", {})
+    except Exception:
+        try:
+            sconn.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        sconn.close()
+
+
+def claim_pending_attempt(
+    attempt_id: str,
+    draft_id: str,
+    provider: Optional[str] = None,
+    dry_run: bool = False,
+    sender_alignment: Optional[Dict[str, Any]] = None,
+    idempotency_key: Optional[str] = None,
+    timestamp: Optional[str] = None,
+) -> Tuple[str, Dict[str, Any]]:
+    """
+    Atomically claim a 'pending' outreach attempt row BEFORE invoking external providers.
+    Returns ('existing', existing_attempt) on idempotent replay or ('claimed', pending_attempt).
+    Raises DuplicateSendError if draft_id already has a 'sent' or 'pending' attempt.
+    """
+    ts = timestamp or datetime.now(timezone.utc).isoformat()
+    alignment_json = json.dumps(sender_alignment, default=str) if sender_alignment else None
+    db_url = os.environ.get("DATABASE_URL", "")
+    pending_dict = _attempt_dict(
+        attempt_id=attempt_id,
+        draft_id=draft_id,
+        status="pending",
+        provider=provider,
+        provider_message_id=None,
+        provider_draft_id=None,
+        dry_run=dry_run,
+        sender_alignment=sender_alignment,
+        error=None,
+        idempotency_key=idempotency_key,
+        timestamp=ts,
+    )
+
+    with _CLAIM_LOCK:
+        pg_claimed = False
+        if _pg_available(db_url):
+            try:
+                with _get_connection() as conn:
+                    if _is_postgres(conn):
+                        cur = conn.cursor()
+                        cur.execute(
+                            "SELECT draft_id FROM outreach_drafts WHERE draft_id = %s FOR UPDATE;",
+                            (draft_id,),
+                        )
+                        if idempotency_key:
+                            cur.execute(
+                                "SELECT * FROM outreach_attempts WHERE idempotency_key = %s LIMIT 1;",
+                                (idempotency_key,),
+                            )
+                            existing = cur.fetchone()
+                            if existing and not (bool(existing["dry_run"]) and not dry_run):
+                                conn.rollback()
+                                return ("existing", _row_to_attempt(existing))
+
+                        cur.execute(
+                            "SELECT status FROM outreach_attempts WHERE draft_id = %s AND status IN ('sent', 'pending') LIMIT 1;",
+                            (draft_id,),
+                        )
+                        active = cur.fetchone()
+                        if active:
+                            conn.rollback()
+                            raise DuplicateSendError(
+                                f"Draft '{draft_id}' already has an attempt with status '{active['status']}'."
+                            )
+
+                        cur.execute(
+                            """
+                            INSERT INTO outreach_attempts (
+                                attempt_id, draft_id, status, provider, provider_message_id,
+                                provider_draft_id, dry_run, sender_alignment, error, idempotency_key, timestamp
+                            ) VALUES (%s, %s, 'pending', %s, NULL, NULL, %s, %s, NULL, %s, %s);
+                            """,
+                            (attempt_id, draft_id, provider, bool(dry_run), alignment_json, idempotency_key, ts),
+                        )
+                        conn.commit()
+                        pg_claimed = True
+            except DuplicateSendError:
+                raise
+            except Exception as exc:
+                if _is_integrity_error(exc):
+                    raise DuplicateSendError(f"Duplicate send blocked by database constraint for draft '{draft_id}'.") from exc
+                _mark_pg_unreachable(exc)
+
+        if pg_claimed:
+            # Best-effort mirror to local SQLite; do not mask PG claim
+            try:
+                _claim_pending_sqlite(
+                    db_url=db_url,
+                    attempt_id=attempt_id,
+                    draft_id=draft_id,
+                    provider=provider,
+                    dry_run=dry_run,
+                    alignment_json=alignment_json,
+                    idempotency_key=idempotency_key,
+                    ts=ts,
+                )
+            except Exception:
+                pass
+            return ("claimed", pending_dict)
+
+        outcome, data = _claim_pending_sqlite(
+            db_url=db_url,
+            attempt_id=attempt_id,
+            draft_id=draft_id,
+            provider=provider,
+            dry_run=dry_run,
+            alignment_json=alignment_json,
+            idempotency_key=idempotency_key,
+            ts=ts,
+        )
+        return (outcome, data if outcome == "existing" else pending_dict)
+
+
+def finalize_attempt(
+    attempt_id: str,
+    draft_id: str,
+    status: str,
+    provider: Optional[str] = None,
+    provider_message_id: Optional[str] = None,
+    provider_draft_id: Optional[str] = None,
+    dry_run: bool = False,
+    sender_alignment: Optional[Dict[str, Any]] = None,
+    error: Optional[Dict[str, Any]] = None,
+    idempotency_key: Optional[str] = None,
+    timestamp: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Update a previously claimed 'pending' attempt row with final delivery outcome."""
+    ts = timestamp or datetime.now(timezone.utc).isoformat()
+    alignment_json = json.dumps(sender_alignment, default=str) if sender_alignment else None
+    error_json = json.dumps(error, default=str) if error else None
+    db_url = os.environ.get("DATABASE_URL", "")
+    sql = """
+        UPDATE outreach_attempts
+        SET status = ?, provider = ?, provider_message_id = ?, provider_draft_id = ?,
+            dry_run = ?, sender_alignment = ?, error = ?, idempotency_key = ?, timestamp = ?
+        WHERE attempt_id = ?;
+    """
+    params = (
+        status,
+        provider,
+        provider_message_id,
+        provider_draft_id,
+        bool(dry_run),
+        alignment_json,
+        error_json,
+        idempotency_key,
+        ts,
+        attempt_id,
+    )
+
+    pg_updated = False
+    if _pg_available(db_url):
+        try:
+            with _get_connection() as conn:
+                if _is_postgres(conn):
+                    cur = _execute(conn, sql, params)
+                    if cur.rowcount == 0:
+                        _execute(
+                            conn,
+                            """
+                            INSERT INTO outreach_attempts (
+                                attempt_id, draft_id, status, provider, provider_message_id,
+                                provider_draft_id, dry_run, sender_alignment, error, idempotency_key, timestamp
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                            """,
+                            (
+                                attempt_id, draft_id, status, provider, provider_message_id,
+                                provider_draft_id, bool(dry_run), alignment_json, error_json, idempotency_key, ts,
+                            ),
+                        )
+                    conn.commit()
+                    pg_updated = True
+        except Exception as exc:
+            if _is_integrity_error(exc):
+                logger.error(f"Integrity constraint violated finalizing attempt {attempt_id}: {exc}")
+                raise
+            _mark_pg_unreachable(exc)
+
+    if not _is_pg_url(db_url) or _pg_url_mirrors_sqlite(db_url):
+        sqlite_params = (
+            status,
+            provider,
+            provider_message_id,
+            provider_draft_id,
+            1 if dry_run else 0,
+            alignment_json,
+            error_json,
+            idempotency_key,
+            ts,
+            attempt_id,
+        )
+        try:
+            with _get_sqlite_connection(db_url) as sconn:
+                scur = sconn.execute(sql, sqlite_params)
+                if scur.rowcount == 0:
+                    sconn.execute(
+                        """
+                        INSERT INTO outreach_attempts (
+                            attempt_id, draft_id, status, provider, provider_message_id,
+                            provider_draft_id, dry_run, sender_alignment, error, idempotency_key, timestamp
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                        """,
+                        (
+                            attempt_id, draft_id, status, provider, provider_message_id,
+                            provider_draft_id, 1 if dry_run else 0, alignment_json, error_json, idempotency_key, ts,
+                        ),
+                    )
+                sconn.commit()
+        except Exception as sexc:
+            if not pg_updated:
+                logger.error(f"Error finalizing attempt {attempt_id} in SQLite: {sexc}", exc_info=True)
+                raise
+
+    return _attempt_dict(
+        attempt_id=attempt_id,
+        draft_id=draft_id,
+        status=status,
+        provider=provider,
+        provider_message_id=provider_message_id,
+        provider_draft_id=provider_draft_id,
+        dry_run=dry_run,
+        sender_alignment=sender_alignment,
+        error=error,
+        idempotency_key=idempotency_key,
+        timestamp=ts,
+    )
+
+
+def _pg_url_mirrors_sqlite(db_url: str) -> bool:
+    return _is_pg_url(db_url)
 
 
 def record_attempt(
@@ -580,7 +951,7 @@ def record_attempt(
     idempotency_key: Optional[str] = None,
     timestamp: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Persist an outreach attempt."""
+    """Persist an outreach attempt; never fall back to SQLite on DB integrity errors."""
     ts = timestamp or datetime.now(timezone.utc).isoformat()
     alignment_json = json.dumps(sender_alignment, default=str) if sender_alignment else None
     error_json = json.dumps(error, default=str) if error else None
@@ -612,6 +983,9 @@ def record_attempt(
             _execute(conn, sql, params)
             conn.commit()
     except Exception as exc:
+        if _is_integrity_error(exc):
+            logger.error(f"Integrity constraint violation recording attempt {attempt_id}: {exc}")
+            raise
         if _is_pg_url(db_url):
             _mark_pg_unreachable(exc)
             pg_wrote = False
@@ -620,28 +994,41 @@ def record_attempt(
             raise
 
     if _is_pg_url(db_url):
+        sqlite_params = (
+            attempt_id,
+            draft_id,
+            status,
+            provider,
+            provider_message_id,
+            provider_draft_id,
+            1 if dry_run else 0,
+            alignment_json,
+            error_json,
+            idempotency_key,
+            ts,
+        )
         try:
             with _get_sqlite_connection(db_url) as sconn:
-                sconn.execute(sql, params)
+                sconn.execute(sql, sqlite_params)
                 sconn.commit()
         except Exception as sexc:
             if not pg_wrote:
                 logger.error(f"Error recording attempt {attempt_id} to SQLite fallback: {sexc}", exc_info=True)
                 raise
 
-    return {
-        "attempt_id": attempt_id,
-        "draft_id": draft_id,
-        "status": status,
-        "provider": provider,
-        "provider_message_id": provider_message_id,
-        "provider_draft_id": provider_draft_id,
-        "dry_run": dry_run,
-        "sender_alignment": sender_alignment,
-        "error": error,
-        "idempotency_key": idempotency_key,
-        "timestamp": ts,
-    }
+    return _attempt_dict(
+        attempt_id=attempt_id,
+        draft_id=draft_id,
+        status=status,
+        provider=provider,
+        provider_message_id=provider_message_id,
+        provider_draft_id=provider_draft_id,
+        dry_run=dry_run,
+        sender_alignment=sender_alignment,
+        error=error,
+        idempotency_key=idempotency_key,
+        timestamp=ts,
+    )
 
 
 def _row_to_attempt(row: Any) -> Dict[str, Any]:
@@ -663,30 +1050,45 @@ def _row_to_attempt(row: Any) -> Dict[str, Any]:
 # ── Guards: Dedupe and Daily/Session Limits ────────────────────────────
 
 def has_recent_attempt(recipient_email: str, days: int = 30) -> bool:
-    """Check if recipient has a 'sent' or 'drafted' attempt within the last N days."""
+    """
+    Check if recipient has a 'sent', 'drafted', or active 'pending' attempt within N days.
+    Deterministically checks SQLite fallback if Postgres fails; fails closed (returns True)
+    if database verification cannot complete.
+    """
     if not recipient_email:
         return False
     norm_email = recipient_email.strip().lower()
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    sql = """
+        SELECT 1
+        FROM outreach_attempts a
+        JOIN outreach_drafts d ON a.draft_id = d.draft_id
+        WHERE LOWER(d.recipient_email) = LOWER(?)
+          AND a.status IN ('sent', 'drafted', 'pending')
+          AND a.timestamp >= ?
+        LIMIT 1;
+    """
+    db_url = os.environ.get("DATABASE_URL", "")
     try:
         with _get_connection() as conn:
-            cur = _execute(
-                conn,
-                """
-                SELECT 1
-                FROM outreach_attempts a
-                JOIN outreach_drafts d ON a.draft_id = d.draft_id
-                WHERE LOWER(d.recipient_email) = LOWER(?)
-                  AND a.status IN ('sent', 'drafted')
-                  AND a.timestamp >= ?
-                LIMIT 1;
-                """,
-                (norm_email, cutoff),
-            )
-            return cur.fetchone() is not None
+            cur = _execute(conn, sql, (norm_email, cutoff))
+            if cur.fetchone() is not None:
+                return True
+            if _is_postgres(conn):
+                with _get_sqlite_connection(db_url) as sconn:
+                    return sconn.execute(sql, (norm_email, cutoff)).fetchone() is not None
+            return False
     except Exception as exc:
-        logger.warning(f"Error checking recent attempt for {recipient_email}: {exc}")
-        return False
+        if _is_pg_url(db_url):
+            _mark_pg_unreachable(exc)
+            try:
+                with _get_sqlite_connection(db_url) as sconn:
+                    return sconn.execute(sql, (norm_email, cutoff)).fetchone() is not None
+            except Exception as sexc:
+                logger.error(f"SQLite fallback failed checking recent attempt for {recipient_email}: {sexc}")
+                return True  # Fail closed
+        logger.error(f"Error checking recent attempt for {recipient_email}: {exc}")
+        return True  # Fail closed
 
 
 def count_sent_today() -> int:

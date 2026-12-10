@@ -96,31 +96,58 @@ export function getPgPool(): pg.Pool {
   return globalForPg.__pipelinePgPool;
 }
 
+export class EventsImmutableError extends Error {
+  readonly code = "events_immutable";
+  readonly statusCode = 409;
+
+  constructor(message = "Audit events are append-only and cannot be deleted.") {
+    super(message);
+    this.name = "EventsImmutableError";
+  }
+}
+
+function isImmutableEventsError(err: unknown): boolean {
+  const msg = ((err as Error)?.message || "").toLowerCase();
+  const code = String((err as { code?: unknown })?.code || "");
+  return (
+    msg.includes("prevent_events_delete") ||
+    msg.includes("append-only") ||
+    msg.includes("constraint failed") ||
+    msg.includes("permission denied") ||
+    code === "SQLITE_CONSTRAINT_TRIGGER" ||
+    code === "42501"
+  );
+}
+
+function findMonorepoRoot(startDir: string): string {
+  let current = path.resolve(startDir);
+  for (let i = 0; i < 5; i++) {
+    if (
+      fs.existsSync(path.join(current, "db", "schema_sqlite.sql")) ||
+      fs.existsSync(path.join(current, "db", "migrations"))
+    ) {
+      return current;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return path.resolve(startDir);
+}
+
 export function resolveDbPath(): string {
-  const envUrl = process.env.SQLITE_DB_PATH || process.env.DATABASE_URL || "file:./db/dev.db";
+  const envUrl = (process.env.SQLITE_DB_PATH || process.env.DATABASE_URL || "").trim();
   let clean = envUrl;
-  if (clean.startsWith("postgres://") || clean.startsWith("postgresql://")) {
-    clean = process.env.SQLITE_DB_PATH || "db/dev.db";
+  if (!clean || clean.startsWith("postgres://") || clean.startsWith("postgresql://")) {
+    clean = (process.env.SQLITE_DB_PATH || "db/dev.db").trim();
   }
   clean = clean.replace(/^(sqlite:\/\/\/|file:)/, "");
+  if (clean === ":memory:") {
+    return clean;
+  }
   if (!path.isAbsolute(clean)) {
-    // If running in apps/web, look for root dev.db or db/dev.db
-    const candidateRoot = path.resolve(process.cwd(), clean);
-    if (fs.existsSync(candidateRoot)) {
-      clean = candidateRoot;
-    } else {
-      const rootDb = path.resolve(process.cwd(), "..", "..", clean);
-      if (fs.existsSync(rootDb)) {
-        clean = rootDb;
-      } else {
-        const fallbackDb = path.resolve(process.cwd(), "db", clean);
-        if (fs.existsSync(fallbackDb)) {
-          clean = fallbackDb;
-        } else {
-          clean = candidateRoot;
-        }
-      }
-    }
+    const repoRoot = findMonorepoRoot(process.cwd());
+    return path.resolve(repoRoot, clean);
   }
   return clean;
 }
@@ -301,12 +328,6 @@ export function upsertPipelineJob(data: Partial<PipelineJobRecord> & { job_id: s
       }
     }
 
-    if (isPostgresConfigured()) {
-      upsertPipelineJobPg(data).catch((err) =>
-        console.warn("[pipeline-db-pg] upsertPipelineJob error:", (err as Error).message)
-      );
-    }
-
     return updated;
   } else {
     const newRecord: PipelineJobRecord = {
@@ -349,12 +370,6 @@ export function upsertPipelineJob(data: Partial<PipelineJobRecord> & { job_id: s
       } else {
         throw err;
       }
-    }
-
-    if (isPostgresConfigured()) {
-      upsertPipelineJobPg(data).catch((err) =>
-        console.warn("[pipeline-db-pg] upsertPipelineJob error:", (err as Error).message)
-      );
     }
 
     return newRecord;
@@ -468,12 +483,6 @@ export function upsertJob(job: Job): void {
   } catch (err) {
     console.warn("[pipeline-db] upsertJob warning:", (err as Error).message);
   }
-
-  if (isPostgresConfigured()) {
-    upsertJobPg(job).catch((err) =>
-      console.warn("[pipeline-db-pg] upsertJob error:", (err as Error).message)
-    );
-  }
 }
 
 export function recordEvent(event: AuditEvent): void {
@@ -496,12 +505,6 @@ export function recordEvent(event: AuditEvent): void {
     );
   } catch (err) {
     console.warn("[pipeline-db] recordEvent warning:", (err as Error).message);
-  }
-
-  if (isPostgresConfigured()) {
-    recordEventPg(event).catch((err) =>
-      console.warn("[pipeline-db-pg] recordEvent error:", (err as Error).message)
-    );
   }
 }
 
@@ -1392,34 +1395,36 @@ export async function deleteJobPermanentlyAsync(jobId: string): Promise<void> {
   const db = getDatabase();
   try {
     db.prepare("DELETE FROM events WHERE job_id = ?").run(jobId);
-  } catch {}
-  try {
-    db.prepare("DELETE FROM outreach_drafts WHERE job_id = ?").run(jobId);
-  } catch {}
-  try {
-    db.prepare("DELETE FROM evidence_ledgers WHERE job_id = ?").run(jobId);
-  } catch {}
-  try {
-    db.prepare("DELETE FROM tailoring_runs WHERE job_id = ?").run(jobId);
-  } catch {}
-  try {
-    db.prepare("DELETE FROM pipeline_jobs WHERE job_id = ?").run(jobId);
-  } catch {}
-  try {
-    db.prepare("DELETE FROM jobs WHERE job_id = ?").run(jobId);
-  } catch {}
+  } catch (err) {
+    if (isImmutableEventsError(err)) {
+      throw new EventsImmutableError(
+        "Cannot delete audit events for this job because the events table is append-only (prevent_events_delete)."
+      );
+    }
+    throw err;
+  }
+  db.prepare("DELETE FROM outreach_drafts WHERE job_id = ?").run(jobId);
+  db.prepare("DELETE FROM evidence_ledgers WHERE job_id = ?").run(jobId);
+  db.prepare("DELETE FROM tailoring_runs WHERE job_id = ?").run(jobId);
+  db.prepare("DELETE FROM pipeline_jobs WHERE job_id = ?").run(jobId);
+  db.prepare("DELETE FROM jobs WHERE job_id = ?").run(jobId);
 
   if (isPostgresConfigured()) {
     try {
       const pool = getPgPool();
       await pool.query("DELETE FROM events WHERE job_id = $1;", [jobId]);
-      await pool.query("DELETE FROM outreach_drafts WHERE job_id = $1;", [jobId]).catch(() => {});
-      await pool.query("DELETE FROM evidence_ledgers WHERE job_id = $1;", [jobId]).catch(() => {});
-      await pool.query("DELETE FROM tailoring_runs WHERE job_id = $1;", [jobId]).catch(() => {});
+      await pool.query("DELETE FROM outreach_drafts WHERE job_id = $1;", [jobId]);
+      await pool.query("DELETE FROM evidence_ledgers WHERE job_id = $1;", [jobId]);
+      await pool.query("DELETE FROM tailoring_runs WHERE job_id = $1;", [jobId]);
       await pool.query("DELETE FROM pipeline_jobs WHERE job_id = $1;", [jobId]);
       await pool.query("DELETE FROM jobs WHERE job_id = $1;", [jobId]);
     } catch (err) {
-      console.warn("[pipeline-db-pg] deleteJobPermanentlyAsync error:", (err as Error).message);
+      if (isImmutableEventsError(err)) {
+        throw new EventsImmutableError(
+          "Cannot delete audit events for this job because Postgres events are append-only."
+        );
+      }
+      throw err;
     }
   }
 }
@@ -1432,14 +1437,26 @@ export async function deleteEventsAsync(eventIds: string[]): Promise<void> {
     const db = getDatabase();
     const placeholders = cleanIds.map(() => "?").join(",");
     db.prepare(`DELETE FROM events WHERE event_id IN (${placeholders})`).run(...cleanIds);
-  } catch {}
+  } catch (err) {
+    if (isImmutableEventsError(err)) {
+      throw new EventsImmutableError(
+        "Audit events are append-only and cannot be deleted (prevent_events_delete trigger)."
+      );
+    }
+    throw err;
+  }
 
   if (isPostgresConfigured()) {
     try {
       const pool = getPgPool();
       await pool.query("DELETE FROM events WHERE event_id = ANY($1::text[]);", [cleanIds]);
     } catch (err) {
-      console.warn("[pipeline-db-pg] deleteEventsAsync error:", (err as Error).message);
+      if (isImmutableEventsError(err)) {
+        throw new EventsImmutableError(
+          "Audit events are append-only and cannot be deleted from PostgreSQL."
+        );
+      }
+      throw err;
     }
   }
 }

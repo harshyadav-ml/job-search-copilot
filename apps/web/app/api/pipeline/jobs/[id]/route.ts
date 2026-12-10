@@ -7,7 +7,7 @@
 
 import { NextRequest } from "next/server";
 import { GatewayOrchestrator } from "@/lib/orchestrator";
-import { getDetailedJobAsync, deleteJobPermanentlyAsync } from "@/lib/storage/pipeline-db";
+import { getDetailedJobAsync, deleteJobPermanentlyAsync, EventsImmutableError } from "@/lib/storage/pipeline-db";
 import { jsonError, jsonOk } from "@/lib/api-response";
 import { getSafeJobUrl } from "@/lib/url-helper";
 import { checkRateLimit } from "@/lib/rate-limit";
@@ -111,6 +111,9 @@ export async function DELETE(
     await deleteJobPermanentlyAsync(jobId);
     return jsonOk({ job_id: jobId, deleted: true }, 200);
   } catch (err) {
+    if (err instanceof EventsImmutableError) {
+      return jsonError(err.code, err.message, 409);
+    }
     const message = (err as Error).message || "Failed to delete job";
     return jsonError("delete_failed", message, 500);
   }

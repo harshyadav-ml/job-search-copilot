@@ -6,7 +6,7 @@
  */
 
 import { NextRequest } from "next/server";
-import { getEventsAsync, getJobsMetaMapAsync, listPipelineJobsAsync, deleteEventsAsync } from "@/lib/storage/pipeline-db";
+import { getEventsAsync, getJobsMetaMapAsync, listPipelineJobsAsync, deleteEventsAsync, EventsImmutableError } from "@/lib/storage/pipeline-db";
 import { jsonError, jsonOk } from "@/lib/api-response";
 import { checkRateLimit } from "@/lib/rate-limit";
 
@@ -106,6 +106,9 @@ export async function DELETE(req: NextRequest) {
     await deleteEventsAsync(ids);
     return jsonOk({ deleted_count: ids.length, deleted: true }, 200);
   } catch (err) {
+    if (err instanceof EventsImmutableError) {
+      return jsonError(err.code, err.message, 409);
+    }
     const message = (err as Error).message || "Failed to delete timeline events";
     return jsonError("delete_failed", message, 500);
   }

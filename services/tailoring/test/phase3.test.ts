@@ -9,10 +9,12 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { z, ZodError } from "zod";
 import {
   CandidateProfileSchema,
   MatchResultSchema,
   MatchItemSchema,
+  ResumeProfileSchema as ResumeProfileSchemaFromContracts,
   TailorRunAcceptedSchema,
   TailoringRunSchema,
   DecisionsRequestSchema,
@@ -1067,6 +1069,102 @@ test("SEC-02: PDF export storage stays outside public/ and rejects path traversa
     });
     const res = await handleGetFile(req, { params: tc });
     assert.equal(res.status, 400, `Expected 400 for id=${tc.id}, filename=${tc.filename}`);
+  }
+});
+
+test("BUG-02 & BUG-04: Zod v3 alignment enables callGroq ZodError retry feedback, enforces PROFILE_ID_REGEX, and returns 500 on save failure", async () => {
+  const { callGroq } = await import("../lib/groq.js");
+  const { db } = await import("../lib/db.js");
+
+  // 1. ZodError identity matches across services/tailoring and @copilot/contracts
+  try {
+    ResumeProfileSchemaFromContracts.parse({});
+  } catch (err) {
+    assert.ok(err instanceof ZodError, "Contract ZodError must match tailoring ZodError (both Zod v3)");
+    assert.ok(err instanceof z.ZodError);
+  }
+
+  // 2. callGroq injects CORRECTION NEEDED prompt when @copilot/contracts schema rejects attempt 1
+  const capturedPrompts: string[] = [];
+  let callCount = 0;
+  const fakeClient = {
+    chat: {
+      completions: {
+        create: async (args: any) => {
+          callCount++;
+          capturedPrompts.push(args.messages?.[1]?.content || "");
+          if (callCount === 1) {
+            return { choices: [{ message: { content: JSON.stringify({ invalidField: true }) } }] };
+          }
+          return {
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    overallScore: 80,
+                    skillCoverageScore: 80,
+                    responsibilityAlignmentScore: 80,
+                    keywordScore: 80,
+                    seniorityScore: 80,
+                    criticalMissingRequirements: [],
+                    explanation: "Strong fit.",
+                  }),
+                },
+              },
+            ],
+          };
+        },
+      },
+    },
+  } as any;
+
+  const { MatchScoreSchema } = await import("@copilot/contracts");
+  const validated = await callGroq("sys", "user prompt", MatchScoreSchema, {
+    maxRetries: 2,
+    client: fakeClient,
+  });
+  assert.equal(callCount, 2);
+  assert.equal(validated.overallScore, 80);
+  assert.ok(
+    capturedPrompts[1].includes("[CORRECTION NEEDED"),
+    "Second attempt must include Zod correction prompt"
+  );
+
+  // 3. POST /v1/profiles rejects malformed profile_id per PROFILE_ID_REGEX
+  const badProfileReq = new NextRequest("http://localhost/v1/profiles", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...TEST_AUTH_HEADERS },
+    body: JSON.stringify({
+      profile_id: "bad_profile_id_format",
+      candidate: { name: "Alex Mercer", email: "alex@example.com" },
+      resume_raw: SAMPLE_RESUME,
+    }),
+  });
+  const badProfileRes = await handlePostProfiles(badProfileReq);
+  assert.equal(badProfileRes.status, 422);
+
+  // 4. POST /api/history/save returns HTTP 500 on unexpected DB errors
+  const { getPrisma } = await import("../lib/db.js");
+  await getPrisma();
+  const prevGlobalPrisma = (globalThis as any).prisma;
+  (globalThis as any).prisma = {
+    tailoringRunRecord: {
+      create: async () => {
+        throw new Error("unexpected database write error");
+      },
+    },
+  };
+  try {
+    const saveRes = await handleLegacyHistorySave(
+      new NextRequest("http://localhost/api/history/save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...TEST_AUTH_HEADERS },
+        body: JSON.stringify({ run: { id: "run_1", jdProfile: {} } }),
+      })
+    );
+    assert.equal(saveRes.status, 500);
+  } finally {
+    (globalThis as any).prisma = prevGlobalPrisma;
   }
 });
 

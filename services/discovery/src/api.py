@@ -56,13 +56,13 @@ try:
     from src.config import settings, setup_logging, get_logger
     from src.events import emit
     from src.pipeline import SearchOutcome, mint_search_id, parse_search_query, run_search
-    from src.storage.db import get_job_by_id
+    from src.storage.db import get_job_by_id, get_search_by_id
 except ModuleNotFoundError:
     # Fallback: relative imports (used when imported as services.discovery.src.api)
     from .config import settings, setup_logging, get_logger  # type: ignore[no-redef]
     from .events import emit  # type: ignore[no-redef]
     from .pipeline import SearchOutcome, mint_search_id, parse_search_query, run_search  # type: ignore[no-redef]
-    from .storage.db import get_job_by_id  # type: ignore[no-redef]
+    from .storage.db import get_job_by_id, get_search_by_id  # type: ignore[no-redef]
 
 # Setup logging
 setup_logging()
@@ -308,6 +308,30 @@ async def create_search(
     )
 
 
+_JOB_ALLOWED = {
+    "job_id", "search_id", "title", "company", "location", "description",
+    "description_html_removed", "salary", "url", "apply_url", "posted_date",
+    "job_type", "tags", "source", "also_found_on", "listing_contacts", "scraped_at",
+}
+_CONTACT_ALLOWED = {"kind", "value", "origin"}
+
+
+def _sanitize_job(raw: dict) -> dict:
+    """Strip extra fields and sanitize listing_contacts before PydanticJob(**raw)."""
+    d = {k: v for k, v in raw.items() if k in _JOB_ALLOWED}
+    contacts = d.get("listing_contacts") or []
+    if isinstance(contacts, str):
+        try:
+            contacts = json.loads(contacts)
+        except Exception:
+            contacts = []
+    d["listing_contacts"] = [
+        {k: v for k, v in c.items() if k in _CONTACT_ALLOWED}
+        for c in contacts if isinstance(c, dict)
+    ]
+    return d
+
+
 @app.get(
     "/v1/searches/{search_id}",
     response_model=SearchResult,
@@ -362,6 +386,25 @@ async def get_search(
         return JSONResponse(content=result_dict)
 
     # Check DB if search exists there
+    db_search = get_search_by_id(search_id)
+    if db_search:
+        sanitized_jobs = [_sanitize_job(j) for j in db_search.get("jobs", [])]
+        db_outcome = SearchOutcome(
+            search_id=search_id,
+            status="completed",
+            parsed_query=db_search.get("parsed_query") or {},
+            source_status=db_search.get("source_status") or {},
+            jobs=sanitized_jobs,
+            attribution=[
+                {
+                    "source": "remoteok",
+                    "text": "Jobs via Remote OK",
+                    "url": "https://remoteok.com",
+                }
+            ],
+        )
+        return db_outcome.to_pydantic()
+
     raise HTTPException(
         status_code=status.HTTP_404_NOT_FOUND,
         detail={"code": "not_found", "message": f"Search '{search_id}' not found"},
@@ -380,28 +423,6 @@ async def get_job(
     """
     GET /v1/jobs/{job_id} -> canonical Job
     """
-    _JOB_ALLOWED = {
-        "job_id", "search_id", "title", "company", "location", "description",
-        "description_html_removed", "salary", "url", "apply_url", "posted_date",
-        "job_type", "tags", "source", "also_found_on", "listing_contacts", "scraped_at",
-    }
-    _CONTACT_ALLOWED = {"kind", "value", "origin"}
-
-    def _sanitize_job(raw: dict) -> dict:
-        """Strip extra fields and sanitize listing_contacts before PydanticJob(**raw)."""
-        d = {k: v for k, v in raw.items() if k in _JOB_ALLOWED}
-        contacts = d.get("listing_contacts") or []
-        if isinstance(contacts, str):
-            import json as _j
-            try:
-                contacts = _j.loads(contacts)
-            except Exception:
-                contacts = []
-        d["listing_contacts"] = [
-            {k: v for k, v in c.items() if k in _CONTACT_ALLOWED}
-            for c in contacts if isinstance(c, dict)
-        ]
-        return d
 
     # 1. Check in-memory search outcomes
     for outcome in _SEARCH_OUTCOMES.values():

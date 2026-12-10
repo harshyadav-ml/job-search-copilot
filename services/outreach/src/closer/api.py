@@ -77,8 +77,11 @@ from src.closer.guards import (
 from src.closer.delivery.gmail import create_gmail_draft, send_gmail_message
 from src.closer.delivery.smtp import create_draft as smtp_create_draft, send_email as smtp_send_email
 from src.closer.storage.db import (
+    DuplicateSendError,
     add_optout,
+    claim_pending_attempt,
     export_attempts_csv,
+    finalize_attempt,
     get_attempt_by_idempotency_key,
     get_draft,
     get_evidence_ledger_by_run_id,
@@ -419,7 +422,7 @@ async def dispatch_email(draft_id: str, req: DispatchRequest, _token: str = Depe
             attempt_id=attempt_id,
             draft_id=draft_id,
             status="skipped",
-            dry_run=settings.DRY_RUN,
+            dry_run=is_dry_run,
             idempotency_key=req.idempotency_key,
             timestamp=now_iso,
         )
@@ -459,7 +462,7 @@ async def dispatch_email(draft_id: str, req: DispatchRequest, _token: str = Depe
             attempt_id=attempt_id,
             draft_id=draft_id,
             status="opted_out",
-            dry_run=settings.DRY_RUN,
+            dry_run=is_dry_run,
             idempotency_key=req.idempotency_key,
             timestamp=now_iso,
         )
@@ -479,23 +482,23 @@ async def dispatch_email(draft_id: str, req: DispatchRequest, _token: str = Depe
             attempt_id=attempt_id,
             draft_id=draft_id,
             status="skipped_duplicate",
-            dry_run=settings.DRY_RUN,
+            dry_run=is_dry_run,
             idempotency_key=req.idempotency_key,
             timestamp=now_iso,
         )
         emit("email.skipped", job_id=job_id, ref=AuditEventRef(draft_id=draft_id), payload={"reason": "duplicate_window"})
         return _make_dispatch_result(res_data, job_id=job_id)
 
-    # C. Rate Limits (Session and Daily)
+    # C. Rate Limits (Session and Daily — check against effective is_dry_run)
     session_rem, daily_rem = get_remaining_sends()
-    if req.action == DispatchAction.send and not settings.DRY_RUN:
+    if req.action == DispatchAction.send and not is_dry_run:
         if session_rem <= 0 or daily_rem <= 0:
             attempt_id = f"att_{secrets.token_hex(8)}"
             res_data = record_attempt(
                 attempt_id=attempt_id,
                 draft_id=draft_id,
                 status="skipped_limit",
-                dry_run=settings.DRY_RUN,
+                dry_run=is_dry_run,
                 idempotency_key=req.idempotency_key,
                 timestamp=now_iso,
             )
@@ -517,7 +520,7 @@ async def dispatch_email(draft_id: str, req: DispatchRequest, _token: str = Depe
             draft_id=draft_id,
             status="failed",
             provider=provider_name,
-            dry_run=settings.DRY_RUN,
+            dry_run=is_dry_run,
             sender_alignment=alignment.model_dump(),
             error=err_dict,
             idempotency_key=req.idempotency_key,
@@ -547,12 +550,33 @@ async def dispatch_email(draft_id: str, req: DispatchRequest, _token: str = Depe
             emit("email.drafted", job_id=job_id, ref=AuditEventRef(draft_id=draft_id), payload={"dry_run": True})
         return _make_dispatch_result(res_data, job_id=job_id)
 
-    # 8. Real Delivery Provider Dispatch
+    # 8. Real Delivery Provider Dispatch (claim 'pending' attempt BEFORE provider call)
+    attempt_id = f"att_{secrets.token_hex(8)}"
+    try:
+        claim_outcome, claim_data = claim_pending_attempt(
+            attempt_id=attempt_id,
+            draft_id=draft_id,
+            provider=provider_name,
+            dry_run=False,
+            sender_alignment=alignment.model_dump(),
+            idempotency_key=req.idempotency_key,
+            timestamp=now_iso,
+        )
+        if claim_outcome == "existing":
+            return _make_dispatch_result(claim_data, job_id=job_id)
+    except DuplicateSendError as dup_exc:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "duplicate_send_blocked",
+                "message": str(dup_exc),
+            },
+        )
+
     delay = float(os.getenv("OUTREACH_SEND_DELAY_SECONDS", "0.0") or 0.0)
     if delay > 0:
         logger.info(f"Live send: waiting {delay:.2f}s delay before dispatching draft {draft_id} to {recipient_email}...")
         await asyncio.sleep(delay)
-    attempt_id = f"att_{secrets.token_hex(8)}"
 
     try:
         if provider_name == "gmail_api":
@@ -586,7 +610,7 @@ async def dispatch_email(draft_id: str, req: DispatchRequest, _token: str = Depe
 
         if status_str in ["sent", "drafted"]:
             record_session_send()
-            res_data = record_attempt(
+            res_data = finalize_attempt(
                 attempt_id=attempt_id,
                 draft_id=draft_id,
                 status=status_str,
@@ -605,7 +629,7 @@ async def dispatch_email(draft_id: str, req: DispatchRequest, _token: str = Depe
         # Provider reported failure
         err_code = "auth_error" if ("auth" in err_msg.lower() or "535" in err_msg or "credential" in err_msg.lower()) else "provider_error"
         err_dict = {"code": err_code, "message": err_msg or "Provider send failed", "retryable": True}
-        res_data = record_attempt(
+        res_data = finalize_attempt(
             attempt_id=attempt_id,
             draft_id=draft_id,
             status="failed",
@@ -631,9 +655,8 @@ async def dispatch_email(draft_id: str, req: DispatchRequest, _token: str = Depe
         if isinstance(exc, smtplib.SMTPAuthenticationError):
             err_code = "auth_error"
         err_dict = {"code": err_code, "message": str(exc), "retryable": True}
-        fresh_attempt_id = f"att_{secrets.token_hex(8)}"
-        res_data = record_attempt(
-            attempt_id=fresh_attempt_id,
+        res_data = finalize_attempt(
+            attempt_id=attempt_id,
             draft_id=draft_id,
             status="failed",
             provider=provider_name,

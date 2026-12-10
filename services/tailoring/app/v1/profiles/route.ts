@@ -8,24 +8,22 @@
 
 import { NextRequest } from "next/server";
 import { z } from "zod";
+import {
+  CandidateProfileSchema,
+  PROFILE_ID_REGEX,
+} from "@copilot/contracts";
 import { createCandidateProfile } from "@/lib/orchestrator";
 import { requireServiceAuth } from "@/lib/auth";
 import { errorEnvelope, getRequestId, jsonOk } from "@/lib/response";
 
-const CandidateInputSchema = z.object({
-  name: z.string(),
-  email: z.string().email(),
-  portfolio_url: z.string().nullable().optional(),
-  linkedin_url: z.string().nullable().optional(),
-});
-
-const CreateProfileRequestSchema = z.object({
-  profile_id: z.string().optional(),
-  candidate: CandidateInputSchema,
+const CreateProfileRequestSchema = CandidateProfileSchema.pick({
+  candidate: true,
+  resume_format: true,
+  target_roles: true,
+  target_locations: true,
+}).extend({
+  profile_id: z.string().regex(PROFILE_ID_REGEX).optional(),
   resume_raw: z.string().min(10, "resume_raw must be at least 10 characters"),
-  resume_format: z.enum(["text", "pdf", "json"]).default("text"),
-  target_roles: z.array(z.string()).default([]),
-  target_locations: z.array(z.string()).default([]),
 });
 
 export async function POST(req: NextRequest) {

@@ -775,3 +775,101 @@ class TestCsvFormulaInjection:
         csv_direct = export_attempts_csv()
         assert "'=cmd" in csv_direct
 
+
+class TestWave3OutreachSafety:
+    """Verify pending-claim dedupe, one_send_per_draft SQLite index, integrity error propagation, and live limit enforcement."""
+
+    def test_sqlite_has_one_send_per_draft_index_and_blocks_duplicate_claim(self, sample_compose_request, monkeypatch):
+        from src.closer.storage.db import (
+            DuplicateSendError,
+            _resolve_sqlite_path,
+            claim_pending_attempt,
+            has_recent_attempt,
+            record_attempt,
+        )
+
+        # Verify inline/initialized SQLite schema creates one_send_per_draft index
+        db_path = _resolve_sqlite_path(os.environ.get("DATABASE_URL", ""))
+        conn = sqlite3.connect(db_path)
+        idx_names = {
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='index';").fetchall()
+        }
+        conn.close()
+        assert "one_send_per_draft" in idx_names
+
+        # Live claim 'pending' before provider send prevents duplicate live sends for the same draft
+        client = TestClient(app)
+        compose_res = client.post(
+            "/v1/emails/compose",
+            headers=TEST_AUTH_HEADERS,
+            json=sample_compose_request.model_dump(mode="json"),
+        )
+        assert compose_res.status_code == 200
+        draft_id = compose_res.json()["draft_id"]
+
+        monkeypatch.setattr(settings, "DRY_RUN", False)
+        monkeypatch.setattr(settings, "SEND_METHOD", "smtp")
+        monkeypatch.setattr(settings, "SMTP_PASSWORD", "testpass")
+
+        # Claim attempt 1 as pending -> attempt 2 must be blocked before calling provider
+        outcome, _ = claim_pending_attempt(attempt_id="att_claim_1", draft_id=draft_id, dry_run=False)
+        assert outcome == "claimed"
+        with pytest.raises(DuplicateSendError):
+            claim_pending_attempt(attempt_id="att_claim_2", draft_id=draft_id, dry_run=False)
+
+        # Dispatch endpoint rejects second attempt with 409 without invoking SMTP
+        with patch("src.closer.delivery.smtp.smtplib.SMTP", side_effect=AssertionError("Provider should not be called")):
+            # Clear recipient duplicate window briefly so draft-level claim is what blocks it
+            with patch("src.closer.api.check_duplicate", return_value=Duplicate.clear):
+                dup_res = client.post(
+                    f"/v1/emails/{draft_id}/dispatch",
+                    headers=TEST_AUTH_HEADERS,
+                    json={
+                        "action": "send",
+                        "final_subject": "Safe subject",
+                        "final_body": "Hi there,\n\nQuick question about Python work?\n\nBest,\nAlex",
+                        "user_approved": True,
+                        "dry_run": False,
+                    },
+                )
+        assert dup_res.status_code == 409
+        assert dup_res.json()["detail"]["code"] == "duplicate_send_blocked"
+
+        # Recording a second 'sent' row directly raises sqlite3.IntegrityError (never bypassed)
+        record_attempt(attempt_id="att_sent_1", draft_id="drf_unique_test", status="sent", dry_run=False)
+        with pytest.raises(sqlite3.IntegrityError):
+            record_attempt(attempt_id="att_sent_2", draft_id="drf_unique_test", status="sent", dry_run=False)
+
+        assert has_recent_attempt(sample_compose_request.recipient.email) is True
+
+    def test_live_rate_limit_enforced_when_is_dry_run_overridden(self, sample_compose_request, monkeypatch):
+        """When settings.DRY_RUN=True but request sets dry_run=false with ALLOW_LIVE_DISPATCH=true, caps must still apply."""
+        client = TestClient(app)
+        compose_res = client.post(
+            "/v1/emails/compose",
+            headers=TEST_AUTH_HEADERS,
+            json=sample_compose_request.model_dump(mode="json"),
+        )
+        assert compose_res.status_code == 200
+        draft_id = compose_res.json()["draft_id"]
+
+        monkeypatch.setattr(settings, "DRY_RUN", True)
+        monkeypatch.setenv("ALLOW_LIVE_DISPATCH", "true")
+        monkeypatch.setattr("src.closer.guards.limits._SESSION_SENDS", settings.MAX_SENDS_PER_SESSION)
+
+        with patch("src.closer.delivery.smtp.smtplib.SMTP", side_effect=AssertionError("Should skip on limit")):
+            res = client.post(
+                f"/v1/emails/{draft_id}/dispatch",
+                headers=TEST_AUTH_HEADERS,
+                json={
+                    "action": "send",
+                    "final_subject": "Safe subject",
+                    "final_body": "Hi there,\n\nQuick question about Python work?\n\nBest,\nAlex",
+                    "user_approved": True,
+                    "dry_run": False,
+                },
+            )
+        assert res.status_code == 200
+        assert res.json()["status"] == "skipped_limit"
+

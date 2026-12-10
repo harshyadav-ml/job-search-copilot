@@ -152,15 +152,29 @@ function sha256(text: string): string {
   return crypto.createHash("sha256").update(text || "", "utf8").digest("hex");
 }
 
-function getSqliteDbPath(): string {
-  const rawPath = process.env.SQLITE_DB_PATH || "db/dev.db";
-  let dbPath = rawPath.replace(/^(sqlite:\/\/\/|file:)/, "");
-  if (!path.isAbsolute(dbPath)) {
-    const cand1 = path.resolve(process.cwd(), dbPath);
-    const cand2 = path.resolve(process.cwd(), "..", "..", dbPath);
-    dbPath = fs.existsSync(cand2) ? cand2 : cand1;
+function findMonorepoRoot(startDir: string): string {
+  let current = path.resolve(startDir);
+  for (let i = 0; i < 5; i++) {
+    if (
+      fs.existsSync(path.join(current, "db", "schema_sqlite.sql")) ||
+      fs.existsSync(path.join(current, "db", "migrations"))
+    ) {
+      return current;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
   }
-  return dbPath;
+  return path.resolve(startDir);
+}
+
+function getSqliteDbPath(): string {
+  const rawPath = (process.env.SQLITE_DB_PATH || "db/dev.db").trim();
+  const dbPath = rawPath.replace(/^(sqlite:\/\/\/|file:)/, "");
+  if (dbPath === ":memory:" || path.isAbsolute(dbPath)) {
+    return dbPath;
+  }
+  return path.resolve(findMonorepoRoot(process.cwd()), dbPath);
 }
 
 const KNOWN_RESUME_SKILLS = [

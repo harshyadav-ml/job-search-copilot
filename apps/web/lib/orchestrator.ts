@@ -29,7 +29,7 @@ import {
   upsertJobAsync,
   ingestDiscoveredJobsAsync,
   upsertSearchRecordAsync,
-  recordEvent,
+  recordEventAsync,
   PipelineJobRecord,
   getDetailedJob,
   getDetailedJobAsync,
@@ -249,7 +249,7 @@ export class GatewayOrchestrator {
         },
       },
     };
-    recordEvent(event);
+    await recordEventAsync(event);
 
     return updated;
   }
@@ -284,7 +284,7 @@ export class GatewayOrchestrator {
       const newlyAddedSet = new Set(newlyAdded);
       for (const job of result.jobs) {
         if (newlyAddedSet.has(job.job_id)) {
-          recordEvent({
+          await recordEventAsync({
             event_id: `evt_disc_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
             ts: new Date().toISOString(),
             job_id: job.job_id,
@@ -639,7 +639,7 @@ export class GatewayOrchestrator {
             draft_id: draft.draft_id,
             last_error: null,
           });
-          recordEvent({
+          await recordEventAsync({
             event_id: `evt_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
             ts: new Date().toISOString(),
             job_id: jobId,
@@ -672,7 +672,7 @@ export class GatewayOrchestrator {
             draft_id: draft.draft_id,
             last_error: blockReason,
           });
-          recordEvent({
+          await recordEventAsync({
             event_id: `evt_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
             ts: new Date().toISOString(),
             job_id: jobId,
@@ -754,7 +754,7 @@ export class GatewayOrchestrator {
         final_body: params.final_body,
         user_approved: params.user_approved,
         dry_run: params.dry_run !== undefined ? params.dry_run : true,
-        idempotency_key: `${detailed.draft_id}:dispatch:${Date.now()}`,
+        idempotency_key: `${detailed.draft_id}:dispatch`,
       });
       await this.transition(jobId, "composed", {
         draft_id: detailed.draft_id,
