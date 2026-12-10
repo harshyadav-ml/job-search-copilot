@@ -7,7 +7,7 @@
  */
 
 import { NextRequest } from "next/server";
-import { getEventsAsync, getJobAsync } from "@/lib/storage/pipeline-db";
+import { getEventsAsync, getJobsMetaMapAsync } from "@/lib/storage/pipeline-db";
 import { jsonError } from "@/lib/api-response";
 import { checkRateLimit } from "@/lib/rate-limit";
 import { sanitizeCsvCell } from "@/lib/csv";
@@ -39,11 +39,14 @@ export async function GET(req: NextRequest) {
     "draft_id",
   ];
 
-  const rows = await Promise.all(
-    emailEvents.map(async (evt) => {
-      const p = (evt.payload || {}) as Record<string, unknown>;
-      const job = evt.job_id ? await getJobAsync(evt.job_id) : null;
-      const ref = (evt.ref || {}) as Record<string, unknown>;
+  const metaMap = await getJobsMetaMapAsync(
+    emailEvents.map((evt) => evt.job_id).filter((id): id is string => Boolean(id))
+  );
+
+  const rows = emailEvents.map((evt) => {
+    const p = (evt.payload || {}) as Record<string, unknown>;
+    const job = evt.job_id ? metaMap.get(evt.job_id) ?? null : null;
+    const ref = (evt.ref || {}) as Record<string, unknown>;
 
     const recipientEmail = (p.recipient_email as string) || "";
     const company = job?.company || (p.company as string) || "";
@@ -69,7 +72,7 @@ export async function GET(req: NextRequest) {
       sanitizeCsvCell(runId),
       sanitizeCsvCell(draftId),
     ].join(",");
-  }));
+  });
 
   const csvContent = [headers.join(","), ...rows].join("\n");
 

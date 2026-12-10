@@ -60,8 +60,8 @@ export async function GET(
             job_id: jobId,
             state: current?.state,
             run_id: current?.run_id,
-            run_status: (current?.run as any)?.status,
-            steps: (current?.run as any)?.steps,
+            run_status: (current?.run as { status?: string } | undefined)?.status,
+            steps: (current?.run as { steps?: unknown } | undefined)?.steps,
             last_error: current?.last_error,
             timestamp: new Date().toISOString(),
           };

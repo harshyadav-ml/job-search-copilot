@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { useParams, useRouter } from "next/navigation";
+import { useParams } from "next/navigation";
 import {
   Briefcase,
   FileText,
@@ -152,14 +152,25 @@ function formatBulletFlag(flag?: string): { badge: string; detail: string } {
 
 export default function JobWorkspacePage() {
   const params = useParams();
-  const router = useRouter();
   const jobId = params.jobId as string;
 
   const [activeTab, setActiveTab] = useState<"description" | "resume" | "email">("description");
-  const [loading, setLoading] = useState(true);
 
   // Job Details
-  const [job, setJob] = useState<any>({
+  interface ListingContactItem { value: string; origin?: string }
+  interface JobViewState {
+    job_id: string;
+    title: string;
+    company: string;
+    location: string;
+    salary: string;
+    url: string;
+    apply_url?: string | null;
+    source: string;
+    description: string;
+    listing_contacts: ListingContactItem[];
+  }
+  const [job, setJob] = useState<JobViewState>({
     job_id: jobId,
     title: "",
     company: "",
@@ -179,8 +190,6 @@ export default function JobWorkspacePage() {
   const [editingBulletId, setEditingBulletId] = useState<string | null>(null);
   const [editingText, setEditingText] = useState<string>("");
   const [acknowledgedFlags, setAcknowledgedFlags] = useState<Set<string>>(new Set());
-  const [reviewComplete, setReviewComplete] = useState<boolean>(false);
-  const [events, setEvents] = useState<any[]>([]);
   const [ledgerForbiddenTerms, setLedgerForbiddenTerms] = useState<string[]>([]);
 
   // Email Composer
@@ -191,7 +200,6 @@ export default function JobWorkspacePage() {
   const [personalizationNote, setPersonalizationNote] = useState<string>("");
   const [emailSubject, setEmailSubject] = useState<string>("");
   const [emailBody, setEmailBody] = useState<string>("");
-  const [emailDraftId, setEmailDraftId] = useState<string | null>(null);
   const [isComposed, setIsComposed] = useState<boolean>(false);
   const [isComposing, setIsComposing] = useState<boolean>(false);
   const [isSubmittingReview, setIsSubmittingReview] = useState<boolean>(false);
@@ -245,7 +253,6 @@ export default function JobWorkspacePage() {
       try {
         const res = await fetch(`/api/pipeline/jobs/${jobId}`);
         if (!res.ok) {
-          setLoading(false);
           return;
         }
         const data = await res.json();
@@ -319,11 +326,9 @@ export default function JobWorkspacePage() {
         if (data.draft) {
           if (data.draft.subject) setEmailSubject(data.draft.subject);
           if (data.draft.body) setEmailBody(data.draft.body);
-          if (data.draft.draft_id) setEmailDraftId(data.draft.draft_id);
           setIsComposed(true);
         } else {
           setIsComposed(false);
-          setEmailDraftId(null);
         }
 
         // Extract forbidden claims dynamically from Evidence Ledger or un-addable JD gaps
@@ -348,8 +353,6 @@ export default function JobWorkspacePage() {
         }
       } catch (err) {
         console.error("Failed to load job details:", err);
-      } finally {
-        setLoading(false);
       }
     }
 
@@ -428,9 +431,9 @@ export default function JobWorkspacePage() {
         setState(previousState);
         setDispatchStatus(`Tailoring error: ${err.error?.message || err.message || "Failed to start tailoring"}`);
       }
-    } catch (e: any) {
+    } catch (e: unknown) {
       setState(previousState);
-      setDispatchStatus(`Tailoring error: ${e.message}`);
+      setDispatchStatus(`Tailoring error: ${e instanceof Error ? e.message : String(e)}`);
     }
   };
 
@@ -499,14 +502,13 @@ export default function JobWorkspacePage() {
             Array.from(
               new Set(
                 respData.evidence_ledger.forbidden_claims
-                  .map((fc: any) => String(fc?.term || "").toLowerCase())
+                  .map((fc: { term?: unknown }) => String(fc?.term || "").toLowerCase())
                   .filter(Boolean)
               )
             )
           );
         }
         setDispatchStatus(null);
-        setReviewComplete(true);
         setState("review_complete");
         setActiveTab("email");
       } else {
@@ -547,7 +549,6 @@ export default function JobWorkspacePage() {
         const data = await res.json();
         setEmailSubject(data.subject);
         setEmailBody(data.body);
-        setEmailDraftId(data.draft_id);
         setIsComposed(true);
         const passed = data.validation?.passed !== false && data.guards?.optout !== "blocked";
         if (passed) {
@@ -560,7 +561,10 @@ export default function JobWorkspacePage() {
         } else {
           setState("compose_blocked");
           const reasons = Array.isArray(data.validation?.unsupported_claims)
-            ? data.validation.unsupported_claims.map((c: any) => c?.reason || c?.text).filter(Boolean).join("; ")
+            ? data.validation.unsupported_claims
+                .map((c: { reason?: string; text?: string }) => c?.reason || c?.text)
+                .filter(Boolean)
+                .join("; ")
             : "";
           setDispatchStatus(
             `Compose blocked by validation guards${reasons ? `: ${reasons}` : ". Edit the email below to fix."}`
@@ -786,7 +790,7 @@ export default function JobWorkspacePage() {
             <div className="p-4 rounded-lg bg-secondary/30 border border-border/40 space-y-2 text-sm">
               <div className="font-semibold text-foreground">Extracted Contacts:</div>
               {job.listing_contacts?.length > 0 ? (
-                job.listing_contacts.map((c: any, i: number) => (
+                job.listing_contacts.map((c, i: number) => (
                   <div key={i} className="flex items-center gap-2">
                     <Badge variant="outline" className="font-mono text-xs">{c.value}</Badge>
                     <span className="text-xs text-muted-foreground">({c.origin})</span>
@@ -1160,7 +1164,11 @@ export default function JobWorkspacePage() {
                     </label>
                     <select
                       value={recipientOrigin}
-                      onChange={(e) => setRecipientOrigin(e.target.value as any)}
+                      onChange={(e) =>
+                        setRecipientOrigin(
+                          e.target.value as "listing_text" | "user_provided" | "user_research"
+                        )
+                      }
                       className="flex h-9 w-full rounded-xl border border-input bg-white px-3 py-1 text-sm shadow-2xs focus:outline-none focus:ring-1 focus:ring-ring"
                     >
                       <option value="listing_text">Found verbatim in job post</option>

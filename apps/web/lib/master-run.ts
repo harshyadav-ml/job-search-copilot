@@ -9,7 +9,6 @@
  * Implements Phase 7 specifications.
  */
 
-import { AuditEvent, Job, MatchItem } from "@copilot/contracts";
 import { DiscoveryClient, TailoringClient, OutreachClient } from "./clients";
 import { GatewayOrchestrator } from "./orchestrator";
 import {
@@ -18,10 +17,7 @@ import {
   listPipelineJobsAsync,
   recordEventAsync,
   getJob,
-  getJobAsync,
-  upsertJob,
-  upsertPipelineJob,
-  PipelineJobRecord,
+  getJobsMetaMapAsync,
   getDatabase,
 } from "./storage/pipeline-db";
 
@@ -150,7 +146,7 @@ export function buildInbox(profileId?: string): InboxItem[] {
  */
 export async function buildInboxAsync(profileId?: string): Promise<InboxItem[]> {
   const jobs = await listPipelineJobsAsync(profileId ? { profileId } : undefined);
-  const inbox: InboxItem[] = [];
+  const actionable: Array<{ job: (typeof jobs)[number]; reason: InboxItem["reason"] }> = [];
 
   for (const j of jobs) {
     let reason: InboxItem["reason"] | null = null;
@@ -165,24 +161,31 @@ export async function buildInboxAsync(profileId?: string): Promise<InboxItem[]> 
     }
 
     if (reason) {
-      const canonical = await getJobAsync(j.job_id);
-      inbox.push({
-        job_id: j.job_id,
-        state: j.state,
-        match_score: j.match_score,
-        run_id: j.run_id,
-        draft_id: j.draft_id,
-        reason,
-        title: canonical?.title || "Software Engineer",
-        company: canonical?.company || "Company",
-        location: canonical?.location || "Remote",
-        source: canonical?.source || "direct",
-        url: canonical?.url || "",
-      });
+      actionable.push({ job: j, reason });
     }
   }
 
-  return inbox;
+  if (actionable.length === 0) {
+    return [];
+  }
+
+  const metaMap = await getJobsMetaMapAsync(actionable.map((item) => item.job.job_id));
+  return actionable.map(({ job: j, reason }) => {
+    const canonical = metaMap.get(j.job_id);
+    return {
+      job_id: j.job_id,
+      state: j.state,
+      match_score: j.match_score,
+      run_id: j.run_id,
+      draft_id: j.draft_id,
+      reason,
+      title: canonical?.title || "Software Engineer",
+      company: canonical?.company || "Company",
+      location: canonical?.location || "Remote",
+      source: canonical?.source || "direct",
+      url: canonical?.url || "",
+    };
+  });
 }
 
 /**
@@ -204,8 +207,6 @@ export async function masterRun(
   const dailyCeiling = opts.dailyCeiling ?? 10;
 
   const orchestrator = new GatewayOrchestrator(clients);
-  const discovery = clients?.discovery || new DiscoveryClient();
-  const tailoring = clients?.tailoring || new TailoringClient();
 
   // ── Step 1: Discover ────────────────────────────────────────────────────────
   const searchResp = await orchestrator.startSearch(query);

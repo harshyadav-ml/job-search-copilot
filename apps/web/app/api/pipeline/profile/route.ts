@@ -186,7 +186,7 @@ export async function POST(req: NextRequest) {
   }
 }
 
-export async function GET(_req: NextRequest) {
+export async function GET() {
   try {
     const profileId = "prof_default";
     const profile = await getCandidateProfileAsync(profileId);

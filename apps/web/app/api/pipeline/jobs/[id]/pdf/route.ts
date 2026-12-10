@@ -48,14 +48,54 @@ export async function GET(
     if (runId) {
       try {
         pdfBuffer = await tailoringClient.getPdf(runId, filename);
-      } catch (clientErr) {
+      } catch {
         // Tailoring service offline or file not in server cache — proceed to dynamic fallback
       }
     }
 
     // 2. Dynamic generation fallback from stored SQLite / pipeline data
     if (!pdfBuffer) {
-      const run = detailed.run as any;
+      interface PdfBullet { bullet_id?: string; original?: string; tailored?: string; changeReason?: string }
+      interface PdfExp { company: string; title?: string; bullets?: PdfBullet[] }
+      interface PdfProject {
+        name: string;
+        description?: string;
+        dates?: string;
+        url?: string;
+        technologies?: string[];
+        bullets?: string[];
+      }
+      interface PdfGap { name?: string; importance?: string; suggestedAction?: string }
+      interface PdfEducation {
+        school?: string;
+        institution?: string;
+        degree?: string;
+        field?: string;
+        graduationDate?: string;
+        dates?: string;
+        year?: string;
+        gpa?: string;
+      }
+      interface PdfRunShape {
+        tailoredResume?: { tailoredExperience?: PdfExp[]; tailoredSummary?: string; tailoredSkills?: string[] };
+        tailored_resume?: { tailoredExperience?: PdfExp[]; tailoredSummary?: string; tailoredSkills?: string[] };
+        originalScore?: { overallScore?: number };
+        original_score?: { overallScore?: number };
+        tailoredScore?: { overallScore?: number };
+        tailored_score?: { overallScore?: number };
+        gaps?: PdfGap[];
+        resumeProfile?: {
+          projects?: PdfProject[];
+          education?: PdfEducation[];
+          contact?: { name?: string; email?: string; phone?: string; location?: string; linkedin?: string; github?: string };
+        };
+        resume_profile?: {
+          projects?: PdfProject[];
+          education?: PdfEducation[];
+          contact?: { name?: string; email?: string; phone?: string; location?: string; linkedin?: string; github?: string };
+        };
+      }
+      const run = (detailed.run || {}) as PdfRunShape;
       const job = detailed.job || { title: "Software Engineer", company: "Company" };
       const tailoredResume = run?.tailoredResume || run?.tailored_resume;
       const originalScoreObj = run?.originalScore || run?.original_score;
@@ -67,7 +107,7 @@ export async function GET(
           for (const exp of tailoredResume.tailoredExperience) {
             for (const b of exp.bullets || []) {
               comparisons.push({
-                original: b.original || b.bullet_id,
+                original: b.original || b.bullet_id || "",
                 tailored: b.tailored || "",
                 reason: b.changeReason || "",
               });
@@ -76,7 +116,7 @@ export async function GET(
         }
 
         const gaps = Array.isArray(run?.gaps)
-          ? run.gaps.map((g: any) => ({
+          ? run.gaps.map((g) => ({
               name: g.name || "Domain specific",
               importance: g.importance || "Medium",
               suggestedAction: g.suggestedAction || "",
@@ -94,8 +134,8 @@ export async function GET(
       } else {
         // Tailored resume
         const resumeProfile = run?.resumeProfile || run?.resume_profile;
-        const origProjects: any[] = Array.isArray(resumeProfile?.projects) ? resumeProfile.projects : [];
-        const origProjectNames = new Set(origProjects.map((p: any) => String(p.name || "").toLowerCase()));
+        const origProjects = Array.isArray(resumeProfile?.projects) ? resumeProfile.projects : [];
+        const origProjectNames = new Set(origProjects.map((p) => String(p.name || "").toLowerCase()));
 
         const experience: Array<{ company: string; title: string; bullets: string[] }> = [];
         const projects: Array<{ name: string; description?: string; bullets: string[] }> = [];
@@ -105,10 +145,10 @@ export async function GET(
             const isProj =
               String(exp.title || "").toLowerCase() === "project" ||
               origProjectNames.has(String(exp.company || "").toLowerCase());
-            const bullets = (exp.bullets || []).map((b: any) => b.tailored || b.original);
+            const bullets = (exp.bullets || []).map((b) => b.tailored || b.original || "");
             if (isProj) {
               const origProj = origProjects.find(
-                (p: any) => String(p.name || "").toLowerCase() === String(exp.company || "").toLowerCase()
+                (p) => String(p.name || "").toLowerCase() === String(exp.company || "").toLowerCase()
               );
               projects.push({
                 name: exp.company,
@@ -118,7 +158,7 @@ export async function GET(
             } else {
               experience.push({
                 company: exp.company,
-                title: exp.title,
+                title: exp.title || "",
                 bullets,
               });
             }
@@ -148,7 +188,19 @@ export async function GET(
           }
         } catch {}
 
-        const education = Array.isArray(resumeProfile?.education) ? resumeProfile.education : [];
+        const normalizedOrigProjects = origProjects.map((p) => ({
+          ...p,
+          bullets: Array.isArray(p.bullets) ? p.bullets : [],
+        }));
+        const normalizedEducation = (
+          Array.isArray(resumeProfile?.education) ? resumeProfile.education : []
+        ).map((e) => ({
+          institution: e.institution || e.school || "",
+          degree: e.degree || "",
+          field: e.field,
+          graduationDate: e.graduationDate || e.dates || e.year,
+          gpa: e.gpa,
+        }));
 
         pdfBuffer = generateTailoredResumePdf({
           candidateName,
@@ -159,14 +211,14 @@ export async function GET(
           candidateGithub,
           jobTitle: job.title,
           company: job.company,
-          matchScore: tailoredScoreObj?.overallScore ?? detailed.match_score,
+          matchScore: tailoredScoreObj?.overallScore ?? detailed.match_score ?? undefined,
           summary:
             tailoredResume?.tailoredSummary ||
             `Technical candidate aligned for ${job.title} at ${job.company}.`,
           skills: tailoredResume?.tailoredSkills || profileSkills,
           experience,
-          projects: projects.length > 0 ? projects : origProjects,
-          education,
+          projects: projects.length > 0 ? projects : normalizedOrigProjects,
+          education: normalizedEducation,
         });
       }
     }

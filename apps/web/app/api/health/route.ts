@@ -5,11 +5,10 @@
  * Aggregates health status of Discovery, Tailoring, and Outreach microservices.
  */
 
-import { NextRequest } from "next/server";
 import { DiscoveryClient, TailoringClient, OutreachClient } from "@/lib/clients";
 import { jsonOk } from "@/lib/api-response";
 
-export async function GET(_req: NextRequest) {
+export async function GET() {
   const discovery = new DiscoveryClient();
   const tailoring = new TailoringClient();
   const outreach = new OutreachClient();

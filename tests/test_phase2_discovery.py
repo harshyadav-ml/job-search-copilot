@@ -635,3 +635,56 @@ def test_api_get_active_search_polling_with_partial_results():
     assert data["progress_text"] == "remoteok: 1 found · wellfound: scraping..."
     assert len(data["jobs"]) == 1
     assert data["jobs"][0]["job_id"] == "job_0123456789abcdef"
+
+
+def test_discovery_in_memory_cache_bounded_eviction():
+    """PERF-01: _SEARCH_OUTCOMES and _ACTIVE_SEARCHES enforce MAX_CACHED_SEARCHES and TTL eviction."""
+    import time
+    from services.discovery.src import api as discovery_api
+    from services.discovery.src.pipeline import SearchOutcome
+
+    discovery_api._SEARCH_OUTCOMES.clear()
+    discovery_api._ACTIVE_SEARCHES.clear()
+    discovery_api._SEARCH_CACHE_TIMESTAMPS.clear()
+
+    try:
+        # 1. Capacity eviction above MAX_CACHED_SEARCHES (500)
+        total_inserted = discovery_api.MAX_CACHED_SEARCHES + 5
+        for idx in range(total_inserted):
+            sid = f"src_cap_{idx:04d}"
+            discovery_api._record_active_search(sid, {"search_id": sid, "status": "queued", "jobs": []})
+            discovery_api._record_search_outcome(
+                sid,
+                SearchOutcome(search_id=sid, status="completed", parsed_query={}, source_status={}, jobs=[]),
+            )
+
+        assert len(discovery_api._ACTIVE_SEARCHES) == discovery_api.MAX_CACHED_SEARCHES
+        assert len(discovery_api._SEARCH_OUTCOMES) == discovery_api.MAX_CACHED_SEARCHES
+        for idx in range(5):
+            evicted_sid = f"src_cap_{idx:04d}"
+            assert evicted_sid not in discovery_api._ACTIVE_SEARCHES
+            assert evicted_sid not in discovery_api._SEARCH_OUTCOMES
+        assert f"src_cap_{total_inserted - 1:04d}" in discovery_api._SEARCH_OUTCOMES
+
+        # 2. TTL expiration cleanup
+        stale_sid = "src_ttl_expired"
+        fresh_sid = "src_ttl_fresh"
+        discovery_api._record_active_search(stale_sid, {"search_id": stale_sid, "status": "completed", "jobs": []})
+        discovery_api._record_search_outcome(
+            stale_sid,
+            SearchOutcome(search_id=stale_sid, status="completed", parsed_query={}, source_status={}, jobs=[]),
+        )
+        discovery_api._record_active_search(fresh_sid, {"search_id": fresh_sid, "status": "completed", "jobs": []})
+
+        now = time.monotonic()
+        discovery_api._SEARCH_CACHE_TIMESTAMPS[stale_sid] = now - (discovery_api.SEARCH_CACHE_TTL_SECONDS + 30)
+        discovery_api._SEARCH_CACHE_TIMESTAMPS[fresh_sid] = now
+        discovery_api._prune_search_caches(now=now)
+
+        assert stale_sid not in discovery_api._SEARCH_OUTCOMES
+        assert stale_sid not in discovery_api._ACTIVE_SEARCHES
+        assert fresh_sid in discovery_api._ACTIVE_SEARCHES
+    finally:
+        discovery_api._SEARCH_OUTCOMES.clear()
+        discovery_api._ACTIVE_SEARCHES.clear()
+        discovery_api._SEARCH_CACHE_TIMESTAMPS.clear()

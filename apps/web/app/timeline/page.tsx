@@ -33,8 +33,8 @@ interface TimelineEvent {
   service: string;
   type: string;
   actor: string;
-  payload: Record<string, any>;
-  error?: any;
+  payload: Record<string, unknown>;
+  error?: unknown;
 }
 
 interface JobJourney {
@@ -69,8 +69,12 @@ function cleanDisplayText(val?: string | null): string {
 }
 
 function formatRoleLabel(evt: TimelineEvent): string {
-  const title = cleanDisplayText(evt.job_title || evt.payload?.title);
-  const company = cleanDisplayText(evt.job_company || evt.payload?.company);
+  const title = cleanDisplayText(
+    evt.job_title || (typeof evt.payload?.title === "string" ? evt.payload.title : undefined)
+  );
+  const company = cleanDisplayText(
+    evt.job_company || (typeof evt.payload?.company === "string" ? evt.payload.company : undefined)
+  );
   if (title && company) return `${title} at ${company}`;
   if (title) return title;
   return "Role";
@@ -91,7 +95,9 @@ function describeEvent(evt: TimelineEvent): {
     const total = typeof p.total_jobs === "number" ? p.total_jobs : 0;
     const chips: GroupedEntry["chips"] = [];
     if (p.source_status && typeof p.source_status === "object") {
-      for (const [name, info] of Object.entries<any>(p.source_status)) {
+      for (const [name, info] of Object.entries(
+        p.source_status as Record<string, { count?: unknown; status?: unknown }>
+      )) {
         chips.push({
           name: name === "remoteok" ? "RemoteOK" : name.charAt(0).toUpperCase() + name.slice(1),
           count: typeof info?.count === "number" ? info.count : 0,
@@ -145,7 +151,7 @@ function describeEvent(evt: TimelineEvent): {
     return {
       category: "email",
       label: `${t === "email.sent" ? "Sent email" : "Saved Gmail draft"} for ${role}`,
-      detail: p.recipient_email || "Completed",
+      detail: typeof p.recipient_email === "string" && p.recipient_email ? p.recipient_email : "Completed",
     };
   }
   if (t === "email.skipped") {

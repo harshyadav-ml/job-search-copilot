@@ -77,7 +77,7 @@ export class BaseServiceClient {
   async request<T>(
     endpoint: string,
     options: RequestOptions = {},
-    schema?: z.ZodType<T, any, any>
+    schema?: z.ZodType<T, z.ZodTypeDef, unknown>
   ): Promise<T> {
     const requestId = options.requestId || this.generateRequestId();
     if (process.env.NODE_ENV === "production" && !this.serviceToken) {
@@ -208,7 +208,6 @@ export class BaseServiceClient {
         const causeCode = (err as { cause?: { code?: string } })?.cause?.code;
         const errCode = (err as { code?: string })?.code || causeCode;
         const isConnRefused = errCode === "ECONNREFUSED";
-        const isNetwork = !isAbort && isConnRefused;
         const isRetryable = isAbort; // don't infinitely retry immediate connection refusal
 
         if (isRetryable && attempt <= maxRetries) {

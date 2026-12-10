@@ -7,7 +7,7 @@ const nextConfig = {
   // import, but this is a safety net for future additions.
   optimizeFonts: false,
   eslint: {
-    ignoreDuringBuilds: true,
+    ignoreDuringBuilds: false,
   },
   async headers() {
     return [

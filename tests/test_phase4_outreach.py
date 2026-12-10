@@ -873,3 +873,24 @@ class TestWave3OutreachSafety:
         assert res.status_code == 200
         assert res.json()["status"] == "skipped_limit"
 
+
+def test_sqlite_outreach_attempts_indexes_exist(tmp_path):
+    """PERF-01: SQLite schema ensures indexes on outreach_attempts(status, timestamp) and outreach_attempts(draft_id)."""
+    from src.closer.storage import db as db_mod
+
+    db_file = tmp_path / "outreach_idx.db"
+    conn = db_mod._get_sqlite_connection(str(db_file))
+    try:
+        rows = conn.execute("PRAGMA index_list('outreach_attempts')").fetchall()
+        index_cols = {}
+        for row in rows:
+            idx_name = row["name"] if hasattr(row, "keys") else row[1]
+            info = conn.execute(f"PRAGMA index_info('{idx_name}')").fetchall()
+            cols = tuple(c["name"] if hasattr(c, "keys") else c[2] for c in info)
+            index_cols[idx_name] = cols
+
+        assert ("draft_id",) in index_cols.values()
+        assert ("status", "timestamp") in index_cols.values()
+    finally:
+        conn.close()
+

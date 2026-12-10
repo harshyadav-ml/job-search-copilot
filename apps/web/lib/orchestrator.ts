@@ -11,7 +11,6 @@ import {
   AuditEvent,
   EventType,
   ComposeRequest,
-  Job,
   MatchResult,
   SearchResponse,
   SearchResult,
@@ -25,15 +24,12 @@ import {
   getJobAsync,
   upsertPipelineJob,
   upsertPipelineJobAsync,
-  upsertJob,
-  upsertJobAsync,
   ingestDiscoveredJobsAsync,
   upsertSearchRecordAsync,
   recordEventAsync,
   PipelineJobRecord,
   getDetailedJob,
   getDetailedJobAsync,
-  getDatabase,
   getCandidateProfileAsync,
   upsertEvidenceLedgerAsync,
   getEvidenceLedgerAsync,
@@ -459,7 +455,7 @@ export class GatewayOrchestrator {
           try {
             await new Promise((r) => {
               const t = setTimeout(r, 1500);
-              (t as any)?.unref?.();
+              (t as { unref?: () => void })?.unref?.();
             });
             const progress = await this.checkTailorProgress(jobId);
             if (progress.state === "tailored" || progress.state === "tailor_failed") break;
@@ -468,7 +464,7 @@ export class GatewayOrchestrator {
           }
         }
       }, 500);
-      (pollTimer as any)?.unref?.();
+      (pollTimer as { unref?: () => void })?.unref?.();
 
       return {
         run_id: runAccepted.run_id,
@@ -598,8 +594,9 @@ export class GatewayOrchestrator {
     if (!evidenceLedger) {
       evidenceLedger = await getEvidenceLedgerAsync(detailed.run_id, jobId);
     }
-    if (!evidenceLedger && (detailed.run as any)?.evidence_ledger) {
-      evidenceLedger = (detailed.run as any).evidence_ledger;
+    const runLedger = (detailed.run as { evidence_ledger?: Record<string, unknown> } | undefined)?.evidence_ledger;
+    if (!evidenceLedger && runLedger) {
+      evidenceLedger = runLedger;
     }
 
     if (!evidenceLedger) {
@@ -618,7 +615,7 @@ export class GatewayOrchestrator {
       },
       recipient,
       sender,
-      evidence_ledger: evidenceLedger,
+      evidence_ledger: evidenceLedger as ComposeRequest["evidence_ledger"],
       personalization_note: personalizationNote,
       options: {
         mode: options?.mode || "llm",
@@ -660,7 +657,7 @@ export class GatewayOrchestrator {
           await this.transition(jobId, "composed", {
             draft_id: draft.draft_id,
             ledger_id: detailed.run_id || undefined,
-            evidence_ledger: evidenceLedger,
+            evidence_ledger: evidenceLedger as ComposeRequest["evidence_ledger"],
           });
         }
       } else {

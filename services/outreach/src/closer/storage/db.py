@@ -134,6 +134,10 @@ def _ensure_sqlite_schema(conn: sqlite3.Connection) -> None:
     );
     CREATE UNIQUE INDEX IF NOT EXISTS one_send_per_draft
         ON outreach_attempts(draft_id) WHERE status = 'sent';
+    CREATE INDEX IF NOT EXISTS idx_outreach_attempts_draft_id
+        ON outreach_attempts(draft_id);
+    CREATE INDEX IF NOT EXISTS idx_outreach_attempts_status_ts
+        ON outreach_attempts(status, timestamp);
     CREATE INDEX IF NOT EXISTS idx_outreach_attempts_draft_status
         ON outreach_attempts(draft_id, status);
     CREATE INDEX IF NOT EXISTS idx_outreach_attempts_idempotency_key

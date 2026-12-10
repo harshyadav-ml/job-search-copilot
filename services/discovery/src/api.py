@@ -21,6 +21,9 @@ import logging
 import os
 import secrets
 import sys
+import threading
+import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -91,9 +94,57 @@ app.add_middleware(
 )
 
 # In-memory storage for active searches (backed by DB when DATABASE_URL is set)
-_SEARCH_OUTCOMES: Dict[str, SearchOutcome] = {}
-_ACTIVE_SEARCHES: Dict[str, Dict[str, Any]] = {}
+# Bounded by MAX_CACHED_SEARCHES and SEARCH_CACHE_TTL_SECONDS to prevent unbounded memory growth.
+MAX_CACHED_SEARCHES = 500
+SEARCH_CACHE_TTL_SECONDS = 3600
+_SEARCH_CACHE_LOCK = threading.RLock()
+_SEARCH_OUTCOMES: "OrderedDict[str, SearchOutcome]" = OrderedDict()
+_ACTIVE_SEARCHES: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+_SEARCH_CACHE_TIMESTAMPS: Dict[str, float] = {}
 _SEARCH_TASKS: Dict[str, asyncio.Task] = {}
+
+
+def _prune_search_caches(now: Optional[float] = None) -> None:
+    """Evict expired (TTL) and oldest excess (> MAX_CACHED_SEARCHES) in-memory search entries."""
+    current = time.monotonic() if now is None else now
+    with _SEARCH_CACHE_LOCK:
+        # 1. TTL eviction
+        expired_ids = [
+            sid
+            for sid, ts in list(_SEARCH_CACHE_TIMESTAMPS.items())
+            if (current - ts) > SEARCH_CACHE_TTL_SECONDS
+        ]
+        for sid in expired_ids:
+            _SEARCH_OUTCOMES.pop(sid, None)
+            _ACTIVE_SEARCHES.pop(sid, None)
+            _SEARCH_CACHE_TIMESTAMPS.pop(sid, None)
+
+        # 2. Enforce max size on each cache independently (oldest-first)
+        while len(_SEARCH_OUTCOMES) > MAX_CACHED_SEARCHES:
+            evicted_id, _ = _SEARCH_OUTCOMES.popitem(last=False)
+            if evicted_id not in _ACTIVE_SEARCHES:
+                _SEARCH_CACHE_TIMESTAMPS.pop(evicted_id, None)
+
+        while len(_ACTIVE_SEARCHES) > MAX_CACHED_SEARCHES:
+            evicted_id, _ = _ACTIVE_SEARCHES.popitem(last=False)
+            if evicted_id not in _SEARCH_OUTCOMES:
+                _SEARCH_CACHE_TIMESTAMPS.pop(evicted_id, None)
+
+
+def _record_active_search(search_id: str, entry: Dict[str, Any]) -> None:
+    with _SEARCH_CACHE_LOCK:
+        _ACTIVE_SEARCHES[search_id] = entry
+        _ACTIVE_SEARCHES.move_to_end(search_id)
+        _SEARCH_CACHE_TIMESTAMPS[search_id] = time.monotonic()
+        _prune_search_caches()
+
+
+def _record_search_outcome(search_id: str, outcome: SearchOutcome) -> None:
+    with _SEARCH_CACHE_LOCK:
+        _SEARCH_OUTCOMES[search_id] = outcome
+        _SEARCH_OUTCOMES.move_to_end(search_id)
+        _SEARCH_CACHE_TIMESTAMPS[search_id] = time.monotonic()
+        _prune_search_caches()
 
 # Thread pool for non-blocking scraping tasks
 _THREAD_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4)
@@ -193,41 +244,53 @@ def _execute_search_in_thread(
 ):
     """Executes the search pipeline in a worker thread with incremental progress updates."""
     try:
-        _ACTIVE_SEARCHES[search_id]["status"] = "running"
-        _ACTIVE_SEARCHES[search_id].setdefault("jobs", [])
-        _ACTIVE_SEARCHES[search_id].setdefault("source_status", {})
-        _ACTIVE_SEARCHES[search_id]["progress_text"] = "Initializing scrapers..."
+        with _SEARCH_CACHE_LOCK:
+            entry = _ACTIVE_SEARCHES.setdefault(
+                search_id,
+                {"search_id": search_id, "jobs": [], "source_status": {}},
+            )
+            entry["status"] = "running"
+            entry.setdefault("jobs", [])
+            entry.setdefault("source_status", {})
+            entry["progress_text"] = "Initializing scrapers..."
 
-        # Mark all requested sources as "queued" so the UI can show pending state
-        requested_sources = [s.lower().strip() for s in (sources or ["naukri", "remoteok", "wellfound"])]
-        for src in requested_sources:
-            _ACTIVE_SEARCHES[search_id]["source_status"][src] = {
-                "status": "queued",
-                "count": 0,
-                "error": None,
-            }
+            # Mark all requested sources as "queued" so the UI can show pending state
+            requested_sources = [s.lower().strip() for s in (sources or ["naukri", "remoteok", "wellfound"])]
+            for src in requested_sources:
+                entry["source_status"][src] = {
+                    "status": "queued",
+                    "count": 0,
+                    "error": None,
+                }
+            _SEARCH_CACHE_TIMESTAMPS[search_id] = time.monotonic()
 
         def on_progress(source_name: str, new_jobs: list, source_status: dict):
             """Called by pipeline after each scraper completes — updates live state."""
-            _ACTIVE_SEARCHES[search_id]["source_status"] = dict(source_status)
-            _ACTIVE_SEARCHES[search_id]["jobs"].extend(new_jobs)
-            completed = [s for s, v in source_status.items() if v.get("status") in ("ok", "degraded", "failed")]
-            pending = [s for s in requested_sources if s not in completed]
-            parts = []
-            for src in requested_sources:
-                st = source_status.get(src, {})
-                status_val = st.get("status", "queued")
-                count = st.get("count", 0)
-                if status_val == "ok":
-                    parts.append(f"{src}: {count} found")
-                elif status_val in ("degraded", "failed"):
-                    parts.append(f"{src}: unavailable")
-                elif src in pending:
-                    parts.append(f"{src}: scraping...")
-                else:
-                    parts.append(f"{src}: queued")
-            _ACTIVE_SEARCHES[search_id]["progress_text"] = " · ".join(parts)
-            logger.info("Search [%s] progress: %s", search_id, _ACTIVE_SEARCHES[search_id]["progress_text"])
+            with _SEARCH_CACHE_LOCK:
+                active = _ACTIVE_SEARCHES.setdefault(
+                    search_id,
+                    {"search_id": search_id, "jobs": [], "source_status": {}},
+                )
+                active["source_status"] = dict(source_status)
+                active["jobs"].extend(new_jobs)
+                completed = [s for s, v in source_status.items() if v.get("status") in ("ok", "degraded", "failed")]
+                pending = [s for s in requested_sources if s not in completed]
+                parts = []
+                for src in requested_sources:
+                    st = source_status.get(src, {})
+                    status_val = st.get("status", "queued")
+                    count = st.get("count", 0)
+                    if status_val == "ok":
+                        parts.append(f"{src}: {count} found")
+                    elif status_val in ("degraded", "failed"):
+                        parts.append(f"{src}: unavailable")
+                    elif src in pending:
+                        parts.append(f"{src}: scraping...")
+                    else:
+                        parts.append(f"{src}: queued")
+                active["progress_text"] = " · ".join(parts)
+                _SEARCH_CACHE_TIMESTAMPS[search_id] = time.monotonic()
+                logger.info("Search [%s] progress: %s", search_id, active["progress_text"])
 
         outcome = run_search(
             query=query,
@@ -237,15 +300,28 @@ def _execute_search_in_thread(
             search_id=search_id,
             on_progress=on_progress,
         )
-        _SEARCH_OUTCOMES[search_id] = outcome
-        _ACTIVE_SEARCHES[search_id]["status"] = "completed"
-        _ACTIVE_SEARCHES[search_id]["outcome"] = outcome
-        _ACTIVE_SEARCHES[search_id]["progress_text"] = f"Done — {len(outcome.jobs)} jobs found"
+        with _SEARCH_CACHE_LOCK:
+            _record_search_outcome(search_id, outcome)
+            active = _ACTIVE_SEARCHES.setdefault(
+                search_id,
+                {"search_id": search_id, "jobs": [], "source_status": {}},
+            )
+            active["status"] = "completed"
+            active["outcome"] = outcome
+            active["progress_text"] = f"Done — {len(outcome.jobs)} jobs found"
+            _ACTIVE_SEARCHES.move_to_end(search_id)
+            _prune_search_caches()
         logger.info("Search [%s] finished successfully with %d jobs", search_id, len(outcome.jobs))
     except Exception as exc:
         logger.exception("Search [%s] failed: %s", search_id, exc)
-        _ACTIVE_SEARCHES[search_id]["status"] = "failed"
-        _ACTIVE_SEARCHES[search_id]["error"] = str(exc)
+        with _SEARCH_CACHE_LOCK:
+            active = _ACTIVE_SEARCHES.setdefault(
+                search_id,
+                {"search_id": search_id, "jobs": [], "source_status": {}},
+            )
+            active["status"] = "failed"
+            active["error"] = str(exc)
+            _SEARCH_CACHE_TIMESTAMPS[search_id] = time.monotonic()
 
 
 @app.post(
@@ -266,15 +342,18 @@ async def create_search(
     search_id = mint_search_id()
     parsed_query = parse_search_query(request.query)
 
-    _ACTIVE_SEARCHES[search_id] = {
-        "search_id": search_id,
-        "status": "queued",
-        "parsed_query": parsed_query,
-        "query": request.query,
-        "jobs": [],
-        "source_status": {},
-        "progress_text": "Queued — waiting for worker...",
-    }
+    _record_active_search(
+        search_id,
+        {
+            "search_id": search_id,
+            "status": "queued",
+            "parsed_query": parsed_query,
+            "query": request.query,
+            "jobs": [],
+            "source_status": {},
+            "progress_text": "Queued — waiting for worker...",
+        },
+    )
 
     try:
         emit(
@@ -345,24 +424,34 @@ async def get_search(
     GET /v1/searches/{search_id} -> status + jobs + source_status + attribution
     Returns completed SearchResult or current progress status.
     """
-    if search_id in _SEARCH_OUTCOMES:
-        return _SEARCH_OUTCOMES[search_id].to_pydantic()
+    _prune_search_caches()
 
-    if search_id in _ACTIVE_SEARCHES:
-        active = _ACTIVE_SEARCHES[search_id]
-        current_status = active.get("status", "running")
-        if current_status == "completed" and "outcome" in active:
-            return active["outcome"].to_pydantic()
+    with _SEARCH_CACHE_LOCK:
+        if search_id in _SEARCH_OUTCOMES:
+            return _SEARCH_OUTCOMES[search_id].to_pydantic()
+
+        active = _ACTIVE_SEARCHES.get(search_id)
+        if active is not None:
+            active_snapshot = dict(active)
+            active_snapshot["source_status"] = dict(active.get("source_status", {}))
+            active_snapshot["jobs"] = list(active.get("jobs", []))
+        else:
+            active_snapshot = None
+
+    if active_snapshot is not None:
+        current_status = active_snapshot.get("status", "running")
+        if current_status == "completed" and "outcome" in active_snapshot:
+            return active_snapshot["outcome"].to_pydantic()
 
         # Build partial source_status (may include "queued" sentinels for not-yet-started sources)
-        partial_source_status = active.get("source_status", {})
-        partial_jobs = active.get("jobs", [])
+        partial_source_status = active_snapshot.get("source_status", {})
+        partial_jobs = active_snapshot.get("jobs", [])
 
         # Return partial results even while still running so the UI can show them immediately
         partial_outcome = SearchOutcome(
             search_id=search_id,
             status=current_status,
-            parsed_query=active.get("parsed_query", {}),
+            parsed_query=active_snapshot.get("parsed_query", {}),
             source_status=partial_source_status,
             jobs=partial_jobs,
             attribution=[
@@ -374,7 +463,7 @@ async def get_search(
             ],
         )
         # Add progress_text as extra field on the response (not in the Pydantic schema; kept in custom JSON)
-        progress_text = active.get("progress_text", "")
+        progress_text = active_snapshot.get("progress_text", "")
         result = partial_outcome.to_pydantic()
 
         # We need to inject progress_text; use a JSON response override instead of model return.
@@ -424,8 +513,12 @@ async def get_job(
     GET /v1/jobs/{job_id} -> canonical Job
     """
 
+    _prune_search_caches()
+
     # 1. Check in-memory search outcomes
-    for outcome in _SEARCH_OUTCOMES.values():
+    with _SEARCH_CACHE_LOCK:
+        outcomes_snapshot = list(_SEARCH_OUTCOMES.values())
+    for outcome in outcomes_snapshot:
         for job_dict in outcome.jobs:
             if job_dict.get("job_id") == job_id:
                 return PydanticJob(**_sanitize_job(job_dict))

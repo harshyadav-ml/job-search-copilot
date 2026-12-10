@@ -10,6 +10,7 @@
 import crypto from "crypto";
 import path from "path";
 import fs from "fs";
+import Database from "better-sqlite3";
 import {
   AuditEventSchema,
   type AuditEvent,
@@ -89,9 +90,13 @@ export function mintEventId(): string {
   return `evt_${tsHex}_${randHex}`;
 }
 
-let _pgPool: any = null;
+interface PgPoolLike {
+  query(text: string, values?: unknown[]): Promise<unknown>;
+  on(event: string, listener: (err: Error) => void): void;
+}
+let _pgPool: PgPoolLike | null = null;
 let _pgDisabledUntil = 0;
-let _sqliteDb: any = null;
+let _sqliteDb: Database.Database | null = null;
 let _sqliteDbPath: string | null = null;
 
 function findMonorepoRoot(startDir: string): string {
@@ -133,8 +138,7 @@ function persistToSqlite(event: AuditEvent): void {
       if (_sqliteDb) {
         try { _sqliteDb.close(); } catch {}
       }
-      const betterSqlite3 = require("better-sqlite3");
-      _sqliteDb = betterSqlite3(dbPath);
+      _sqliteDb = new Database(dbPath);
       _sqliteDbPath = dbPath;
       _sqliteDb.exec(`
         CREATE TABLE IF NOT EXISTS events (
@@ -168,7 +172,7 @@ function persistToSqlite(event: AuditEvent): void {
       JSON.stringify(event.payload ?? {}),
       event.error ? JSON.stringify(event.error) : null
     );
-  } catch (err: any) {
+  } catch {
     // Non-fatal fallback
   }
 }
@@ -236,10 +240,11 @@ async function persistEventToDatabase(event: AuditEvent): Promise<void> {
       ];
       await _pgPool.query(query, values);
       return;
-    } catch (err: any) {
+    } catch (err: unknown) {
       _pgDisabledUntil = Date.now() + 30000;
+      const pgErr = err as { code?: string; message?: string };
       console.warn(
-        `[events:tailoring] PostgreSQL unreachable (${err?.code || err?.message || err}); persisting audit events to local SQLite.`
+        `[events:tailoring] PostgreSQL unreachable (${pgErr?.code || pgErr?.message || String(err)}); persisting audit events to local SQLite.`
       );
       // Fall through to SQLite persistence
     }

@@ -8,9 +8,11 @@
 import crypto from "crypto";
 import path from "path";
 import fs from "fs";
+import Database from "better-sqlite3";
 import {
   type CandidateProfile,
   type Candidate,
+  type EventType,
   type ResumeProfile,
   type TailoringRun,
   type TailorRunRequest,
@@ -33,7 +35,11 @@ import {
   RewrittenBulletSchema,
 } from "@copilot/contracts";
 import { callGroq } from "./groq";
-import { db, getPrisma } from "./db";
+import { getPrisma } from "./db";
+
+type TailoringRunWithProfile = TailoringRun & { resumeProfile?: ResumeProfile };
+type PrismaJsonRecord = Record<string, unknown>;
+type PrismaJsonList = unknown[];
 import { emit } from "./events";
 import { checkBulletHeuristics } from "./heuristics";
 import { buildEvidenceLedger } from "./evidence";
@@ -587,8 +593,7 @@ export async function createCandidateProfile(params: {
     const dbPath = getSqliteDbPath();
     const dir = path.dirname(dbPath);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    const betterSqlite3 = require("better-sqlite3");
-    const sdb = betterSqlite3(dbPath);
+    const sdb = new Database(dbPath);
     sdb.prepare(`
       INSERT INTO candidate_profiles (profile_id, candidate, resume_raw, resume_format, resume_profile, target_roles, target_locations, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
@@ -622,17 +627,17 @@ export async function createCandidateProfile(params: {
         where: { profileId },
         create: {
           profileId,
-          candidate: params.candidate as any,
+          candidate: params.candidate as unknown as PrismaJsonRecord,
           resumeRaw: params.resume_raw,
           resumeFormat: format,
-          resumeProfile: parsedResume as any,
-          targetRoles: roles as any,
-          targetLocations: locations as any,
+          resumeProfile: parsedResume as unknown as PrismaJsonRecord,
+          targetRoles: roles as PrismaJsonList,
+          targetLocations: locations as PrismaJsonList,
         },
         update: {
-          candidate: params.candidate as any,
+          candidate: params.candidate as unknown as PrismaJsonRecord,
           resumeRaw: params.resume_raw,
-          resumeProfile: parsedResume as any,
+          resumeProfile: parsedResume as unknown as PrismaJsonRecord,
         },
       });
     }
@@ -648,11 +653,10 @@ export async function getCandidateProfile(profileId: string): Promise<CandidateP
   try {
     const dbPath = getSqliteDbPath();
     if (fs.existsSync(dbPath)) {
-      const betterSqlite3 = require("better-sqlite3");
-      const sdb = betterSqlite3(dbPath, { readonly: false });
+      const sdb = new Database(dbPath, { readonly: false });
       const row = sdb.prepare(
         "SELECT profile_id, candidate, resume_raw, resume_format, resume_profile, target_roles, target_locations FROM candidate_profiles WHERE profile_id = ?"
-      ).get(profileId) as any;
+      ).get(profileId) as Record<string, string | undefined> | undefined;
 
       if (row && row.resume_raw && row.resume_raw.trim().length >= 20) {
         let parsedResume: ResumeProfile | null = null;
@@ -694,10 +698,10 @@ export async function getCandidateProfile(profileId: string): Promise<CandidateP
         sdb.close();
 
         const profile: CandidateProfile = {
-          profile_id: row.profile_id,
+          profile_id: String(row.profile_id || profileId),
           candidate: candObj,
           resume_raw: row.resume_raw,
-          resume_format: (row.resume_format as any) || "text",
+          resume_format: (row.resume_format as CandidateProfile["resume_format"]) || "text",
           resume_profile: parsedResume ?? undefined,
           target_roles: roles,
           target_locations: locs,
@@ -802,7 +806,7 @@ export async function matchJobs(request: MatchRequest): Promise<MatchResult> {
           topMatches = quickMatch.top_matches;
           topGaps = quickMatch.top_gaps;
           explanation = quickMatch.explanation;
-        } catch (llmErr) {
+        } catch {
           // Heuristic fallback matching for test / offline mode across 1-100% scale
           const jdLower = (job.description || "").toLowerCase();
           const titleLower = (job.title || "").toLowerCase();
@@ -879,8 +883,7 @@ function persistRunToSqlite(
     const dir = path.dirname(dbPath);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
 
-    const betterSqlite3 = require("better-sqlite3");
-    const sdb = betterSqlite3(dbPath);
+    const sdb = new Database(dbPath);
 
     const activeProfile = _PROFILES_CACHE.get(run.profile_id) || DEFAULT_CANDIDATE_PROFILE;
 
@@ -947,11 +950,10 @@ function loadRunFromSqlite(runId: string): TailoringRun | null {
     const dbPath = getSqliteDbPath();
     if (!fs.existsSync(dbPath)) return null;
 
-    const betterSqlite3 = require("better-sqlite3");
-    const sdb = betterSqlite3(dbPath, { readonly: true });
+    const sdb = new Database(dbPath, { readonly: true });
     const row = sdb.prepare(
       "SELECT run_id, job_id, profile_id, status, steps, jd_profile, original_score, tailored_resume, tailored_score, gaps, artifacts FROM tailoring_runs WHERE run_id = ?"
-    ).get(runId) as any;
+    ).get(runId) as Record<string, string | null | undefined> | undefined;
     sdb.close();
 
     if (!row) return null;
@@ -970,10 +972,10 @@ function loadRunFromSqlite(runId: string): TailoringRun | null {
     };
 
     return {
-      run_id: row.run_id,
-      job_id: row.job_id,
-      profile_id: row.profile_id,
-      status: row.status,
+      run_id: String(row.run_id || ""),
+      job_id: String(row.job_id || ""),
+      profile_id: String(row.profile_id || ""),
+      status: row.status as TailoringRun["status"],
       steps: safeParse(row.steps) || {},
       jdProfile: safeParse(row.jd_profile),
       originalScore: safeParse(row.original_score),
@@ -989,7 +991,9 @@ function loadRunFromSqlite(runId: string): TailoringRun | null {
 
 // ── Step 3.3: Tailoring Run Execution ────────────────────────────────────────
 
-export async function createTailorRun(request: any): Promise<TailorRunAccepted> {
+export async function createTailorRun(
+  request: TailorRunRequest | { profile_id: string; job: { job_id: string; title: string; company: string; description: string }; idempotency_key?: string }
+): Promise<TailorRunAccepted> {
   const { profile_id, job, idempotency_key } = request;
 
   // Idempotency check
@@ -1062,8 +1066,8 @@ export async function createTailorRun(request: any): Promise<TailorRunAccepted> 
           jobId: job.job_id,
           profileId: profile_id,
           status: "queued",
-          steps: initialRun.steps as any,
-          artifacts: initialRun.artifacts as any,
+          steps: initialRun.steps as unknown as PrismaJsonRecord,
+          artifacts: initialRun.artifacts as unknown as PrismaJsonRecord,
         },
       });
     }
@@ -1074,7 +1078,7 @@ export async function createTailorRun(request: any): Promise<TailorRunAccepted> 
   // Emit tailor.started audit event
   try {
     await emit({
-      type: "tailor.started" as any,
+      type: "tailor.started" as EventType,
       jobId: job.job_id,
       ref: { run_id: runId },
       payload: { title: job.title, company: job.company },
@@ -1108,7 +1112,7 @@ export async function executeTailoringPipeline(
 
   const resumeProfile = profile.resume_profile!;
   const resumeSkills = resumeProfile.skills || [];
-  (run as any).resumeProfile = resumeProfile;
+  (run as TailoringRunWithProfile).resumeProfile = resumeProfile;
 
   try {
     // ── Step 2: Parse JD ──────────────────────────────────────────────────
@@ -1198,7 +1202,10 @@ export async function executeTailoringPipeline(
       originalScore = normalizeScore(
         await callGroq(
           MATCH_SCORING_SYSTEM_PROMPT,
-          buildMatchScoringUserPrompt(resumeProfile as any, jdProfile as any),
+          buildMatchScoringUserPrompt(
+            resumeProfile as unknown as PrismaJsonRecord,
+            jdProfile as unknown as PrismaJsonRecord
+          ),
           MatchScoreSchema
         )
       );
@@ -1280,7 +1287,12 @@ export async function executeTailoringPipeline(
         try {
           rewritten = await callGroq(
             BULLET_REWRITER_SYSTEM_PROMPT,
-            buildBulletRewriterUserPrompt(cleanOrig, orgName, roleTitle, jdProfile as any),
+            buildBulletRewriterUserPrompt(
+              cleanOrig,
+              orgName,
+              roleTitle,
+              jdProfile as unknown as PrismaJsonRecord
+            ),
             RewrittenBulletSchema
           );
           rewritten.bullet_id = bulletId;
@@ -1425,7 +1437,10 @@ Target Role: ${job.title} at ${job.company}`,
     try {
       const gapResult = await callGroq(
         GAP_ANALYSIS_SYSTEM_PROMPT,
-        buildGapAnalysisUserPrompt(resumeProfile as any, jdProfile as any),
+        buildGapAnalysisUserPrompt(
+          resumeProfile as unknown as PrismaJsonRecord,
+          jdProfile as unknown as PrismaJsonRecord
+        ),
         GapAnalysisResultSchema
       );
       gaps = gapResult.gaps;
@@ -1477,7 +1492,10 @@ Target Role: ${job.title} at ${job.company}`,
       tailoredScore = normalizeScore(
         await callGroq(
           MATCH_SCORING_SYSTEM_PROMPT,
-          buildMatchScoringUserPrompt(run.tailoredResume as any, jdProfile as any),
+          buildMatchScoringUserPrompt(
+            run.tailoredResume as unknown as PrismaJsonRecord,
+            jdProfile as unknown as PrismaJsonRecord
+          ),
           MatchScoreSchema
         )
       );
@@ -1496,7 +1514,10 @@ Target Role: ${job.title} at ${job.company}`,
 
     // Generate server PDFs so artifacts are ready immediately
     try {
-      const artifacts = await generateServerPdfs(runId, run as any);
+      const artifacts = await generateServerPdfs(
+        runId,
+        run as unknown as Parameters<typeof generateServerPdfs>[1]
+      );
       run.artifacts = artifacts;
     } catch (pdfErr) {
       console.warn(`[orchestrator] Could not generate server PDFs during tailoring for run ${runId}:`, pdfErr);
@@ -1519,7 +1540,7 @@ Target Role: ${job.title} at ${job.company}`,
     // Emit tailor.completed audit event
     try {
       await emit({
-        type: "tailor.completed" as any,
+        type: "tailor.completed" as EventType,
         jobId: job.job_id,
         ref: { run_id: runId },
         payload: {
@@ -1540,7 +1561,7 @@ Target Role: ${job.title} at ${job.company}`,
 }
 
 async function ensureTailoringRunInPg(
-  prisma: any,
+  prisma: Awaited<ReturnType<typeof getPrisma>>,
   run: TailoringRun,
   profile?: CandidateProfile | null,
   job?: { job_id: string; title: string; company: string; description?: string }
@@ -1553,12 +1574,12 @@ async function ensureTailoringRunInPg(
       where: { profileId: run.profile_id },
       create: {
         profileId: run.profile_id,
-        candidate: resolvedProfile.candidate as any,
+        candidate: resolvedProfile.candidate as unknown as PrismaJsonRecord,
         resumeRaw: resolvedProfile.resume_raw,
         resumeFormat: resolvedProfile.resume_format || "text",
-        resumeProfile: (resolvedProfile.resume_profile || {}) as any,
-        targetRoles: (resolvedProfile.target_roles || []) as any,
-        targetLocations: (resolvedProfile.target_locations || []) as any,
+        resumeProfile: (resolvedProfile.resume_profile || {}) as unknown as PrismaJsonRecord,
+        targetRoles: (resolvedProfile.target_roles || []) as PrismaJsonList,
+        targetLocations: (resolvedProfile.target_locations || []) as PrismaJsonList,
       },
       update: {},
     });
@@ -1587,23 +1608,23 @@ async function ensureTailoringRunInPg(
       jobId: run.job_id,
       profileId: run.profile_id,
       status: run.status,
-      steps: (run.steps || {}) as any,
-      jdProfile: (run.jdProfile || undefined) as any,
-      originalScore: (run.originalScore || undefined) as any,
-      tailoredResume: (run.tailoredResume || undefined) as any,
-      tailoredScore: (run.tailoredScore || undefined) as any,
-      gaps: (run.gaps || []) as any,
-      artifacts: (run.artifacts || { tailored_pdf_url: null, comparison_pdf_url: null }) as any,
+      steps: (run.steps || {}) as unknown as PrismaJsonRecord,
+      jdProfile: (run.jdProfile || undefined) as unknown as PrismaJsonRecord | undefined,
+      originalScore: (run.originalScore || undefined) as unknown as PrismaJsonRecord | undefined,
+      tailoredResume: (run.tailoredResume || undefined) as unknown as PrismaJsonRecord | undefined,
+      tailoredScore: (run.tailoredScore || undefined) as unknown as PrismaJsonRecord | undefined,
+      gaps: (run.gaps || []) as unknown as PrismaJsonList,
+      artifacts: (run.artifacts || { tailored_pdf_url: null, comparison_pdf_url: null }) as unknown as PrismaJsonRecord,
     },
     update: {
       status: run.status,
-      steps: (run.steps || {}) as any,
-      jdProfile: (run.jdProfile || undefined) as any,
-      originalScore: (run.originalScore || undefined) as any,
-      tailoredResume: (run.tailoredResume || undefined) as any,
-      tailoredScore: (run.tailoredScore || undefined) as any,
-      gaps: (run.gaps || []) as any,
-      artifacts: (run.artifacts || { tailored_pdf_url: null, comparison_pdf_url: null }) as any,
+      steps: (run.steps || {}) as unknown as PrismaJsonRecord,
+      jdProfile: (run.jdProfile || undefined) as unknown as PrismaJsonRecord | undefined,
+      originalScore: (run.originalScore || undefined) as unknown as PrismaJsonRecord | undefined,
+      tailoredResume: (run.tailoredResume || undefined) as unknown as PrismaJsonRecord | undefined,
+      tailoredScore: (run.tailoredScore || undefined) as unknown as PrismaJsonRecord | undefined,
+      gaps: (run.gaps || []) as unknown as PrismaJsonList,
+      artifacts: (run.artifacts || { tailored_pdf_url: null, comparison_pdf_url: null }) as unknown as PrismaJsonRecord,
     },
   });
 }
@@ -1614,10 +1635,11 @@ function nonEmptyObj<T>(val: unknown): T | undefined {
 }
 
 async function hydrateRunResumeProfile(run: TailoringRun): Promise<TailoringRun> {
-  if (!(run as any).resumeProfile && run.profile_id) {
+  const withProfile = run as TailoringRunWithProfile;
+  if (!withProfile.resumeProfile && run.profile_id) {
     const profile = await getCandidateProfile(run.profile_id).catch(() => null);
     if (profile?.resume_profile) {
-      (run as any).resumeProfile = profile.resume_profile;
+      withProfile.resumeProfile = profile.resume_profile;
     }
   }
   return run;
@@ -1640,20 +1662,21 @@ export async function getTailorRun(runId: string): Promise<TailoringRun | null> 
           run_id: record.runId,
           job_id: record.jobId,
           profile_id: record.profileId,
-          status: record.status as any,
-          steps: (record.steps as any) || {},
+          status: record.status as TailoringRun["status"],
+          steps: (record.steps as TailoringRun["steps"]) ?? undefined,
           jdProfile: nonEmptyObj(record.jdProfile),
           originalScore: nonEmptyObj(record.originalScore),
           tailoredResume: nonEmptyObj(record.tailoredResume),
           tailoredScore: nonEmptyObj(record.tailoredScore),
-          gaps: (record.gaps as any) || [],
-          artifacts: (record.artifacts as any) || { tailored_pdf_url: null, comparison_pdf_url: null },
+          gaps: (record.gaps as TailoringRun["gaps"]) || [],
+          artifacts: (record.artifacts as TailoringRun["artifacts"]) || { tailored_pdf_url: null, comparison_pdf_url: null },
         };
         if (cached && cached.status === "running" && (run.status === "queued" || run.status === "running")) {
           return hydrateRunResumeProfile(cached);
         }
-        if ((cached as any)?.resumeProfile && !(run as any).resumeProfile) {
-          (run as any).resumeProfile = (cached as any).resumeProfile;
+        const cachedProfile = (cached as TailoringRunWithProfile | undefined)?.resumeProfile;
+        if (cachedProfile && !(run as TailoringRunWithProfile).resumeProfile) {
+          (run as TailoringRunWithProfile).resumeProfile = cachedProfile;
         }
         await hydrateRunResumeProfile(run);
         _TAILOR_RUNS_CACHE.set(runId, run);
@@ -1671,8 +1694,9 @@ export async function getTailorRun(runId: string): Promise<TailoringRun | null> 
       if (cached && cached.status === "running" && (loaded.status === "queued" || loaded.status === "running")) {
         return hydrateRunResumeProfile(cached);
       }
-      if ((cached as any)?.resumeProfile && !(loaded as any).resumeProfile) {
-        (loaded as any).resumeProfile = (cached as any).resumeProfile;
+      const cachedProfile = (cached as TailoringRunWithProfile | undefined)?.resumeProfile;
+      if (cachedProfile && !(loaded as TailoringRunWithProfile).resumeProfile) {
+        (loaded as TailoringRunWithProfile).resumeProfile = cachedProfile;
       }
       await hydrateRunResumeProfile(loaded);
       _TAILOR_RUNS_CACHE.set(runId, loaded);
@@ -1826,7 +1850,7 @@ export async function processDecisions(
   }));
 
   const resolvedResumeProfile =
-    (run as any).resumeProfile ||
+    (run as TailoringRunWithProfile).resumeProfile ||
     profile?.resume_profile ||
     DEFAULT_CANDIDATE_PROFILE.resume_profile!;
 
@@ -1839,17 +1863,19 @@ export async function processDecisions(
     },
   };
 
-  const artifacts = await generateServerPdfs(runId, finalizedRun as any);
+  const artifacts = await generateServerPdfs(
+    runId,
+    finalizedRun as unknown as Parameters<typeof generateServerPdfs>[1]
+  );
   run.artifacts = artifacts;
-  (run as any).resumeProfile = resolvedResumeProfile;
+  (run as TailoringRunWithProfile).resumeProfile = resolvedResumeProfile;
   _TAILOR_RUNS_CACHE.set(runId, run);
 
   // 6. Persist Evidence Ledger (SQLite + Postgres)
   try {
     const dbPath = getSqliteDbPath();
     if (fs.existsSync(path.dirname(dbPath))) {
-      const betterSqlite3 = require("better-sqlite3");
-      const sdb = betterSqlite3(dbPath);
+      const sdb = new Database(dbPath);
       sdb.prepare(`
         INSERT INTO evidence_ledgers (run_id, job_id, ledger)
         VALUES (?, ?, ?)
@@ -1870,10 +1896,10 @@ export async function processDecisions(
         create: {
           runId,
           jobId: run.job_id,
-          ledger: evidenceLedger as any,
+          ledger: evidenceLedger as unknown as PrismaJsonRecord,
         },
         update: {
-          ledger: evidenceLedger as any,
+          ledger: evidenceLedger as unknown as PrismaJsonRecord,
         },
       });
     }
@@ -1884,7 +1910,7 @@ export async function processDecisions(
   // 7. Emit tailor.review_completed audit event
   try {
     await emit({
-      type: "tailor.review_completed" as any,
+      type: "tailor.review_completed" as EventType,
       jobId: run.job_id,
       ref: { run_id: runId },
       payload: {

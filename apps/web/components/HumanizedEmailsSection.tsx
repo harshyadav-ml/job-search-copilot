@@ -201,7 +201,7 @@ export function HumanizedEmailsSection() {
 
                 <div>
                   <p>
-                    I've used PostHog on my side project for about a year, mostly{" "}
+                    I&apos;ve used PostHog on my side project for about a year, mostly{" "}
                     <span className="bg-[#dcfce7] text-[#15803d] px-1 py-0.5 rounded font-medium">
                       feature flags and session replay
                     </span>
@@ -236,7 +236,7 @@ export function HumanizedEmailsSection() {
 
                 <div>
                   <p>
-                    Day job: I'm one of four engineers at a seed stage fintech. Last quarter I rebuilt our onboarding,
+                    Day job: I&apos;m one of four engineers at a seed stage fintech. Last quarter I rebuilt our onboarding,
                     design to backend to tracking (in PostHog, obviously), and{" "}
                     <span className="bg-[#dcfce7] text-[#15803d] px-1 py-0.5 rounded font-medium">
                       activation went from 31% to 48%.
@@ -268,7 +268,7 @@ export function HumanizedEmailsSection() {
 
                 <div>
                   <p>
-                    I'd love to do that kind of work on your product engineering team.{" "}
+                    I&apos;d love to do that kind of work on your product engineering team.{" "}
                     <span className="bg-[#dcfce7] text-[#15803d] px-1 py-0.5 rounded font-medium">
                       Could we grab 15 minutes next week?
                     </span>

@@ -8,7 +8,7 @@
  */
 
 import Groq from "groq-sdk";
-import { ZodError, type ZodType } from "zod";
+import { ZodError, type ZodType, type ZodTypeDef } from "zod";
 
 // ── Singleton ────────────────────────────────────────────────────────────────
 
@@ -48,14 +48,17 @@ export interface CallGroqOptions {
   client?: Groq;
 }
 
-export type ZodLike<T> = ZodType<T, any, any> | { parse(data: unknown): T };
+export type ZodLike<T> = ZodType<T, ZodTypeDef, unknown> | { parse(data: unknown): T };
 
 function isModelNotFoundError(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
   const errorObj = err as Record<string, unknown>;
-  const status = errorObj.status || (errorObj.error as any)?.status;
+  const nestedErr = (errorObj.error && typeof errorObj.error === "object"
+    ? (errorObj.error as Record<string, unknown>)
+    : undefined);
+  const status = errorObj.status || nestedErr?.status;
   if (status === 404) return true;
-  const msg = String(errorObj.message || (errorObj.error as any)?.message || "").toLowerCase();
+  const msg = String(errorObj.message || nestedErr?.message || "").toLowerCase();
   return (
     msg.includes("model_not_found") ||
     msg.includes("does not exist") ||
@@ -154,12 +157,15 @@ export async function callGroq<T>(
         const parsed = JSON.parse(extractCleanJson(rawContent));
 
         // Normalize string enums safely before Zod validation (edge-cases §2.6)
-        if (parsed && typeof parsed === "object" && typeof (parsed as any).confidence === "string") {
-          (parsed as any).confidence = (parsed as any).confidence.toLowerCase();
-        }
-        if (parsed && typeof parsed === "object" && Array.isArray((parsed as any).gaps)) {
-          for (const g of (parsed as any).gaps) {
-            if (g && typeof g.importance === "string") g.importance = g.importance.toLowerCase();
+        if (parsed && typeof parsed === "object") {
+          const parsedObj = parsed as Record<string, unknown>;
+          if (typeof parsedObj.confidence === "string") {
+            parsedObj.confidence = parsedObj.confidence.toLowerCase();
+          }
+          if (Array.isArray(parsedObj.gaps)) {
+            for (const g of parsedObj.gaps as Array<Record<string, unknown>>) {
+              if (g && typeof g.importance === "string") g.importance = g.importance.toLowerCase();
+            }
           }
         }
 
@@ -173,20 +179,20 @@ export async function callGroq<T>(
 
         if (isModelNotFoundError(err)) {
           _failedModels.add(currentModel);
-          const detail = (err as any)?.message || "";
+          const detail = err instanceof Error ? err.message : "";
           console.warn(
             `[Groq] Model ${currentModel} not available on this API key (${detail}). Trying next fallback model...`
           );
           break; // Break inner retry loop; immediately try next candidate model
         }
 
+        const errRecord = err && typeof err === "object" ? (err as { name?: unknown; issues?: unknown }) : null;
         const isZodValidationError =
           err instanceof ZodError ||
           Boolean(
-            err &&
-              typeof err === "object" &&
-              (err as any).name === "ZodError" &&
-              Array.isArray((err as any).issues)
+            errRecord &&
+              errRecord.name === "ZodError" &&
+              Array.isArray(errRecord.issues)
           );
 
         if (isZodValidationError) {

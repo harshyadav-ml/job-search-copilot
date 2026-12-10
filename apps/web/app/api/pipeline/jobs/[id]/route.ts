@@ -38,7 +38,7 @@ export async function GET(
       try {
         const liveRun = await orchestrator.tailoring.getTailorRun(detailed.run_id);
         if (liveRun) {
-          detailed = { ...detailed, run: liveRun as any };
+          detailed = { ...detailed, run: liveRun as unknown as Record<string, unknown> };
           if ((liveRun.status === "success" || liveRun.status === "partial") && detailed.state === "tailoring") {
             await orchestrator.transition(jobId, "tailored", {
               run_id: liveRun.run_id,

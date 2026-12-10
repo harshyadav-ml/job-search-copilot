@@ -27,7 +27,7 @@ export interface DetailedPipelineJob extends PipelineJobRecord {
   job?: Job;
   run?: Record<string, unknown>;
   draft?: Record<string, unknown>;
-  ledger?: any;
+  ledger?: Record<string, unknown> | null;
   events?: AuditEvent[];
 }
 
@@ -399,7 +399,7 @@ export function getJob(jobId: string): Job | null {
       }),
       apply_url: (row.apply_url as string) || null,
       posted_date: (row.posted_date as string) || null,
-      job_type: (row.job_type as any) || "unknown",
+      job_type: (row.job_type as Job["job_type"]) || "unknown",
       tags: typeof row.tags === "string" ? JSON.parse(row.tags) : (row.tags || []),
       source: row.source as string,
       also_found_on: typeof row.also_found_on === "string" ? JSON.parse(row.also_found_on) : (row.also_found_on || []),
@@ -527,10 +527,10 @@ export function getEvents(jobId?: string, limit = 100): AuditEvent[] {
       ts: r.ts as string,
       job_id: (r.job_id as string) || undefined,
       profile_id: (r.profile_id as string) || undefined,
-      service: r.service as any,
-      type: r.type as any,
+      service: r.service as AuditEvent["service"],
+      type: r.type as AuditEvent["type"],
       ref: r.ref ? JSON.parse(r.ref as string) : undefined,
-      actor: r.actor as any,
+      actor: r.actor as AuditEvent["actor"],
       payload: r.payload ? JSON.parse(r.payload as string) : {},
       error: r.error ? JSON.parse(r.error as string) : undefined,
     }));
@@ -737,9 +737,10 @@ async function upsertPipelineJobPg(data: Partial<PipelineJobRecord> & { job_id: 
   let res;
   try {
     res = await pool.query(query, values);
-  } catch (err: any) {
-    const msg = String(err?.message || "");
-    if (err?.code === "23503" || msg.toLowerCase().includes("foreign key")) {
+  } catch (err: unknown) {
+    const pgErr = err as { code?: string; message?: string };
+    const msg = String(pgErr?.message || "");
+    if (pgErr?.code === "23503" || msg.toLowerCase().includes("foreign key")) {
       // Sub-service run_id/draft_id may live only in SQLite fallback; retry clearing unresolvable FK refs
       let safeProfileId = data.profile_id ?? null;
       let safeRunId = data.run_id ?? null;
@@ -979,31 +980,49 @@ export async function getJobAsync(jobId: string): Promise<Job | null> {
   }
 }
 
-function mapJobRow(row: Record<string, any>): Job {
+function mapJobRow(row: Record<string, unknown>): Job {
+  const str = (v: unknown) => (typeof v === "string" ? v : "");
+  const parseList = <T,>(v: unknown): T[] => {
+    if (Array.isArray(v)) return v as T[];
+    if (typeof v === "string") {
+      try {
+        return JSON.parse(v) as T[];
+      } catch {
+        return [];
+      }
+    }
+    return [];
+  };
+  const title = str(row.title);
+  const company = str(row.company);
+  const source = str(row.source);
+  const url = str(row.url);
+  const applyUrl = typeof row.apply_url === "string" ? row.apply_url : null;
+  const scrapedRaw = row.scraped_at;
   return {
-    job_id: row.job_id,
-    search_id: row.search_id || undefined,
-    title: row.title,
-    company: row.company,
-    location: row.location,
-    description: row.description,
+    job_id: str(row.job_id),
+    search_id: typeof row.search_id === "string" ? row.search_id : undefined,
+    title,
+    company,
+    location: str(row.location),
+    description: str(row.description),
     description_html_removed: Boolean(row.description_html_removed),
-    salary: row.salary || "Not specified",
+    salary: str(row.salary) || "Not specified",
     url: getSafeJobUrl({
-      url: row.url,
-      apply_url: row.apply_url || null,
-      source: row.source,
-      title: row.title,
-      company: row.company,
+      url,
+      apply_url: applyUrl,
+      source,
+      title,
+      company,
     }),
-    apply_url: row.apply_url || null,
-    posted_date: row.posted_date || null,
-    job_type: row.job_type || "unknown",
-    tags: Array.isArray(row.tags) ? row.tags : (typeof row.tags === "string" ? JSON.parse(row.tags) : []),
-    source: row.source,
-    also_found_on: Array.isArray(row.also_found_on) ? row.also_found_on : (typeof row.also_found_on === "string" ? JSON.parse(row.also_found_on) : []),
-    scraped_at: row.scraped_at ? new Date(row.scraped_at).toISOString() : new Date().toISOString(),
-    listing_contacts: Array.isArray(row.listing_contacts) ? row.listing_contacts : (typeof row.listing_contacts === "string" ? JSON.parse(row.listing_contacts) : []),
+    apply_url: applyUrl,
+    posted_date: typeof row.posted_date === "string" ? row.posted_date : null,
+    job_type: (typeof row.job_type === "string" ? row.job_type : "unknown") as Job["job_type"],
+    tags: parseList<string>(row.tags),
+    source,
+    also_found_on: parseList<string>(row.also_found_on),
+    scraped_at: scrapedRaw ? new Date(String(scrapedRaw)).toISOString() : new Date().toISOString(),
+    listing_contacts: parseList<Job["listing_contacts"][number]>(row.listing_contacts),
   };
 }
 
@@ -1017,7 +1036,7 @@ export async function getJobsMapAsync(jobIds: string[]): Promise<Map<string, Job
       const pool = getPgPool();
       const res = await pool.query("SELECT * FROM jobs WHERE job_id = ANY($1::text[]);", [cleanIds]);
       for (const row of res.rows) {
-        result.set(row.job_id, mapJobRow(row));
+        result.set(String(row.job_id), mapJobRow(row));
       }
     } catch (err) {
       console.warn("[pipeline-db-pg] getJobsMapAsync error:", (err as Error).message);
@@ -1031,9 +1050,9 @@ export async function getJobsMapAsync(jobIds: string[]): Promise<Map<string, Job
       const placeholders = missing.map(() => "?").join(",");
       const rows = db
         .prepare(`SELECT * FROM jobs WHERE job_id IN (${placeholders})`)
-        .all(...missing) as Array<Record<string, any>>;
+        .all(...missing) as Array<Record<string, unknown>>;
       for (const row of rows) {
-        result.set(row.job_id, mapJobRow(row));
+        result.set(String(row.job_id), mapJobRow(row));
       }
     } catch {
       // Safe fallback
@@ -1341,8 +1360,8 @@ export async function batchUpdateMatchScoresAsync(
 
 export async function getJobsMetaMapAsync(
   jobIds: string[]
-): Promise<Map<string, { title: string; company: string; location: string; source: string }>> {
-  const result = new Map<string, { title: string; company: string; location: string; source: string }>();
+): Promise<Map<string, { title: string; company: string; location: string; source: string; url: string }>> {
+  const result = new Map<string, { title: string; company: string; location: string; source: string; url: string }>();
   const cleanIds = Array.from(new Set(jobIds.filter(Boolean)));
   if (cleanIds.length === 0) return result;
 
@@ -1350,7 +1369,7 @@ export async function getJobsMetaMapAsync(
     try {
       const pool = getPgPool();
       const res = await pool.query(
-        "SELECT job_id, title, company, location, source FROM jobs WHERE job_id = ANY($1::text[]);",
+        "SELECT job_id, title, company, location, source, url FROM jobs WHERE job_id = ANY($1::text[]);",
         [cleanIds]
       );
       for (const row of res.rows) {
@@ -1359,6 +1378,7 @@ export async function getJobsMetaMapAsync(
           company: row.company,
           location: row.location,
           source: row.source,
+          url: row.url || "",
         });
       }
     } catch (err) {
@@ -1373,14 +1393,15 @@ export async function getJobsMetaMapAsync(
       const db = getDatabase();
       const placeholders = missing.map(() => "?").join(",");
       const rows = db
-        .prepare(`SELECT job_id, title, company, location, source FROM jobs WHERE job_id IN (${placeholders})`)
-        .all(...missing) as Array<{ job_id: string; title: string; company: string; location: string; source: string }>;
+        .prepare(`SELECT job_id, title, company, location, source, url FROM jobs WHERE job_id IN (${placeholders})`)
+        .all(...missing) as Array<{ job_id: string; title: string; company: string; location: string; source: string; url: string }>;
       for (const row of rows) {
         result.set(row.job_id, {
           title: row.title,
           company: row.company,
           location: row.location,
           source: row.source,
+          url: row.url || "",
         });
       }
     } catch {
@@ -1588,10 +1609,10 @@ export function getCandidateProfileSync(profileId = "prof_default"): StoredCandi
       "SELECT profile_id, candidate, resume_raw, resume_format, resume_profile, target_roles, target_locations FROM candidate_profiles WHERE profile_id = ?"
     ).get(profileId) as Record<string, unknown> | undefined;
     if (!row) return null;
-    const parseJson = (v: unknown, fallback: any) => {
+    const parseJson = <T,>(v: unknown, fallback: T): T => {
       if (!v) return fallback;
-      if (typeof v !== "string") return v;
-      try { return JSON.parse(v); } catch { return fallback; }
+      if (typeof v !== "string") return v as T;
+      try { return JSON.parse(v) as T; } catch { return fallback; }
     };
     return {
       profile_id: row.profile_id as string,
@@ -1621,10 +1642,10 @@ export async function getCandidateProfileAsync(profileId = "prof_default"): Prom
     if (!row) {
       return getCandidateProfileSync(profileId);
     }
-    const parseJson = (v: unknown, fallback: any) => {
+    const parseJson = <T,>(v: unknown, fallback: T): T => {
       if (!v) return fallback;
-      if (typeof v !== "string") return v;
-      try { return JSON.parse(v); } catch { return fallback; }
+      if (typeof v !== "string") return v as T;
+      try { return JSON.parse(v) as T; } catch { return fallback; }
     };
     return {
       profile_id: row.profile_id,
@@ -1730,7 +1751,7 @@ export async function upsertEvidenceLedgerAsync(runId: string, jobId: string, le
 export async function getEvidenceLedgerAsync(
   runId?: string | null,
   jobId?: string | null
-): Promise<any | null> {
+): Promise<Record<string, unknown> | null> {
   const parseLedger = (val: unknown) => {
     if (!val) return null;
     if (typeof val === "string") {

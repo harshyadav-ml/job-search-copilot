@@ -170,6 +170,8 @@ CREATE TABLE IF NOT EXISTS pipeline_jobs (
 
 -- 7. Constraints & Partial Index
 CREATE UNIQUE INDEX IF NOT EXISTS one_send_per_draft ON outreach_attempts(draft_id) WHERE status = 'sent';
+CREATE INDEX IF NOT EXISTS idx_outreach_attempts_draft_id ON outreach_attempts(draft_id);
+CREATE INDEX IF NOT EXISTS idx_outreach_attempts_status_ts ON outreach_attempts(status, timestamp);
 
 -- 8. SQLite Safeguards for Append-Only Events (simulates REVOKE UPDATE, DELETE)
 CREATE TRIGGER IF NOT EXISTS prevent_events_update

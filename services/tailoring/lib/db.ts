@@ -14,7 +14,6 @@
  */
 
 import fs from "fs";
-import path from "path";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type DbClient = any;
@@ -97,9 +96,10 @@ async function createClientAsync(): Promise<DbClient> {
           log:
             process.env.NODE_ENV === "development" ? ["error", "warn"] : ["error"],
         });
-      } catch (connErr: any) {
+      } catch (connErr: unknown) {
+        const errMsg = connErr instanceof Error ? connErr.message : String(connErr);
         console.warn(
-          `[db] PostgreSQL at ${databaseUrl} is unreachable (${connErr?.message || connErr}). Falling back to safe in-memory/cache mode.`
+          `[db] PostgreSQL at ${databaseUrl} is unreachable (${errMsg}). Falling back to safe in-memory/cache mode.`
         );
         return makeNoOpProxy();
       }

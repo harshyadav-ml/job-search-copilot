@@ -5,10 +5,10 @@ const nextConfig = {
   // (font optimization makes outbound requests that fail in Docker)
   optimizeFonts: false,
   eslint: {
-    ignoreDuringBuilds: true,
+    ignoreDuringBuilds: false,
   },
   experimental: {
-    serverComponentsExternalPackages: ['@prisma/client', '@prisma/adapter-better-sqlite3'],
+    serverComponentsExternalPackages: ['@prisma/client', '@prisma/adapter-better-sqlite3', 'better-sqlite3'],
   },
   async headers() {
     return [

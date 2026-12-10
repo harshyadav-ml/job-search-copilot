@@ -98,7 +98,7 @@ export default function LandingPage() {
           )}
 
           <h1 className="font-serif tracking-tight text-gray-900 text-5xl sm:text-6xl md:text-7xl font-normal leading-[1.12] mb-6">
-            Find high-growth startup jobs before they're even posted.
+            Find high-growth startup jobs before they&apos;re even posted.
           </h1>
 
           <p className="font-sans text-gray-600 text-lg sm:text-xl font-normal leading-relaxed mb-10">

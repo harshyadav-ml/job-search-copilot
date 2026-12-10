@@ -177,6 +177,7 @@ CREATE INDEX IF NOT EXISTS idx_bullet_decisions_run_id ON bullet_decisions(run_i
 CREATE INDEX IF NOT EXISTS idx_outreach_drafts_job_id ON outreach_drafts(job_id);
 CREATE INDEX IF NOT EXISTS idx_outreach_drafts_run_id ON outreach_drafts(run_id);
 CREATE INDEX IF NOT EXISTS idx_outreach_attempts_draft_id ON outreach_attempts(draft_id);
+CREATE INDEX IF NOT EXISTS idx_outreach_attempts_status_ts ON outreach_attempts(status, timestamp);
 CREATE INDEX IF NOT EXISTS idx_events_job_id ON events(job_id);
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts);
 CREATE INDEX IF NOT EXISTS idx_tasks_status_service ON tasks(status, service);

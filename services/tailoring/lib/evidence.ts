@@ -22,7 +22,6 @@ import {
   type ForbiddenClaim,
   type ResumeGap,
   type TailoredExperienceEntry,
-  type TailoredResume,
   type RewrittenBullet,
 } from "@copilot/contracts";
 import { KNOWN_TECH_LEXICON } from "./heuristics";

@@ -16,14 +16,35 @@ import {
 } from "@/lib/storage/pipeline-db";
 import { jsonError, jsonOk } from "@/lib/api-response";
 import { getSafeJobUrl } from "@/lib/url-helper";
-import { computeJobMatch, extractResumeSnapshot, CandidateProfileInput } from "@/lib/matching";
+import { computeJobMatch, extractResumeSnapshot, CandidateProfileInput, MatchAnalysis } from "@/lib/matching";
 import { isCorruptOrBinaryResume } from "@/lib/pdf-extract";
+
+const DEFAULT_JOBS_LIMIT = 100;
+const MAX_JOBS_LIMIT = 500;
+const POST_TAILOR_STATES = new Set([
+  "tailored",
+  "review_complete",
+  "composed",
+  "compose_blocked",
+  "approved",
+  "drafted",
+  "sent",
+]);
+
+function parsePositiveIntParam(raw: string | null, fallback: number, min: number, max: number): number {
+  if (raw === null || raw.trim() === "") return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(Math.max(parsed, min), max);
+}
 
 export async function GET(req: NextRequest) {
   try {
     const url = new URL(req.url);
     const state = url.searchParams.get("state") || undefined;
     const profileId = url.searchParams.get("profile_id") || undefined;
+    const limit = parsePositiveIntParam(url.searchParams.get("limit"), DEFAULT_JOBS_LIMIT, 1, MAX_JOBS_LIMIT);
+    const offset = parsePositiveIntParam(url.searchParams.get("offset"), 0, 0, Number.MAX_SAFE_INTEGER);
 
     // Load active candidate profile — pre-scores are computed ONLY when a valid resume is present
     const activeProfile = await getCandidateProfileAsync(profileId || "prof_default");
@@ -34,8 +55,9 @@ export async function GET(req: NextRequest) {
       activeProfile.resume_raw.trim().length >= 50 &&
       !isCorruptOrBinaryResume(activeProfile.resume_raw)
     ) {
-      const parsedSkills = Array.isArray((activeProfile.resume_profile as any)?.skills)
-        ? ((activeProfile.resume_profile as any).skills as string[])
+      const resumeProfile = activeProfile.resume_profile as { skills?: unknown } | undefined;
+      const parsedSkills = Array.isArray(resumeProfile?.skills)
+        ? (resumeProfile.skills as string[])
         : [];
       const snapshot = extractResumeSnapshot(activeProfile.resume_raw, activeProfile.candidate);
       const mergedSkills = Array.from(new Set([...parsedSkills, ...snapshot.skills]));
@@ -54,60 +76,91 @@ export async function GET(req: NextRequest) {
       await syncSearchJobsToPipelineAsync(latestSearch.search_id);
     }
     const pipelineJobs = await listPipelineJobsAsync({ state, profileId });
-    const jobsMap = await getJobsMapAsync(pipelineJobs.map((pj) => pj.job_id));
     const scoreUpdates: Array<{ job_id: string; match_score: number }> = [];
+    const computedAnalysis = new Map<string, MatchAnalysis>();
+    const effectiveScores = new Map<string, number | null>();
 
-    const enriched = pipelineJobs.map((pj) => {
-      const jobListing = jobsMap.get(pj.job_id) ?? null;
-      let effectiveScore: number | null = null;
-      let topMatches: string[] = [];
-      let topGaps: string[] = [];
-      let explanation = "Drop or paste your resume to calculate personalized match scores.";
+    // Only fetch full job records up front for rows missing a persisted match_score
+    const jobsToScoreIds = profileInput
+      ? pipelineJobs
+          .filter((pj) => pj.match_score === null || pj.match_score === undefined)
+          .map((pj) => pj.job_id)
+      : [];
+    const jobsMap = jobsToScoreIds.length > 0 ? await getJobsMapAsync(jobsToScoreIds) : new Map();
 
+    for (const pj of pipelineJobs) {
+      const hasPersistedScore = pj.match_score !== null && pj.match_score !== undefined;
       if (profileInput) {
-        const matchAnalysis = computeJobMatch(
-          {
-            title: jobListing?.title || "Role",
-            company: jobListing?.company,
-            description: jobListing?.description,
-            tags: jobListing?.tags,
-            source: jobListing?.source,
-            location: jobListing?.location,
-          },
-          profileInput
-        );
-
-        const isPostTailor = [
-          "tailored",
-          "review_complete",
-          "composed",
-          "compose_blocked",
-          "approved",
-          "drafted",
-          "sent",
-        ].includes(pj.state);
-
-        effectiveScore =
-          isPostTailor && pj.match_score !== null && pj.match_score !== undefined
-            ? pj.match_score
-            : matchAnalysis.match_score;
-
-        topMatches = matchAnalysis.top_matches;
-        topGaps = matchAnalysis.top_gaps;
-        explanation = matchAnalysis.explanation;
-
-        if (!isPostTailor && pj.match_score !== effectiveScore && effectiveScore !== null) {
-          scoreUpdates.push({ job_id: pj.job_id, match_score: effectiveScore });
+        if (hasPersistedScore) {
+          effectiveScores.set(pj.job_id, pj.match_score ?? null);
+        } else {
+          const jobListing = jobsMap.get(pj.job_id) ?? null;
+          const matchAnalysis = computeJobMatch(
+            {
+              title: jobListing?.title || "Role",
+              company: jobListing?.company,
+              description: jobListing?.description,
+              tags: jobListing?.tags,
+              source: jobListing?.source,
+              location: jobListing?.location,
+            },
+            profileInput
+          );
+          computedAnalysis.set(pj.job_id, matchAnalysis);
+          effectiveScores.set(pj.job_id, matchAnalysis.match_score);
+          scoreUpdates.push({ job_id: pj.job_id, match_score: matchAnalysis.match_score });
         }
       } else if (
         pj.state !== "discovered" &&
         pj.state !== "matched" &&
         pj.state !== "shortlisted" &&
-        pj.match_score !== null &&
-        pj.match_score !== undefined
+        hasPersistedScore
       ) {
-        effectiveScore = pj.match_score;
+        effectiveScores.set(pj.job_id, pj.match_score ?? null);
+      } else {
+        effectiveScores.set(pj.job_id, null);
       }
+    }
+
+    if (scoreUpdates.length > 0) {
+      batchUpdateMatchScoresAsync(scoreUpdates).catch(() => {});
+    }
+
+    const orderedJobs = hasResume
+      ? [...pipelineJobs].sort(
+          (a, b) => (effectiveScores.get(b.job_id) ?? -1) - (effectiveScores.get(a.job_id) ?? -1)
+        )
+      : pipelineJobs;
+
+    const total = orderedJobs.length;
+    const pagedJobs = orderedJobs.slice(offset, offset + limit);
+
+    // Fetch missing job metadata strictly for the paginated slice
+    const missingPageIds = pagedJobs
+      .map((pj) => pj.job_id)
+      .filter((id) => !jobsMap.has(id));
+    if (missingPageIds.length > 0) {
+      const pageMeta = await getJobsMapAsync(missingPageIds);
+      for (const [id, jobRow] of Array.from(pageMeta.entries())) {
+        jobsMap.set(id, jobRow);
+      }
+    }
+
+    const enriched = pagedJobs.map((pj) => {
+      const jobListing = jobsMap.get(pj.job_id) ?? null;
+      const effectiveScore = effectiveScores.get(pj.job_id) ?? null;
+      const analysis = computedAnalysis.get(pj.job_id);
+      const isPostTailor = POST_TAILOR_STATES.has(pj.state);
+
+      const topMatches = analysis ? analysis.top_matches : [];
+      const topGaps = analysis ? analysis.top_gaps : [];
+      const explanation = profileInput
+        ? analysis
+          ? analysis.explanation
+          : isPostTailor
+          ? "Updated from tailored resume evaluation."
+          : "Match score loaded from saved resume evaluation."
+        : "Drop or paste your resume to calculate personalized match scores.";
 
       return {
         job_id: pj.job_id,
@@ -132,18 +185,14 @@ export async function GET(req: NextRequest) {
       };
     });
 
-    if (scoreUpdates.length > 0) {
-      batchUpdateMatchScoresAsync(scoreUpdates).catch(() => { });
-    }
-
-    if (hasResume) {
-      enriched.sort((a, b) => (b.match_score ?? -1) - (a.match_score ?? -1));
-    }
-
     return jsonOk(
       {
         jobs: enriched,
         count: enriched.length,
+        total,
+        limit,
+        offset,
+        has_more: offset + enriched.length < total,
         has_resume: hasResume,
         latest_search: latestSearch,
       },
