@@ -45,16 +45,37 @@ COPY services/tailoring/ ./services/tailoring/
 
 # Install all workspace deps (including devDeps needed for prisma generate + build).
 # node-gyp compiles better-sqlite3 here using the build tools installed above.
-RUN npm ci --workspace=services/tailoring --workspace=@copilot/contracts --include-workspace-root
+RUN npm ci --workspace=services/tailoring --workspace=@copilot/contracts --workspace=@copilot/pdf --include-workspace-root
 
-# Compile contracts TypeScript schemas to dist/ so dist/src/index.js is guaranteed present
-RUN npx tsc -p packages/contracts/zod/tsconfig.json
+# Compile workspace packages (contracts + pdf)
+RUN npx tsc -p packages/contracts/zod/tsconfig.json && npx tsc -p packages/pdf/tsconfig.json
 
 # Generate Prisma client (client-only; never prisma migrate — EC-H8.12)
 RUN npx prisma generate --schema=services/tailoring/prisma/schema.prisma
 
-# Build the Next.js / Fastify app
-RUN npm run build --workspace=services/tailoring
+# Build the Next.js / Fastify app, then strip build-only caches/binaries/CLIs and
+# split runtime node_modules into small buckets so Docker Hub uploads stay fast.
+RUN npm run build --workspace=services/tailoring \
+ && rm -rf \
+      /repo/services/tailoring/.next/cache \
+      /repo/node_modules/@next/swc-* \
+      /repo/node_modules/prisma \
+      /repo/node_modules/@prisma/studio-core \
+      /repo/node_modules/@prisma/engines \
+      /repo/node_modules/@prisma/dev \
+      /repo/node_modules/@prisma/fetch-engine \
+      /repo/node_modules/effect \
+      /repo/node_modules/@electric-sql \
+      /repo/node_modules/typescript \
+      /repo/node_modules/@typescript-eslint \
+      /repo/node_modules/eslint* \
+      /repo/node_modules/@eslint* \
+      /repo/node_modules/@types \
+      /repo/node_modules/tailwindcss \
+ && mkdir -p /stage/nm_scoped /stage/nm_al /stage/nm_mz \
+ && sh -c 'mv /repo/node_modules/@* /repo/node_modules/.[!.]* /stage/nm_scoped/ 2>/dev/null || true' \
+ && sh -c 'mv /repo/node_modules/[a-lA-L]* /stage/nm_al/ 2>/dev/null || true' \
+ && sh -c 'mv /repo/node_modules/* /stage/nm_mz/ 2>/dev/null || true'
 
 # ── Stage 2: production runtime ────────────────────────────────────────────────
 # Start fresh from node:20-slim. The build tools (python3, make, g++) are NOT
@@ -64,15 +85,19 @@ FROM node:20-slim AS runtime
 
 WORKDIR /repo
 
-# Copy the full built workspace from the build stage.
-# The compiled better-sqlite3 .node binary is already inside node_modules;
-# no source compilation is needed at runtime.
-COPY --from=build /repo ./
-
-# Create non-root user and PDF output directory
+# Create non-root user and PDF output directory BEFORE COPY --chown so we never
+# duplicate the entire /repo tree in a second chown -R layer.
 RUN useradd -m -u 1001 app \
- && mkdir -p /var/lib/tailoring/files \
+ && mkdir -p /var/lib/tailoring/files /repo/node_modules \
  && chown -R app:app /var/lib/tailoring /repo
+
+# Copy the built workspace in small, fast layers owned by uid/gid 1001 (app)
+COPY --from=build --chown=1001:1001 /repo/package.json /repo/package-lock.json ./
+COPY --from=build --chown=1001:1001 /repo/packages ./packages
+COPY --from=build --chown=1001:1001 /stage/nm_scoped ./node_modules
+COPY --from=build --chown=1001:1001 /stage/nm_al ./node_modules
+COPY --from=build --chown=1001:1001 /stage/nm_mz ./node_modules
+COPY --from=build --chown=1001:1001 /repo/services ./services
 
 ENV PORT=8002
 ENV FILE_STORAGE_PATH=/var/lib/tailoring/files

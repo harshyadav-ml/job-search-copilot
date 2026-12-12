@@ -688,3 +688,116 @@ def test_discovery_in_memory_cache_bounded_eviction():
         discovery_api._SEARCH_OUTCOMES.clear()
         discovery_api._ACTIVE_SEARCHES.clear()
         discovery_api._SEARCH_CACHE_TIMESTAMPS.clear()
+
+
+def test_pipeline_reports_naukri_and_wellfound_errors_as_degraded_and_preserves_tags(tmp_path, monkeypatch):
+    """Verify run_search marks degraded scrapers honestly and preserves canonical job tags."""
+    monkeypatch.setenv("DATABASE_URL", str(tmp_path / "phase2_tags.db"))
+    with patch("services.discovery.src.pipeline.RemoteOKScraper") as mock_ro_cls, \
+         patch("services.discovery.src.pipeline.NaukriScraper") as mock_naukri_cls, \
+         patch("services.discovery.src.pipeline.WellfoundScraper") as mock_wf_cls:
+        mock_ro = MagicMock()
+        mock_ro.scrape_jobs.return_value = [
+            Job(
+                title="ML Intern",
+                company="ScaleAI",
+                location="Remote",
+                description="Build ML models with Python.",
+                url="https://remoteok.com/job/ml-1",
+                source="remoteok",
+                tags=["python", "ml"],
+                job_type="Internship",
+            )
+        ]
+        mock_ro_cls.return_value = mock_ro
+
+        mock_naukri = MagicMock()
+        mock_naukri.scrape_jobs.return_value = []
+        mock_naukri.last_error = "naukri_api_blocked"
+        mock_naukri_cls.return_value = mock_naukri
+
+        mock_wf = MagicMock()
+        mock_wf.scrape_jobs.return_value = []
+        mock_wf.last_error = "wellfound_bot_challenge"
+        mock_wf_cls.return_value = mock_wf
+
+        outcome = run_search(
+            query="find machine learning intern roles in bangalore",
+            sources=["remoteok", "naukri", "wellfound"],
+            limit=5,
+        )
+        assert outcome.source_status["remoteok"]["status"] == "ok"
+        assert outcome.source_status["naukri"]["status"] == "degraded"
+        assert outcome.source_status["naukri"]["error"] == "naukri_api_blocked"
+        assert outcome.source_status["wellfound"]["status"] == "degraded"
+        assert outcome.source_status["wellfound"]["error"] == "wellfound_bot_challenge"
+        assert len(outcome.jobs) == 1
+        assert "python" in outcome.jobs[0]["tags"]
+        assert "ml" in outcome.jobs[0]["tags"]
+
+
+def test_api_enrich_job_endpoint_returns_enriched_description():
+    """Verify POST /v1/jobs/{job_id}/enrich enriches Naukri snippets and skips invalid URLs."""
+    with patch("services.discovery.src.scrapers.NaukriScraper.fetch_job_detail") as mock_fetch:
+        mock_fetch.return_value = {
+            "description": (
+                "Responsibilities:\n"
+                "- Build SQL queries and automated Power BI dashboards for business teams.\n"
+                "- Partner with product and engineering on data exploration and predictive models.\n"
+                "Requirements:\n"
+                "- 1 to 3 years experience in Python, SQL, and visualization tools.\n\n"
+                "Key Skills: SQL, Python, Power BI"
+            ),
+            "skills": ["sql", "python", "power bi"],
+        }
+        res = client.post(
+            "/v1/jobs/job_be149e44a062cd6a/enrich",
+            headers=TEST_AUTH_HEADERS,
+            json={
+                "source": "naukri",
+                "url": "https://www.naukri.com/job-listings-data-analyst-thyrocare-bengaluru-100926013955",
+                "description": "1 to 3 years of work experience...",
+            },
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["enriched"] is True
+        assert "automated Power BI dashboards" in body["description"]
+        assert "power bi" in body["tags"]
+
+    bad_res = client.post(
+        "/v1/jobs/job_bad_url/enrich",
+        headers=TEST_AUTH_HEADERS,
+        json={"source": "naukri", "url": "", "description": "short"},
+    )
+    assert bad_res.status_code == 200
+    assert bad_res.json()["enriched"] is False
+
+
+def test_data_normalizer_nested_html_and_fallback_description():
+    """Verify clean_description preserves paragraph boundaries inside nested tags and builds factual fallbacks."""
+    from services.discovery.src.processors.data_normalizer import DataNormalizer
+
+    normalizer = DataNormalizer()
+    html_desc = "<div><p>Lead paragraph.</p><ul><li>Bullet A</li><li>Bullet B</li></ul></div>"
+    cleaned, removed = normalizer.clean_description(html_desc)
+    assert removed is True
+    assert "Lead paragraph." in cleaned
+    assert "- Bullet A" in cleaned
+    assert "- Bullet B" in cleaned
+    assert "Lead paragraph.Bullet" not in cleaned
+
+    normalized = normalizer.normalize_single_job(
+        {
+            "title": "ML Intern",
+            "company": "Acme AI",
+            "location": "Bengaluru",
+            "source": "naukri",
+            "description": "",
+            "url": "https://www.naukri.com/job-listings-ml-intern-1",
+        }
+    )
+    fallback = normalized["description"]
+    assert "Source: Naukri" in fallback
+    assert "Acme AI is hiring for ML Intern (Bengaluru)." in fallback
+    assert "AI/ML" not in fallback

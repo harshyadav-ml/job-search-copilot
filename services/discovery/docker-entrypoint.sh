@@ -17,4 +17,12 @@ if [ -f /etc/chrome_env ]; then
     done < /etc/chrome_env
 fi
 
+# Start Xvfb display server for headful undetected-chromedriver when DISPLAY is set
+if [ -n "$DISPLAY" ] && command -v Xvfb >/dev/null 2>&1; then
+    DISPLAY_NUM="${DISPLAY#:}"
+    if [ ! -e "/tmp/.X${DISPLAY_NUM}-lock" ]; then
+        Xvfb "$DISPLAY" -screen 0 1440x900x24 >/dev/null 2>&1 &
+    fi
+fi
+
 exec "$@"

@@ -194,6 +194,23 @@ def _persist_event_to_sqlite(
         with conn:
             conn.execute(
                 """
+                CREATE TABLE IF NOT EXISTS events (
+                    event_id TEXT PRIMARY KEY,
+                    ts TEXT NOT NULL,
+                    job_id TEXT,
+                    profile_id TEXT,
+                    service TEXT NOT NULL,
+                    type TEXT NOT NULL,
+                    ref TEXT,
+                    actor TEXT NOT NULL,
+                    payload TEXT NOT NULL,
+                    error TEXT,
+                    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                """
+            )
+            conn.execute(
+                """
                 INSERT OR IGNORE INTO events (event_id, ts, job_id, profile_id, service, type, ref, actor, payload, error)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,

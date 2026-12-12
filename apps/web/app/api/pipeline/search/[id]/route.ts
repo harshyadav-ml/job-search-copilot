@@ -7,7 +7,7 @@
 
 import { NextRequest } from "next/server";
 import { GatewayOrchestrator } from "@/lib/orchestrator";
-import { jsonError, jsonOk } from "@/lib/api-response";
+import { jsonOk, jsonServiceError } from "@/lib/api-response";
 
 const orchestrator = new GatewayOrchestrator();
 
@@ -25,6 +25,12 @@ export async function GET(
   } catch (err) {
     const message = (err as Error).message || "Failed to fetch search";
     console.error(`[api/pipeline/search/${params.id}] Error:`, message);
-    return jsonError("not_found", message, 404);
+    const notFound = /not found/i.test(message);
+    return jsonServiceError(
+      err,
+      notFound ? "not_found" : "search_poll_failed",
+      "Failed to fetch search",
+      notFound ? 404 : 500
+    );
   }
 }

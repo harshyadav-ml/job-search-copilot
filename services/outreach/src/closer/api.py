@@ -36,6 +36,7 @@ load_dotenv()
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, EmailStr
 
 from packages.contracts.pydantic.models import (
@@ -74,7 +75,7 @@ from src.closer.guards import (
     sleep_jitter,
     verify_sender_alignment,
 )
-from src.closer.delivery.gmail import create_gmail_draft, send_gmail_message
+from src.closer.delivery.gmail import create_gmail_draft, get_gmail_service, send_gmail_message
 from src.closer.delivery.smtp import create_draft as smtp_create_draft, send_email as smtp_send_email
 from src.closer.storage.db import (
     DuplicateSendError,
@@ -104,6 +105,25 @@ app = FastAPI(
     description="Ledger-grounded cold outreach composition and delivery engine",
     version="2.0.0",
 )
+
+
+@app.exception_handler(Exception)
+async def _unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    request_id = request.headers.get("X-Request-Id") or f"req_{secrets.token_hex(6)}"
+    logger.error("Unhandled outreach API error (%s %s): %s", request.method, request.url.path, exc, exc_info=True)
+    detail_msg = f"{type(exc).__name__}: {str(exc)}" if str(exc) else type(exc).__name__
+    return JSONResponse(
+        status_code=500,
+        content={
+            "schema_version": "1.0",
+            "request_id": request_id,
+            "error": {
+                "code": "internal_error",
+                "message": detail_msg[:280],
+                "retryable": False,
+            },
+        },
+    )
 
 _INSECURE_PLACEHOLDER_TOKENS = {
     "dev_service_token",
@@ -282,6 +302,14 @@ def compose_email(req: ComposeRequest, _token: str = Depends(verify_auth)) -> Dr
         validation=val.model_dump(mode="json"),
         guards=guards.model_dump(mode="json"),
         generation_count=1,
+        compose_context={
+            "jd_text": (req.job.description_excerpt or "")[:2000],
+            "max_words": max_words,
+            "include_portfolio_url": include_portfolio,
+            "personalization_note": req.personalization_note,
+            "sender_name": req.sender.name,
+            "sender_email": req.sender.email,
+        },
     )
 
     # 6. Emit audit event
@@ -392,17 +420,17 @@ async def dispatch_email(draft_id: str, req: DispatchRequest, _token: str = Depe
     # 7. DRY_RUN Execution
     # Safety Check: Server defaults to DRY_RUN=true unless ALLOW_LIVE_DISPATCH=true AND request explicitly sets dry_run=false.
     allow_live = os.getenv("ALLOW_LIVE_DISPATCH", "false").strip().lower() == "true"
-    if "dry_run" in req.model_fields_set and req.dry_run is False and allow_live:
-        is_dry_run = False
-    elif settings.DRY_RUN:
+    if not allow_live:
         is_dry_run = True
+    elif "dry_run" in req.model_fields_set:
+        is_dry_run = bool(req.dry_run)
     else:
-        is_dry_run = req.dry_run if "dry_run" in req.model_fields_set else settings.DRY_RUN
+        is_dry_run = bool(settings.DRY_RUN)
 
-    # 1. Idempotency Check (never let a prior dry_run attempt mask an explicit live dispatch)
+    # 1. Idempotency Check (never let a prior dry_run or failed attempt block an explicit live retry)
     if req.idempotency_key:
         existing = get_attempt_by_idempotency_key(req.idempotency_key)
-        if existing and not (existing.get("dry_run") and not is_dry_run):
+        if existing and not (existing.get("dry_run") and not is_dry_run) and existing.get("status") != "failed":
             return _make_dispatch_result(existing, job_id=job_id)
 
     # 2. User Approval Requirement
@@ -429,14 +457,18 @@ async def dispatch_email(draft_id: str, req: DispatchRequest, _token: str = Depe
         emit("email.skipped", job_id=job_id, ref=AuditEventRef(draft_id=draft_id), payload={"action": "skip"})
         return _make_dispatch_result(res_data, job_id=job_id)
 
-    # 4. Re-run Validation on final_body (Step 4.3)
+    # 4. Re-run Validation on final_body using persisted compose context (Step 4.3)
+    compose_ctx = draft.get("compose_context") or {}
     ledger = get_evidence_ledger_by_run_id(draft.get("run_id"))
     val = validate_email_content(
         body=req.final_body,
         subject=req.final_subject,
         evidence_ledger=ledger or draft.get("validation", {}),
-        jd_text="",
+        jd_text=compose_ctx.get("jd_text", ""),
+        max_words=int(compose_ctx.get("max_words") or 150),
+        include_portfolio_url=bool(compose_ctx.get("include_portfolio_url", False)),
         recipient_origin=draft.get("recipient_origin"),
+        personalization_note=compose_ctx.get("personalization_note"),
     )
     if not val.passed:
         emit(
@@ -507,8 +539,16 @@ async def dispatch_email(draft_id: str, req: DispatchRequest, _token: str = Depe
 
     # 6. Sender Alignment Verification (Step 4.5)
     provider_name = settings.SEND_METHOD.lower()
-    alignment = verify_sender_alignment(settings.SMTP_USER, provider=provider_name)
-    if not alignment.aligned:
+    sender_name = compose_ctx.get("sender_name") or settings.SENDER_NAME
+    sender_email = (settings.SMTP_USER if is_dry_run and settings.SMTP_USER else (compose_ctx.get("sender_email") or settings.SMTP_USER))
+    gmail_srv = None
+    if provider_name == "gmail_api" and not is_dry_run:
+        try:
+            gmail_srv = get_gmail_service(interactive=False)
+        except Exception:
+            gmail_srv = None
+    alignment = verify_sender_alignment(sender_email, provider=provider_name, gmail_service=gmail_srv)
+    if not alignment.aligned and (not is_dry_run or bool(settings.SMTP_USER)):
         attempt_id = f"att_{secrets.token_hex(8)}"
         err_dict = {
             "code": "auth_error",
@@ -543,7 +583,6 @@ async def dispatch_email(draft_id: str, req: DispatchRequest, _token: str = Depe
             idempotency_key=req.idempotency_key,
             timestamp=now_iso,
         )
-        record_session_send()
         if req.action == DispatchAction.send:
             emit("email.sent", job_id=job_id, ref=AuditEventRef(draft_id=draft_id), payload={"dry_run": True})
         else:
@@ -580,28 +619,80 @@ async def dispatch_email(draft_id: str, req: DispatchRequest, _token: str = Depe
 
     try:
         if provider_name == "gmail_api":
-            if req.action == DispatchAction.send:
-                send_res = send_gmail_message(to=recipient_email, subject=req.final_subject, body=req.final_body)
-            else:
-                send_res = create_gmail_draft(to=recipient_email, subject=req.final_subject, body=req.final_body)
-            # If Gmail API OAuth token is unavailable locally and SMTP credentials are configured, fall back to SMTP
+            try:
+                if req.action == DispatchAction.send:
+                    send_res = send_gmail_message(
+                        to=recipient_email,
+                        subject=req.final_subject,
+                        body=req.final_body,
+                        dry_run=is_dry_run,
+                        sender_name=sender_name,
+                        sender_email=sender_email,
+                    )
+                else:
+                    send_res = create_gmail_draft(
+                        to=recipient_email,
+                        subject=req.final_subject,
+                        body=req.final_body,
+                        dry_run=is_dry_run,
+                        sender_name=sender_name,
+                        sender_email=sender_email,
+                    )
+            except EnvironmentError as gmail_env_err:
+                send_res = {
+                    "status": "failed",
+                    "error_message": f"Gmail API token unavailable: {gmail_env_err}",
+                }
+
+            # If Gmail API OAuth token is unavailable and SMTP credentials are configured, fall back to SMTP
+            err_low = str(send_res.get("error_message", "")).lower()
             if (
                 send_res.get("status") in ("failed", "drafted_locally")
-                and "unavailable" in str(send_res.get("error_message", "")).lower()
+                and ("unavailable" in err_low or "not available" in err_low)
                 and settings.SMTP_USER
                 and settings.SMTP_PASSWORD
             ):
                 logger.info("Gmail OAuth token unavailable; falling back to configured SMTP delivery")
                 provider_name = "smtp"
                 if req.action == DispatchAction.send:
-                    send_res = smtp_send_email(to=recipient_email, subject=req.final_subject, body=req.final_body, dry_run=is_dry_run)
+                    send_res = smtp_send_email(
+                        to=recipient_email,
+                        subject=req.final_subject,
+                        body=req.final_body,
+                        dry_run=is_dry_run,
+                        sender_name=sender_name,
+                        sender_email=sender_email,
+                    )
                 else:
-                    send_res = smtp_create_draft(to=recipient_email, subject=req.final_subject, body=req.final_body, dry_run=is_dry_run)
+                    send_res = smtp_create_draft(
+                        to=recipient_email,
+                        subject=req.final_subject,
+                        body=req.final_body,
+                        dry_run=is_dry_run,
+                        force_smtp=True,
+                        sender_name=sender_name,
+                        sender_email=sender_email,
+                    )
         else:
             if req.action == DispatchAction.send:
-                send_res = smtp_send_email(to=recipient_email, subject=req.final_subject, body=req.final_body, dry_run=is_dry_run)
+                send_res = smtp_send_email(
+                    to=recipient_email,
+                    subject=req.final_subject,
+                    body=req.final_body,
+                    dry_run=is_dry_run,
+                    sender_name=sender_name,
+                    sender_email=sender_email,
+                )
             else:
-                send_res = smtp_create_draft(to=recipient_email, subject=req.final_subject, body=req.final_body, dry_run=is_dry_run)
+                send_res = smtp_create_draft(
+                    to=recipient_email,
+                    subject=req.final_subject,
+                    body=req.final_body,
+                    dry_run=is_dry_run,
+                    force_smtp=True,
+                    sender_name=sender_name,
+                    sender_email=sender_email,
+                )
 
         status_str = send_res.get("status", "failed")
         msg_id = send_res.get("message_id")
@@ -609,7 +700,8 @@ async def dispatch_email(draft_id: str, req: DispatchRequest, _token: str = Depe
         err_msg = send_res.get("error_message", "")
 
         if status_str in ["sent", "drafted"]:
-            record_session_send()
+            if status_str == "sent":
+                record_session_send()
             res_data = finalize_attempt(
                 attempt_id=attempt_id,
                 draft_id=draft_id,
@@ -721,6 +813,8 @@ def get_service_status(_token: str = Depends(verify_auth)) -> Dict[str, Any]:
         "send_method": settings.SEND_METHOD,
         "session_sends_remaining": session_rem,
         "daily_sends_remaining": daily_rem,
+        "max_session_sends": settings.MAX_SENDS_PER_SESSION,
+        "max_daily_sends": settings.MAX_SENDS_PER_DAY,
         "llm_enabled": settings.LLM_ENABLED,
     }
 

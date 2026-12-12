@@ -63,7 +63,7 @@ services:
       - PORT=8002
       - FILE_STORAGE_PATH=/var/lib/tailoring/files
       - GROQ_API_KEY=${GROQ_API_KEY:-}
-      - GROQ_MODEL=${GROQ_MODEL:-llama-3.3-70b-versatile}
+      - GROQ_MODEL=${GROQ_MODEL:-openai/gpt-oss-120b}
       - LLM_TIMEOUT=${LLM_TIMEOUT:-30}
       - CORS_ALLOWED_ORIGINS=${CORS_ALLOWED_ORIGINS:-http://localhost:3000}
     volumes:
@@ -84,7 +84,7 @@ services:
       - SERVICE_TOKEN=${SERVICE_TOKEN:?Set SERVICE_TOKEN in .env}
       - APPROVAL_TOKEN_SECRET=${APPROVAL_TOKEN_SECRET:-}
       - GROQ_API_KEY=${GROQ_API_KEY:-}
-      - GROQ_MODEL=${GROQ_MODEL:-llama-3.3-70b-versatile}
+      - GROQ_MODEL=${GROQ_MODEL:-openai/gpt-oss-120b}
       - SEND_METHOD=${SEND_METHOD:-gmail_api}
       - SENDER_NAME=${SENDER_NAME:-Alex Chen}
       - DRY_RUN=${DRY_RUN:-true}

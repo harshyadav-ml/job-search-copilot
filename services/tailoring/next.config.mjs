@@ -1,6 +1,6 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
-  transpilePackages: ['@copilot/contracts'],
+  transpilePackages: ['@copilot/contracts', '@copilot/pdf'],
   // Disable Next.js telemetry and any network calls during build
   // (font optimization makes outbound requests that fail in Docker)
   optimizeFonts: false,
@@ -8,7 +8,7 @@ const nextConfig = {
     ignoreDuringBuilds: false,
   },
   experimental: {
-    serverComponentsExternalPackages: ['@prisma/client', '@prisma/adapter-better-sqlite3', 'better-sqlite3'],
+    serverComponentsExternalPackages: ['@prisma/client', '@prisma/adapter-better-sqlite3', 'better-sqlite3', '@react-pdf/renderer'],
   },
   async headers() {
     return [

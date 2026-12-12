@@ -9,6 +9,7 @@ import ErrorBanner from "@/components/ErrorBanner";
 import { ArrowRight, ArrowLeft, Pencil, AlertTriangle, ShieldCheck } from "lucide-react";
 import Link from "next/link";
 import { cn } from "@/lib/utils";
+import { findUnverifiedSummaryClaims } from "@copilot/pdf/checks";
 
 export default function TailorPage() {
   const { state, dispatch } = useAppContext();
@@ -98,6 +99,23 @@ export default function TailorPage() {
 
   // Partial pipeline warnings
   const isPartial = state.status === "partial";
+
+  // Check if Professional Summary claims skills absent from Skills or bullets (Spec C #7)
+  const rp = tailoringRun.resumeProfile;
+  const effectiveBulletTexts = [
+    ...allBullets.map((b) => (b.confirmed === false ? b.original : b.tailored)),
+    ...(rp?.projects || []).flatMap((p) => p.bullets || []),
+  ];
+  const unverifiedSummaryWarnings = findUnverifiedSummaryClaims({
+    summary: tailoredResume.tailoredSummary,
+    skills: [
+      ...(tailoredResume.tailoredSkills || []),
+      ...(rp?.skills || []),
+      ...(rp?.skillCategories || []).flatMap((c) => c.skills),
+    ],
+    bullets: effectiveBulletTexts,
+    technologies: (rp?.projects || []).flatMap((p) => p.technologies || []),
+  });
 
   return (
     <main className="min-h-screen max-w-6xl mx-auto px-6 py-10 page-enter">
@@ -220,6 +238,26 @@ export default function TailorPage() {
         <p className="text-sm text-foreground/80 leading-relaxed">
           {tailoredResume.tailoredSummary}
         </p>
+        {unverifiedSummaryWarnings.length > 0 && (
+          <div
+            role="alert"
+            className="mt-3 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-900 dark:text-amber-300"
+          >
+            <div className="flex items-start gap-2 font-semibold">
+              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+              <div>
+                <p>
+                  Summary Verification Warning: Professional Summary lists{" "}
+                  {unverifiedSummaryWarnings.map((w) => `"${w.term}"`).join(", ")}{" "}
+                  which does not appear in your Skills or bullet points.
+                </p>
+                <p className="mt-1 font-normal opacity-90">
+                  Not altered automatically — verify these claims or add supporting project/skill evidence before submitting.
+                </p>
+              </div>
+            </div>
+          </div>
+        )}
       </section>
 
       {/* Bullet diff */}

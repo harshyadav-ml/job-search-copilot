@@ -33,9 +33,10 @@ class RemoteOKScraper(BaseScraper):
         self.api_url = settings.REMOTEOK_API_URL
         self.session = requests.Session()
         self.session.headers.update({
-            'User-Agent': 'Job-Agent/1.0 (https://github.com/yourusername/job-agent)',
+            'User-Agent': 'TheCloser-Discovery/1.0 (+https://remoteok.com)',
             'Accept': 'application/json',
         })
+        self.last_error: Optional[str] = None
         
         # Rate limiting settings
         self.request_delay = settings.REQUEST_DELAY
@@ -57,6 +58,7 @@ class RemoteOKScraper(BaseScraper):
             List of Job objects
         """
         self.logger.info(f"Starting RemoteOK scraping for keywords: {keywords}, locations: {locations}")
+        self.last_error = None
         
         try:
             # Fetch jobs from API with rate limiting
@@ -81,12 +83,19 @@ class RemoteOKScraper(BaseScraper):
             
             # Convert to Job objects
             jobs = [self._convert_to_job(job_data) for job_data in filtered_jobs]
-            
+            if self._wants_internship(keywords):
+                jobs.sort(
+                    key=lambda j: (
+                        0 if "intern" in j.job_type.lower() or "intern" in j.title.lower() or "junior" in j.title.lower() else (2 if "senior" in j.title.lower() or "staff" in j.title.lower() or "principal" in j.title.lower() else 1)
+                    )
+                )
+
             self.logger.info(f"Found {len(jobs)} jobs from RemoteOK after filtering")
             return jobs
             
         except Exception as e:
             self.logger.error(f"Error during RemoteOK scraping: {e}")
+            self.last_error = f"remoteok_error: {str(e)[:120]}"
             return []
 
     def scrape(self, role: str, location: Optional[str] = None) -> List[Job]:
@@ -110,15 +119,23 @@ class RemoteOKScraper(BaseScraper):
         'find', 'search', 'looking', 'for', 'in', 'at', 'the', 'and', 'or', 'roles',
         'role', 'jobs', 'job', 'openings', 'intern', 'internship', 'internships',
         'fresher', 'junior', 'senior', 'lead', 'staff', 'principal', 'remote',
-        'developer', 'engineer', 'engineering', 'manager', 'analyst', 'architect',
+        'developer', 'engineer', 'engineering', 'manager', 'architect',
     })
 
     _TAG_SYNONYMS = {
+        'software': ['backend', 'full-stack', 'programming', 'dev'],
+        'swe': ['backend', 'full-stack', 'programming', 'dev'],
+        'sde': ['backend', 'full-stack', 'programming', 'dev'],
         'machine': ['ai', 'python', 'data'],
         'learning': ['ai', 'data'],
         'ml': ['ai', 'python', 'data'],
         'ai': ['ai', 'python'],
         'llm': ['ai', 'python'],
+        'data': ['data', 'analyst', 'analytics', 'sql'],
+        'analyst': ['analyst', 'analytics', 'data'],
+        'analytics': ['analytics', 'analyst', 'data'],
+        'bi': ['analytics', 'data', 'analyst'],
+        'sql': ['sql', 'data', 'analytics'],
         'cybersecurity': ['security', 'infosec'],
         'devops': ['devops', 'cloud', 'sysadmin'],
         'sre': ['devops', 'cloud'],
@@ -130,7 +147,6 @@ class RemoteOKScraper(BaseScraper):
         'ui': ['design', 'ux'],
         'design': ['design'],
         'qa': ['testing', 'qa'],
-        'analytics': ['data', 'analyst'],
     }
 
     def _fetch_tag_fallback_jobs(self, keywords: List[str]) -> List[Dict[str, Any]]:
@@ -164,14 +180,14 @@ class RemoteOKScraper(BaseScraper):
             tag_candidates.extend(t for t in raw_tokens if len(t) > 2)
 
         collected: List[Dict[str, Any]] = []
-        for tag in tag_candidates[:3]:
+        for tag in tag_candidates[:4]:
             try:
                 self._rate_limit()
                 resp = self.session.get(f"{self.api_url}?tag={urllib.parse.quote(tag)}", timeout=settings.TIMEOUT)
                 if resp.status_code != 200:
                     continue
                 payload = resp.json()
-                items = payload[1:] if isinstance(payload, list) and len(payload) > 1 and "legal" in str(payload[0]) else payload
+                items = payload[1:] if isinstance(payload, list) and len(payload) > 1 and ("legal" in str(payload[0]) or not payload[0].get("position")) else payload
                 if isinstance(items, list):
                     collected.extend(item for item in items if isinstance(item, dict) and item.get("position"))
             except Exception as exc:
@@ -204,9 +220,11 @@ class RemoteOKScraper(BaseScraper):
             response.raise_for_status()
             
             data = response.json()
+            if not isinstance(data, list):
+                raise ValueError(f"Unexpected non-list JSON payload from RemoteOK API: {type(data).__name__}")
             
-            # First element is metadata, skip it
-            if len(data) > 1 and 'legal' in data[0]:
+            # First element is metadata/legal disclaimer, skip it
+            if len(data) >= 1 and isinstance(data[0], dict) and ('legal' in data[0] or not data[0].get('position')):
                 jobs_data = data[1:]
             else:
                 jobs_data = data
@@ -280,6 +298,16 @@ class RemoteOKScraper(BaseScraper):
             return bool(re.search(rf'\b{re.escape(token)}\b', text))
         return token in text
 
+    _NON_ENGINEERING_NOISE_ROLES = frozenset({
+        'marketer', 'marketing', 'sales', 'recruiter', 'recruiting', 'copywriter', 'content', 'growth',
+        'affiliate', 'partnerships', 'interpreter', 'translator', 'support', 'editor', 'video', 'ppc', 'brand',
+    })
+
+    @staticmethod
+    def _wants_internship(keywords: List[str]) -> bool:
+        joined = " ".join(keywords or []).lower()
+        return bool(re.search(r"\b(intern|internship|internships|fresher|junior|trainee)\b", joined))
+
     def _matches_keywords(self, job: Dict[str, Any], keywords: List[str]) -> bool:
         """
         Check if a job matches any of the specified keywords.
@@ -328,6 +356,9 @@ class RemoteOKScraper(BaseScraper):
 
             # Tight domain synonyms (checked against job position/tags, avoiding overly broad words)
             general_aliases = {
+                'software': ['software engineer', 'software developer', 'backend', 'full stack', 'full-stack', 'frontend', 'front-end', 'systems engineer', 'platform engineer'],
+                'swe': ['software engineer', 'software developer', 'backend', 'full stack', 'full-stack'],
+                'sde': ['software engineer', 'software developer', 'backend', 'full stack', 'full-stack'],
                 'machine': ['ml', 'ai', 'llm'],
                 'learning': ['ml', 'ai', 'llm'],
                 'ml': ['machine learning', 'ai', 'llm'],
@@ -344,7 +375,9 @@ class RemoteOKScraper(BaseScraper):
                 'qa': ['qa', 'sdet', 'quality assurance'],
                 'ux': ['ux', 'ui/ux', 'product designer'],
                 'ui': ['ui', 'ui/ux', 'frontend'],
-                'analytics': ['analytics', 'analyst', 'data'],
+                'analytics': ['analytics', 'analyst', 'data', 'bi'],
+                'data': ['analytics', 'data analysis', 'data analytics', 'bi', 'business intelligence', 'sql'],
+                'analyst': ['analytics', 'data analyst'],
             }
             alias_terms: List[str] = []
             for w in specific_words:
@@ -376,6 +409,14 @@ class RemoteOKScraper(BaseScraper):
             if any(self._token_in_text(w, filtered_title_and_tags) for w in specific_words):
                 return True
             if alias_terms and any(self._token_in_text(alias, filtered_title_and_tags) for alias in alias_terms):
+                # Prevent generic "AI" alias from pulling non-technical roles (e.g. "AI Marketer")
+                # when the user searched for an engineering/ML role
+                if not any(noise in kw for noise in self._NON_ENGINEERING_NOISE_ROLES):
+                    pos_words = set(re.findall(r"[a-z0-9]+", position))
+                    if pos_words & self._NON_ENGINEERING_NOISE_ROLES and not any(
+                        self._token_in_text(w, position) for w in specific_words
+                    ):
+                        continue
                 return True
 
         return False
@@ -473,9 +514,15 @@ class RemoteOKScraper(BaseScraper):
             'india', 'bengaluru', 'bangalore', 'hyderabad', 'pune',
             'gurgaon', 'noida', 'delhi', 'mumbai', 'chennai',
         )
-        # Accept Asia / APAC listings when searching an Indian city
+        # Accept Asia / APAC / regional Asian hubs when searching an Indian city
+        # (unless restricted by an explicit "<country> only" exclusion checked above).
+        apac_regions = (
+            'asia', 'apac', 'southeast asia', 'south asia',
+            'singapore', 'malaysia', 'philippines', 'indonesia',
+            'vietnam', 'thailand', 'japan', 'dubai', 'uae',
+        )
         if any(any(iloc in req for iloc in india_locations) for req in requested_locations):
-            if any(region in job_location for region in ('asia', 'apac')):
+            if any(region in job_location for region in apac_regions):
                 return True
 
         # Also accept listings explicitly mentioning an Indian city (local hybrid posts)
@@ -566,6 +613,26 @@ class RemoteOKScraper(BaseScraper):
             return ""
         
         soup = BeautifulSoup(html_content, 'html.parser')
+        if not truncate:
+            for li in soup.find_all('li'):
+                li_text = re.sub(r'[ \t]+', ' ', li.get_text(' ', strip=True)).strip()
+                li.replace_with(f"\n- {li_text}\n" if li_text else "\n")
+            for block in soup.find_all(['br', 'p', 'div', 'h1', 'h2', 'h3', 'h4', 'tr']):
+                if block.name == 'br':
+                    block.replace_with("\n")
+                else:
+                    block.insert_before("\n")
+                    block.insert_after("\n")
+            raw_text = soup.get_text()
+            lines = [re.sub(r'[ \t]+', ' ', ln).strip() for ln in raw_text.splitlines()]
+            cleaned_lines: List[str] = []
+            for ln in lines:
+                if ln:
+                    cleaned_lines.append(ln)
+                elif cleaned_lines and cleaned_lines[-1] != "":
+                    cleaned_lines.append("")
+            return "\n".join(cleaned_lines).strip()
+
         text = soup.get_text(separator=' ', strip=True)
         
         # Remove excessive whitespace

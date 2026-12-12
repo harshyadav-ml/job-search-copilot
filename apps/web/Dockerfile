@@ -31,10 +31,10 @@ COPY db/ ./db/
 COPY apps/web/ ./apps/web/
 
 # Install workspace deps (node-gyp compiles better-sqlite3 here)
-RUN npm ci --workspace=apps/web --workspace=@copilot/contracts --include-workspace-root
+RUN npm ci --workspace=apps/web --workspace=@copilot/contracts --workspace=@copilot/pdf --include-workspace-root
 
-# Compile contracts TypeScript schemas to dist/
-RUN npx tsc -p packages/contracts/zod/tsconfig.json
+# Compile workspace packages (contracts + pdf)
+RUN npx tsc -p packages/contracts/zod/tsconfig.json && npx tsc -p packages/pdf/tsconfig.json
 
 # Build Next.js
 RUN npm run build --workspace=apps/web

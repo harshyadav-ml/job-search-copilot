@@ -17,7 +17,7 @@ export const ListingContactSchema = z.object({
 
 export const JobSchema = z.object({
   job_id: z.string().regex(JOB_ID_REGEX),
-  search_id: z.string().optional(),
+  search_id: z.string().nullable().optional(),
   title: z.string(),
   company: z.string(),
   location: z.string(),
@@ -76,6 +76,8 @@ export const SearchResultSchema = z.object({
   jobs: z.array(JobSchema),
   attribution: z.array(AttributionSchema).default([]),
   export_csv: z.string().nullable().optional(),
+  progress_text: z.string().nullable().optional(),
+  error: z.string().nullable().optional(),
 });
 
 export type JobType = z.infer<typeof JobTypeSchema>;

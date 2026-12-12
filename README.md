@@ -104,7 +104,7 @@ flowchart LR
     D & T & O --> DB[("PostgreSQL\n(SQLite for unit tests)")]
 ```
 
-- **Async by design:** long work returns `202 Accepted` with a `task_id`; the Gateway polls or streams progress via SSE. Tasks live in a Postgres `tasks` table (`FOR UPDATE SKIP LOCKED`), so **no Redis is needed**.
+- **Async by design:** long work returns `202 Accepted` with a `task_id` or `search_id`; the Gateway polls or streams progress via SSE without needing Redis.
 - **One audit trail:** an append-only `events` table (no `UPDATE`/`DELETE` for the app role), exportable as CSV.
 - **Database-level safeguards:** drafts must reference an evidence ledger; a unique index prevents a second `sent` row per draft.
 
@@ -200,39 +200,35 @@ job-search-copilot/
 │   └── contracts/            # zod/ → jsonschema/ → pydantic/ (single source of truth)
 ├── db/migrations/            # one migration directory for all services
 ├── docs/                     # design documents (see below)
-├── scripts/                  # check-contracts.sh, CLI runner, smoke tests
+├── scripts/                  # check-contracts.sh, CLI runner, start-dev.sh
 ├── docker-compose.yml
 └── .env.example
 ```
 
-> Adjust this tree to match what is actually in your repository.
-
 ## Getting started
 
-> Commands below follow the plan in [`docs/deployment-plan.md`](docs/deployment-plan.md). Verify names against your repo before relying on them.
-
-**Prerequisites:** Docker + Docker Compose, Node 20, Python 3.11, a [Groq API key](https://console.groq.com/), and (for Wellfound) a Firecrawl key.
+**Prerequisites:** Docker + Docker Compose (or Node 20 + Python 3.11 for local dev), a [Groq API key](https://console.groq.com/), and (for Wellfound) a Firecrawl key.
 
 ```bash
 # 1. Clone
 git clone https://github.com/<your-username>/<your-repo>.git
 cd <your-repo>
 
-# 2. Create env files from the templates (repeat for each service and apps/web)
+# 2. Create env files from the templates
+cp .env.example .env
 cp services/discovery/.env.example services/discovery/.env
 cp services/tailoring/.env.example services/tailoring/.env
 cp services/outreach/.env.example  services/outreach/.env
 cp apps/web/.env.example           apps/web/.env.local
 
-# 3. Start the database and apply migrations
-docker compose up -d postgres
-docker compose run --rm migrate
+# 3a. Local multi-service dev (SQLite by default)
+npm run dev
 
-# 4. Start everything (dry run)
-docker compose up -d discovery discovery-worker tailoring tailoring-worker outreach outreach-worker web
+# 3b. Or start the full containerized stack (PostgreSQL + auto-applied migrations)
+docker compose up -d --build
 
-# 5. Check health
-curl localhost:3000/api/health
+# 4. Check health
+curl http://localhost:3000/api/health
 ```
 
 Then open `http://localhost:3000`, create your candidate profile, and run a search such as *"machine learning intern roles in Bangalore"*.
@@ -252,7 +248,7 @@ Secrets live only in the environment of the service that needs them. Never commi
 | `LLM_TIMEOUT` | tailoring, outreach | `30` | Seconds |
 | `FIRECRAWL_API_KEY` | discovery | none | Wellfound scraping |
 | `SCRAPE_DELAY_SECONDS` | discovery | `2.5` | Politeness delay |
-| `SEND_METHOD` | outreach | `gmail_api` | `gmail_api` or `smtp` (no automatic fallback) |
+| `SEND_METHOD` | outreach | `gmail_api` | `gmail_api` or `smtp` (falls back to `smtp` if local OAuth token is unavailable and SMTP credentials are set) |
 | `SENDER_NAME` | outreach | required | From display name |
 | `SMTP_USER` | outreach | required | Must equal the OAuth account |
 | `DRY_RUN` | outreach | `true` | Safety flag, env-only |
@@ -293,7 +289,7 @@ Details, Dockerfile sketches, CI/CD, rollback and the go-live checklist: [`docs/
 - **Source compliance:** respect robots.txt, rate limits and terms. RemoteOK requires attribution and a link-back, which the UI must render.
 - **Privacy:** raw resume and JD text are never written to logs or events.
 
-**First real send (controlled):** set `DRY_RUN=false` on Outreach only, send a **draft then a send to your own second address**, inspect headers (`Reply-To`, `List-Unsubscribe`, `From`), confirm SPF/DKIM/DMARC pass and inbox placement, then return to dry run. Emergency stop: `MAX_SENDS_PER_DAY=0` and restart Outreach.
+**First real send (controlled):** set `DRY_RUN=false` and `ALLOW_LIVE_DISPATCH=true` on Outreach (and `ALLOW_LIVE_DISPATCH=true` on Web), send a **draft then a send to your own second address**, inspect headers (`Reply-To`, `List-Unsubscribe`, `From`), confirm SPF/DKIM/DMARC pass and inbox placement, then return to dry run. Emergency stop: `MAX_SENDS_PER_DAY=0` and restart Outreach.
 
 ### Non-goals
 
@@ -303,7 +299,7 @@ Automatic mass applications or bulk emailing, scraping personal contact data or 
 
 | Level | Scope |
 |---|---|
-| Unit | Dedupe, ID minting, ledger builder, validators, guards, transition table (`pytest`, `vitest`) |
+| Unit | Dedupe, ID minting, ledger builder, validators, guards, transition table (`pytest`, `tsx --test`) |
 | Contract | Every payload validates in both directions; `scripts/check-contracts.sh` fails CI on drift |
 | Service integration | Each service against Postgres with fake Groq, Gmail and scrapers |
 | End-to-end (dry run) | Scripted query → drafted, via Playwright and an API script |

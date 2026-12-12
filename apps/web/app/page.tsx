@@ -18,7 +18,8 @@ export default function LandingPage() {
     startSearch,
     resetSearchFeedback,
   } = usePipeline();
-  const [query, setQuery] = useState("find machine learning intern roles in bangalore");
+  const [query, setQuery] = useState("");
+  const [queryHint, setQueryHint] = useState<string | null>(null);
   const [sources, setSources] = useState<Record<string, boolean>>({
     remoteok: true,
     wellfound: true,
@@ -27,15 +28,32 @@ export default function LandingPage() {
 
   const toggleSource = (src: string) => {
     resetSearchFeedback();
-    setSources((prev) => ({ ...prev, [src]: !prev[src] }));
+    setQueryHint(null);
+    setSources((prev) => {
+      const nextValue = !prev[src];
+      const next = { ...prev, [src]: nextValue };
+      const remaining = Object.values(next).filter(Boolean).length;
+      if (remaining === 0) {
+        setQueryHint("Keep at least one job feed selected.");
+        return prev;
+      }
+      return next;
+    });
   };
 
   const handleSearch = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!query.trim() || isSearching) return;
+    if (isSearching) return;
+    const trimmed = query.trim();
+    if (!trimmed) {
+      setQueryHint("Enter a role, skill, or location (or pick an example below).");
+      document.getElementById("search-query-input")?.focus();
+      return;
+    }
+    setQueryHint(null);
     const activeSources = Object.keys(sources).filter((k) => sources[k]);
     // Delegates to PipelineContext — polling continues even if user navigates away
-    await startSearch(query, activeSources, 20);
+    await startSearch(trimmed, activeSources, 20);
   };
 
   const liveFoundCount = lastSearchFoundCount > 0 ? lastSearchFoundCount : activeSearchJobIds.length;
@@ -122,6 +140,7 @@ export default function LandingPage() {
                 value={query}
                 onChange={(e) => {
                   resetSearchFeedback();
+                  if (queryHint) setQueryHint(null);
                   setQuery(e.target.value);
                 }}
                 disabled={isSearching}
@@ -155,26 +174,36 @@ export default function LandingPage() {
             {/* Sources Pills — transform live in place during/after search without extra bars below */}
             <div className="flex flex-wrap items-center justify-center gap-2 pt-1.5">
               <span className="text-xs font-sans text-gray-500 font-medium mr-0.5">
-                {isSearching ? "Scanning:" : searchPhase === "completed" ? "Searched:" : "Sources:"}
+                {isSearching
+                  ? "Scanning:"
+                  : searchPhase === "completed" || searchPhase === "failed"
+                  ? "Searched:"
+                  : "Sources:"}
               </span>
               {(["remoteok", "wellfound", "naukri"] as const).map((src) => {
                 const active = sources[src];
-                const showLiveCounts = isSearching || searchPhase === "completed";
+                const showLiveCounts = isSearching || searchPhase === "completed" || searchPhase === "failed";
                 const live = showLiveCounts ? sourceStatus[src] : undefined;
                 const liveOk = live?.status === "ok";
-                const livePending = isSearching && active && !liveOk && live?.status !== "failed" && live?.status !== "degraded";
+                const liveUnavailable =
+                  live?.status === "failed" ||
+                  (live?.status === "degraded" && (Boolean(live?.error) || !isSearching));
+                const livePending = isSearching && active && !liveOk && !liveUnavailable;
 
                 return (
                   <button
                     key={src}
                     type="button"
                     disabled={isSearching}
+                    title={live?.error || undefined}
                     onClick={() => toggleSource(src)}
                     className={`inline-flex h-7 items-center gap-1.5 px-3 rounded-full text-xs font-sans font-medium border transition-all ${
                       isSearching ? "cursor-default" : "cursor-pointer"
                     } ${
                       liveOk
                         ? "border-emerald-300 bg-emerald-50 text-emerald-800 shadow-2xs"
+                        : liveUnavailable
+                        ? "border-amber-200 bg-amber-50/70 text-amber-900"
                         : livePending
                         ? "border-emerald-200 bg-white text-gray-900 shadow-2xs"
                         : active
@@ -189,10 +218,10 @@ export default function LandingPage() {
                     {showLiveCounts && active && live ? (
                       <span
                         className={`text-[11px] font-sans font-semibold ${
-                          liveOk ? "text-emerald-700" : "text-gray-500"
+                          liveOk ? "text-emerald-700" : liveUnavailable ? "text-amber-700" : "text-gray-500"
                         }`}
                       >
-                        {liveOk ? `· ${live.count}` : live.status === "failed" || live.status === "degraded" ? "· 0" : ""}
+                        {liveOk ? `· ${live.count}` : liveUnavailable ? "· unavailable" : ""}
                       </span>
                     ) : (
                       <span>{active ? "☀️" : "⚪"}</span>
@@ -201,31 +230,62 @@ export default function LandingPage() {
                 );
               })}
             </div>
+
+            {queryHint && (
+              <p className="text-xs font-sans text-amber-700 font-medium" role="status">
+                {queryHint}
+              </p>
+            )}
+
+            {!isSearching && (
+              <div className="flex flex-wrap items-center justify-center gap-1.5 pt-0.5 text-[11px] text-gray-500">
+                <span>Try:</span>
+                {[
+                  "find machine learning intern roles in bangalore",
+                  "founding engineer python remote",
+                  "backend engineer fastapi startup",
+                ].map((sample) => (
+                  <button
+                    key={sample}
+                    type="button"
+                    onClick={() => {
+                      resetSearchFeedback();
+                      setQueryHint(null);
+                      setQuery(sample);
+                      document.getElementById("search-query-input")?.focus();
+                    }}
+                    className="rounded-full border border-gray-200 bg-gray-50/80 px-2.5 py-0.5 text-gray-600 hover:border-gray-300 hover:bg-white hover:text-gray-900 transition-colors cursor-pointer"
+                  >
+                    {sample}
+                  </button>
+                ))}
+              </div>
+            )}
           </form>
         </div>
       </section>
 
-      {/* ── 2. Project Comment Showcase Bubble ──────────────────── */}
+      {/* ── 2. Truthful Workflow Showcase Card ────────────────────────── */}
       <section className="py-20 md:py-32 max-w-screen-xl mx-auto px-4 sm:px-6 flex flex-col items-center">
         <div className="w-full max-w-3xl bg-white border border-gray-100 shadow-[0_8px_30px_rgb(0,0,0,0.04)] rounded-3xl p-6 sm:p-10 flex flex-col gap-4">
           <div className="flex items-center justify-between border-b border-gray-100 pb-4">
             <div className="flex items-center gap-3">
               <div className="h-10 w-10 rounded-2xl bg-gradient-to-br from-orange-50 via-rose-50 to-amber-50 border border-orange-100 text-xl flex items-center justify-center shrink-0 shadow-2xs">
-                🧑‍💻
+                🛡️
               </div>
               <div className="text-left">
-                <div className="font-semibold text-sm text-gray-900">Andrew</div>
-                <div className="text-xs font-sans text-gray-600">ML &amp; Software Candidate • Using The Closer</div>
+                <div className="font-semibold text-sm text-gray-900">Evidence-Grounded Pipeline</div>
+                <div className="text-xs font-sans text-gray-600">Discovery • Resume Tailoring • Human-Gated Outreach</div>
               </div>
             </div>
             <div className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 border border-emerald-200/80 px-3 py-1 text-[11px] font-sans font-medium text-emerald-700">
               <span>🎯</span>
-              <span>92% Role Fit</span>
+              <span>Truthfulness Enforced</span>
             </div>
           </div>
 
           <div className="text-left font-sans text-gray-700 text-sm sm:text-base leading-relaxed py-2">
-            &ldquo;The Closer completely changed how I apply to startups. Instead of guessing or rewriting my resume with fake buzzwords, it scores every role against my real projects, tailors my bullet points honestly, and lets me review every founder email before anything is sent.&rdquo;
+            Instead of blasting generic templates or fabricating buzzwords onto your CV, The Closer scores live startup roles against your actual resume, rewrites bullets inside a strict Evidence Ledger, and requires your explicit review and click approval before any email or draft leaves your account.
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 pt-4 border-t border-gray-100 text-xs font-sans text-gray-600">
@@ -235,7 +295,7 @@ export default function LandingPage() {
             </span>
             <span className="inline-flex items-center gap-1 text-gray-500">
               <span>📬</span>
-              <span>Sent via Gmail review gate</span>
+              <span>Dry-run &amp; human click gate</span>
             </span>
           </div>
         </div>
@@ -243,48 +303,48 @@ export default function LandingPage() {
         {/* Small Companion Bubble */}
         <div className="mt-6 self-center md:self-end bg-white border border-gray-100 shadow-[0_8px_30px_rgb(0,0,0,0.04)] rounded-full px-6 py-3 text-xs font-sans text-gray-600 flex items-center gap-2">
           <span>👻</span>
-          <span>No more application black holes — built for <strong className="text-gray-900">high-fit startup replies</strong></span>
+          <span>No spray-and-pray — built for <strong className="text-gray-900">high-fit, honest startup outreach</strong></span>
         </div>
       </section>
 
-      {/* ── 3. The 3-Column Editorial Stats Grid ────────────────────── */}
+      {/* ── 3. The 3-Column Editorial Guarantees Grid ─────────────────── */}
       <section className="py-20 md:py-32 w-full max-w-screen-xl mx-auto px-4 sm:px-6">
         <div className="w-full border-y border-gray-200 py-12 md:py-16">
           <div className="grid grid-cols-1 md:grid-cols-3 text-center">
             {/* Outer Left: No side borders */}
             <div className="py-6 md:py-0 px-6 flex flex-col items-center">
               <div className="font-serif tracking-tight text-gray-900 text-5xl sm:text-6xl md:text-7xl font-normal mb-2">
-                94%
+                3 Feeds
               </div>
               <div className="font-sans text-gray-600 text-sm sm:text-base font-normal max-w-[240px]">
-                Founder open rate with verified sender alignment
+                Live startup discovery across RemoteOK, Wellfound, and Naukri
               </div>
             </div>
 
             {/* Middle: Strictly left and right borders */}
             <div className="py-6 md:py-0 px-6 border-y md:border-y-0 md:border-x border-gray-200 flex flex-col items-center">
               <div className="font-serif tracking-tight text-gray-900 text-5xl sm:text-6xl md:text-7xl font-normal mb-2">
-                1.9 days
+                0 Claims
               </div>
               <div className="font-sans text-gray-600 text-sm sm:text-base font-normal max-w-[240px]">
-                Average time from pipeline search to interview
+                Unverified skills blocked by the Evidence Ledger &amp; validator
               </div>
             </div>
 
             {/* Outer Right: No side borders */}
             <div className="py-6 md:py-0 px-6 flex flex-col items-center">
               <div className="font-serif tracking-tight text-gray-900 text-5xl sm:text-6xl md:text-7xl font-normal mb-2">
-                0%
+                100%
               </div>
               <div className="font-sans text-gray-600 text-sm sm:text-base font-normal max-w-[240px]">
-                Ghosting rate with deliverability guards
+                Human-gated dispatch with dry-run, deduplication &amp; opt-out guards
               </div>
             </div>
           </div>
         </div>
       </section>
 
-      {/* ── 4. Humanized Emails Showcase (Backdoor Reference Section) ─ */}
+      {/* ── 4. Humanized Emails Showcase ─────────────────────────────── */}
       <HumanizedEmailsSection />
 
       {/* ── 5. Three-Step Editorial Narrative ───────────────────────── */}
@@ -316,7 +376,7 @@ export default function LandingPage() {
                 No More Ghosting: 100% Evidenced Tailoring
               </h3>
               <p className="font-sans text-gray-600 text-base leading-relaxed">
-                Every resume bullet is rewritten against an immutable Evidence Ledger. If a claim cannot be verified from your actual past experience, the AI is strictly prevented from including it.
+                Every resume bullet is rewritten against a verified Evidence Ledger. If a claim cannot be grounded in your actual past experience, the validator prevents it from appearing.
               </p>
             </div>
 
@@ -345,7 +405,11 @@ export default function LandingPage() {
             Launch your automated pipeline today. Find curated startup roles, approve tailored resumes, and connect directly with hiring founders.
           </p>
           <button
-            onClick={() => window.scrollTo({ top: 0, behavior: "smooth" })}
+            type="button"
+            onClick={() => {
+              window.scrollTo({ top: 0, behavior: "smooth" });
+              setTimeout(() => document.getElementById("search-query-input")?.focus({ preventScroll: true }), 400);
+            }}
             className="bg-[#25D366] text-white rounded-full px-8 py-3.5 font-medium flex items-center gap-2 hover:scale-[1.02] transition-transform cursor-pointer"
           >
             Find me a startup job

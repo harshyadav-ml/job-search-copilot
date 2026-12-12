@@ -76,7 +76,7 @@ export class OutreachClient extends BaseServiceClient {
     );
   }
 
-  async getOptouts(options?: { requestId?: string }): Promise<{ optouts: string[] }> {
+  async getOptouts(options?: { requestId?: string }): Promise<Array<{ email: string; reason?: string; added_at?: string }>> {
     return this.request(
       "/v1/optouts",
       {
@@ -90,7 +90,7 @@ export class OutreachClient extends BaseServiceClient {
     email: string,
     reason?: string,
     options?: { requestId?: string }
-  ): Promise<{ email: string; added_at: string; reason?: string }> {
+  ): Promise<{ email: string; status: string }> {
     return this.request(
       "/v1/optouts",
       {

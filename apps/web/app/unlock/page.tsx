@@ -37,11 +37,11 @@ function UnlockForm() {
   }
 
   return (
-    <main className="min-h-screen flex items-center justify-center bg-slate-50 px-4">
+    <div className="min-h-screen flex items-center justify-center bg-slate-50 px-4">
       <div className="w-full max-w-sm rounded-2xl border border-slate-200 bg-white p-6 shadow-sm">
         <h1 className="text-xl font-semibold text-slate-900">Unlock The Closer</h1>
         <p className="mt-1 text-sm text-slate-600">
-          Enter your application access key to continue.
+          Enter your workspace access key to continue.
         </p>
         <form onSubmit={handleSubmit} className="mt-5 space-y-4">
           <div>
@@ -53,9 +53,13 @@ function UnlockForm() {
               type="password"
               required
               autoFocus
+              autoComplete="current-password"
               value={accessKey}
-              onChange={(e) => setAccessKey(e.target.value)}
-              placeholder="Enter APP_ACCESS_KEY"
+              onChange={(e) => {
+                setAccessKey(e.target.value);
+                if (error) setError(null);
+              }}
+              placeholder="Enter workspace access key"
               className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-emerald-600 focus:outline-none focus:ring-1 focus:ring-emerald-600"
             />
           </div>
@@ -67,19 +71,19 @@ function UnlockForm() {
           <button
             type="submit"
             disabled={loading}
-            className="w-full rounded-lg bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-700 disabled:opacity-60"
+            className="w-full rounded-lg bg-emerald-600 px-4 py-2 text-sm font-medium text-white hover:bg-emerald-700 disabled:opacity-60 cursor-pointer"
           >
             {loading ? "Verifying..." : "Unlock"}
           </button>
         </form>
       </div>
-    </main>
+    </div>
   );
 }
 
 export default function UnlockPage() {
   return (
-    <Suspense fallback={<main className="min-h-screen bg-slate-50" />}>
+    <Suspense fallback={<div className="min-h-screen bg-slate-50" />}>
       <UnlockForm />
     </Suspense>
   );

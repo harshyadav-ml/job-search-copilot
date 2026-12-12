@@ -157,14 +157,28 @@ function mergeSkills(
   requiredSkills: string[],
   preferredSkills: string[]
 ): string[] {
-  const resumeLower = new Set(resumeSkills.map((s) => s.toLowerCase()));
+  const resumeMap = new Map<string, string>();
+  for (const s of resumeSkills) {
+    const k = s.trim().toLowerCase();
+    if (k && !resumeMap.has(k)) resumeMap.set(k, s.trim());
+  }
+  const seen = new Set<string>();
   const jdMatched: string[] = [];
   for (const skill of [...requiredSkills, ...preferredSkills]) {
-    if (resumeLower.has(skill.toLowerCase()) && !jdMatched.includes(skill)) {
-      jdMatched.push(skill);
+    const k = skill.trim().toLowerCase();
+    if (resumeMap.has(k) && !seen.has(k)) {
+      seen.add(k);
+      jdMatched.push(resumeMap.get(k)!);
     }
   }
-  const remaining = resumeSkills.filter((s) => !jdMatched.includes(s));
+  const remaining: string[] = [];
+  for (const s of resumeSkills) {
+    const k = s.trim().toLowerCase();
+    if (k && !seen.has(k)) {
+      seen.add(k);
+      remaining.push(s.trim());
+    }
+  }
   return [...jdMatched, ...remaining];
 }
 
@@ -248,7 +262,20 @@ export async function runTailoringPipeline(
     console.log("[api] Step 4 — bullet rewrites");
     onProgress?.({ step: "4/6", message: "Tailoring bullets…" });
 
-    const tailoredExperience: TailoredExperienceEntry[] = safeResumeProfile.experience.map(
+    const workExperience = safeResumeProfile.experience ?? [];
+    const fallbackProjectEntries =
+      workExperience.length === 0 && Array.isArray((safeResumeProfile as unknown as { projects?: Array<{ name?: string; bullets?: string[] }> }).projects)
+        ? ((safeResumeProfile as unknown as { projects: Array<{ name?: string; bullets?: string[] }> }).projects || [])
+            .filter((p) => Array.isArray(p?.bullets) && p.bullets.length > 0)
+            .map((p) => ({
+              company: p.name || "Project",
+              title: "Project",
+              bullets: p.bullets || [],
+            }))
+        : [];
+    const rewriteEntries = workExperience.length > 0 ? workExperience : fallbackProjectEntries;
+
+    const tailoredExperience: TailoredExperienceEntry[] = rewriteEntries.map(
       (exp) => ({
         company: exp.company,
         title: exp.title,
@@ -264,14 +291,14 @@ export async function runTailoringPipeline(
     );
 
     let bulletCount = 0;
-    const totalBullets = safeResumeProfile.experience.reduce(
+    const totalBullets = rewriteEntries.reduce(
       (sum, exp) => sum + exp.bullets.length,
       0
     );
     console.log(`[api] Total bullets to rewrite: ${totalBullets}`);
 
-    for (let ei = 0; ei < safeResumeProfile.experience.length; ei++) {
-      const exp = safeResumeProfile.experience[ei];
+    for (let ei = 0; ei < rewriteEntries.length; ei++) {
+      const exp = rewriteEntries[ei];
       for (let bi = 0; bi < exp.bullets.length; bi++) {
         bulletCount++;
         const bullet = exp.bullets[bi];
@@ -298,7 +325,7 @@ export async function runTailoringPipeline(
 
         // Flat 3.5 s delay after every bullet (skip after the last one).
         const isLastBullet =
-          ei === safeResumeProfile.experience.length - 1 &&
+          ei === rewriteEntries.length - 1 &&
           bi === exp.bullets.length - 1;
         if (!isLastBullet) {
           console.log(`[api] Waiting ${BULLET_DELAY_MS}ms before next bullet…`);

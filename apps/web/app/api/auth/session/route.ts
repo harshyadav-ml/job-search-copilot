@@ -30,7 +30,7 @@ function isHttpsRequest(req: NextRequest): boolean {
 }
 
 export async function POST(req: NextRequest) {
-  const rate = checkRateLimit(req, 10, 60_000);
+  const rate = checkRateLimit(req, 10, 60_000, "auth_session");
   if (!rate.allowed) {
     return jsonError("rate_limit_exceeded", "Too many authentication attempts. Try again later.", 429);
   }

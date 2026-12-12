@@ -15,16 +15,24 @@ import {
   Maximize2,
   X,
   Triangle,
+  Pause,
+  Play,
+  ShieldCheck,
 } from "lucide-react";
 
-type Stage = "ai" | "critique_intro" | "critique_full" | "backdoor";
+type Stage = "ai" | "critique_intro" | "critique_full" | "closer";
 
 export function HumanizedEmailsSection() {
-  const [stage, setStage] = useState<Stage>("backdoor");
+  const [stage, setStage] = useState<Stage>("closer");
+  const [isPaused, setIsPaused] = useState<boolean>(false);
 
   useEffect(() => {
+    if (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+      return;
+    }
+    if (isPaused) return;
     const timings: Record<Stage, number> = {
-      backdoor: 5400,
+      closer: 5400,
       ai: 2600,
       critique_intro: 600,
       critique_full: 2600,
@@ -32,18 +40,17 @@ export function HumanizedEmailsSection() {
 
     const timer = setTimeout(() => {
       setStage((current) => {
-        if (current === "backdoor") return "ai";
+        if (current === "closer") return "ai";
         if (current === "ai") return "critique_intro";
         if (current === "critique_intro") return "critique_full";
-        return "backdoor";
+        return "closer";
       });
     }, timings[stage]);
 
     return () => clearTimeout(timer);
-  }, [stage]);
+  }, [stage, isPaused]);
 
-  const isBackdoor = stage === "backdoor";
-  const isAI = stage === "ai";
+  const isCloser = stage === "closer";
   const isCritique = stage === "critique_intro" || stage === "critique_full";
   const showCritiqueCallouts = stage === "critique_full";
 
@@ -72,39 +79,57 @@ export function HumanizedEmailsSection() {
           </span>
         </h2>
 
-        {/* ── 2. Single Centered Status Indicator (Exactly like video) ── */}
-        <div className="flex items-center justify-center min-h-[28px] mb-8 font-sans text-xs sm:text-sm">
-          {isBackdoor && (
-            <div className="inline-flex items-center gap-2 text-[#22c55e] transition-opacity duration-300">
-              <span className="w-1.5 h-1.5 rounded-full bg-[#22c55e]" />
-              <span>How The Closer writes it</span>
-            </div>
-          )}
-
-          {isCritique && (
-            <div className="inline-flex items-center gap-2 text-[#ef4444] transition-opacity duration-300">
-              <span className="w-1.5 h-1.5 rounded-full bg-[#ef4444]" />
-              <span>Why founders skip it</span>
-            </div>
-          )}
-
-          {isAI && (
-            <div className="inline-flex items-center gap-2 text-[#9ca3af] transition-opacity duration-300">
-              <span className="w-1.5 h-1.5 rounded-full bg-[#9ca3af]" />
-              <span>A typical AI-written cold email</span>
-            </div>
-          )}
+        {/* ── 2. Interactive Stage Switcher & Status Indicator ── */}
+        <div className="flex flex-wrap items-center justify-center gap-2 mb-6" aria-live="polite">
+          {(
+            [
+              { id: "closer", label: "How The Closer writes it", activeDot: "bg-[#22c55e]", activeText: "text-[#22c55e]" },
+              { id: "ai", label: "Typical AI cold email", activeDot: "bg-[#9ca3af]", activeText: "text-white" },
+              { id: "critique_full", label: "Why founders skip it", activeDot: "bg-[#ef4444]", activeText: "text-[#ef4444]" },
+            ] as const
+          ).map((item) => {
+            const active =
+              item.id === "critique_full"
+                ? isCritique
+                : stage === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => {
+                  setStage(item.id);
+                  setIsPaused(true);
+                }}
+                className={`inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs font-sans transition-all cursor-pointer ${active
+                  ? `border-white/25 bg-white/10 font-medium ${item.activeText}`
+                  : "border-white/10 bg-transparent text-zinc-400 hover:border-white/20 hover:text-zinc-200"
+                  }`}
+              >
+                <span className={`w-1.5 h-1.5 rounded-full ${active ? item.activeDot : "bg-zinc-600"}`} />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            onClick={() => setIsPaused((p) => !p)}
+            aria-label={isPaused ? "Resume preview animation" : "Pause preview animation"}
+            title={isPaused ? "Resume auto-play" : "Pause auto-play"}
+            className="inline-flex h-7 w-7 items-center justify-center rounded-full border border-white/10 text-zinc-400 hover:border-white/25 hover:text-white transition-colors cursor-pointer"
+          >
+            {isPaused ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
+          </button>
         </div>
 
         {/* ── 3. Gmail Composer Mockup Card ────────────────────── */}
         <div className="w-full max-w-[660px] bg-white text-zinc-800 rounded-2xl shadow-[0_25px_60px_-15px_rgba(0,0,0,0.6)] border border-zinc-200/20 overflow-hidden text-left relative">
-          {/* Top Window Bar */}
-          <div className="flex items-center justify-between px-4 py-2.5 bg-neutral-50/90 border-b border-zinc-100 text-xs">
+          {/* Top Window Bar (Decorative preview chrome) */}
+          <div aria-hidden="true" className="flex items-center justify-between px-4 py-2.5 bg-neutral-50/90 border-b border-zinc-100 text-xs select-none pointer-events-none">
             <span className="font-medium text-zinc-700 text-xs sm:text-sm">New Message</span>
             <div className="flex items-center gap-3 text-zinc-400">
-              <Minus className="w-3.5 h-3.5 hover:text-zinc-700 cursor-pointer" />
-              <Maximize2 className="w-3 h-3 hover:text-zinc-700 cursor-pointer" />
-              <X className="w-3.5 h-3.5 hover:text-zinc-700 cursor-pointer" />
+              <Minus className="w-3.5 h-3.5" />
+              <Maximize2 className="w-3 h-3" />
+              <X className="w-3.5 h-3.5" />
             </div>
           </div>
 
@@ -123,8 +148,8 @@ export function HumanizedEmailsSection() {
           </div>
 
           {/* Subject Line */}
-          <div className="px-5 py-3 border-b border-zinc-100 text-[13px] sm:text-sm relative min-h-[46px] flex items-center">
-            {isBackdoor ? (
+          <div className="px-5 py-3 border-b border-zinc-100 text-[13px] sm:text-sm relative min-h-[48px] flex items-center">
+            {isCloser ? (
               <div className="flex items-center flex-wrap gap-2 w-full transition-opacity duration-300">
                 <span className="text-zinc-800">
                   product engineer at{" "}
@@ -157,11 +182,10 @@ export function HumanizedEmailsSection() {
             ) : (
               <div className="flex items-center flex-wrap gap-2 w-full transition-opacity duration-300">
                 <span
-                  className={`transition-all duration-300 ${
-                    isCritique
-                      ? "bg-[#fee2e2] text-[#b91c1c] line-through decoration-[#ef4444] decoration-2 px-1 py-0.5 rounded font-medium"
-                      : "text-zinc-800"
-                  }`}
+                  className={`transition-all duration-300 ${isCritique
+                    ? "bg-[#fee2e2] text-[#b91c1c] line-through decoration-[#ef4444] decoration-2 px-1 py-0.5 rounded font-medium"
+                    : "text-zinc-800"
+                    }`}
                 >
                   Exploring Synergies
                 </span>
@@ -193,9 +217,9 @@ export function HumanizedEmailsSection() {
           </div>
 
           {/* Email Body Area */}
-          <div className="p-5 sm:p-6 text-[13px] sm:text-sm leading-relaxed min-h-[310px] sm:min-h-[320px] transition-all">
-            {isBackdoor ? (
-              /* ── HOW BACKDOOR WRITES IT ───────────────────────── */
+          <div className="p-5 sm:p-6 text-[13px] sm:text-sm leading-relaxed min-h-[410px] sm:min-h-[375px] transition-all">
+            {isCloser ? (
+              /* ── HOW THE CLOSER WRITES IT ─────────────────────── */
               <div className="space-y-4 text-zinc-700 transition-opacity duration-300">
                 <p>Hey,</p>
 
@@ -308,31 +332,28 @@ export function HumanizedEmailsSection() {
                   <p>
                     I hope this email finds you well. I am reaching out to express my{" "}
                     <span
-                      className={`transition-all duration-300 ${
-                        isCritique
-                          ? "bg-[#fee2e2] text-[#b91c1c] line-through decoration-[#ef4444] decoration-2 px-1 py-0.5 rounded font-medium"
-                          : ""
-                      }`}
+                      className={`transition-all duration-300 ${isCritique
+                        ? "bg-[#fee2e2] text-[#b91c1c] line-through decoration-[#ef4444] decoration-2 px-1 py-0.5 rounded font-medium"
+                        : ""
+                        }`}
                     >
                       keen interest in your innovative company
                     </span>
                     , as your{" "}
                     <span
-                      className={`transition-all duration-300 ${
-                        isCritique
-                          ? "bg-[#fee2e2] text-[#b91c1c] line-through decoration-[#ef4444] decoration-2 px-1 py-0.5 rounded font-medium"
-                          : ""
-                      }`}
+                      className={`transition-all duration-300 ${isCritique
+                        ? "bg-[#fee2e2] text-[#b91c1c] line-through decoration-[#ef4444] decoration-2 px-1 py-0.5 rounded font-medium"
+                        : ""
+                        }`}
                     >
                       commitment to excellence
                     </span>{" "}
                     truly resonates with me and{" "}
                     <span
-                      className={`transition-all duration-300 ${
-                        isCritique
-                          ? "bg-[#fee2e2] text-[#b91c1c] line-through decoration-[#ef4444] decoration-2 px-1 py-0.5 rounded font-medium"
-                          : ""
-                      }`}
+                      className={`transition-all duration-300 ${isCritique
+                        ? "bg-[#fee2e2] text-[#b91c1c] line-through decoration-[#ef4444] decoration-2 px-1 py-0.5 rounded font-medium"
+                        : ""
+                        }`}
                     >
                       aligns with my values
                     </span>
@@ -367,41 +388,37 @@ export function HumanizedEmailsSection() {
                   <p>
                     As a{" "}
                     <span
-                      className={`transition-all duration-300 ${
-                        isCritique
-                          ? "bg-[#fee2e2] text-[#b91c1c] line-through decoration-[#ef4444] decoration-2 px-1 py-0.5 rounded font-medium"
-                          : ""
-                      }`}
+                      className={`transition-all duration-300 ${isCritique
+                        ? "bg-[#fee2e2] text-[#b91c1c] line-through decoration-[#ef4444] decoration-2 px-1 py-0.5 rounded font-medium"
+                        : ""
+                        }`}
                     >
                       passionate, results-driven engineer
                     </span>
                     , I have a{" "}
                     <span
-                      className={`transition-all duration-300 ${
-                        isCritique
-                          ? "bg-[#fee2e2] text-[#b91c1c] line-through decoration-[#ef4444] decoration-2 px-1 py-0.5 rounded font-medium"
-                          : ""
-                      }`}
+                      className={`transition-all duration-300 ${isCritique
+                        ? "bg-[#fee2e2] text-[#b91c1c] line-through decoration-[#ef4444] decoration-2 px-1 py-0.5 rounded font-medium"
+                        : ""
+                        }`}
                     >
                       proven track record
                     </span>{" "}
                     of delivering high-quality solutions and I{" "}
                     <span
-                      className={`transition-all duration-300 ${
-                        isCritique
-                          ? "bg-[#fee2e2] text-[#b91c1c] line-through decoration-[#ef4444] decoration-2 px-1 py-0.5 rounded font-medium"
-                          : ""
-                      }`}
+                      className={`transition-all duration-300 ${isCritique
+                        ? "bg-[#fee2e2] text-[#b91c1c] line-through decoration-[#ef4444] decoration-2 px-1 py-0.5 rounded font-medium"
+                        : ""
+                        }`}
                     >
                       thrive in fast-paced environments
                     </span>
                     . I am also a quick learner who{" "}
                     <span
-                      className={`transition-all duration-300 ${
-                        isCritique
-                          ? "bg-[#fee2e2] text-[#b91c1c] line-through decoration-[#ef4444] decoration-2 px-1 py-0.5 rounded font-medium"
-                          : ""
-                      }`}
+                      className={`transition-all duration-300 ${isCritique
+                        ? "bg-[#fee2e2] text-[#b91c1c] line-through decoration-[#ef4444] decoration-2 px-1 py-0.5 rounded font-medium"
+                        : ""
+                        }`}
                     >
                       brings a lot to the table
                     </span>
@@ -436,31 +453,28 @@ export function HumanizedEmailsSection() {
                   <p>
                     I believe I would be{" "}
                     <span
-                      className={`transition-all duration-300 ${
-                        isCritique
-                          ? "bg-[#fee2e2] text-[#b91c1c] line-through decoration-[#ef4444] decoration-2 px-1 py-0.5 rounded font-medium"
-                          : ""
-                      }`}
+                      className={`transition-all duration-300 ${isCritique
+                        ? "bg-[#fee2e2] text-[#b91c1c] line-through decoration-[#ef4444] decoration-2 px-1 py-0.5 rounded font-medium"
+                        : ""
+                        }`}
                     >
                       a great cultural fit
                     </span>{" "}
                     and I would{" "}
                     <span
-                      className={`transition-all duration-300 ${
-                        isCritique
-                          ? "bg-[#fee2e2] text-[#b91c1c] line-through decoration-[#ef4444] decoration-2 px-1 py-0.5 rounded font-medium"
-                          : ""
-                      }`}
+                      className={`transition-all duration-300 ${isCritique
+                        ? "bg-[#fee2e2] text-[#b91c1c] line-through decoration-[#ef4444] decoration-2 px-1 py-0.5 rounded font-medium"
+                        : ""
+                        }`}
                     >
                       welcome the opportunity to connect
                     </span>{" "}
                     at{" "}
                     <span
-                      className={`transition-all duration-300 ${
-                        isCritique
-                          ? "bg-[#fee2e2] text-[#b91c1c] line-through decoration-[#ef4444] decoration-2 px-1 py-0.5 rounded font-medium"
-                          : ""
-                      }`}
+                      className={`transition-all duration-300 ${isCritique
+                        ? "bg-[#fee2e2] text-[#b91c1c] line-through decoration-[#ef4444] decoration-2 px-1 py-0.5 rounded font-medium"
+                        : ""
+                        }`}
                     >
                       your earliest convenience
                     </span>
@@ -496,37 +510,34 @@ export function HumanizedEmailsSection() {
             )}
           </div>
 
-          {/* Bottom Toolbar */}
-          <div className="flex items-center justify-between px-4 sm:px-6 py-3 border-t border-zinc-100 bg-neutral-50/70">
+          {/* Bottom Toolbar (Decorative preview chrome) */}
+          <div aria-hidden="true" className="flex items-center justify-between px-4 sm:px-6 py-3 border-t border-zinc-100 bg-neutral-50/70 select-none pointer-events-none">
             <div className="flex items-center gap-3 sm:gap-4">
-              <button
-                type="button"
-                className="bg-[#1a73e8] hover:bg-[#1557b0] text-white px-4 py-1.5 rounded-full text-xs font-medium inline-flex items-center gap-1.5 shadow-xs cursor-pointer"
-              >
+              <div className="bg-[#1a73e8] text-white px-4 py-1.5 rounded-full text-xs font-medium inline-flex items-center gap-1.5 shadow-xs">
                 <span>Send</span>
                 <ChevronDown className="w-3.5 h-3.5" />
-              </button>
+              </div>
 
               <div className="hidden sm:flex items-center gap-3 text-zinc-400">
                 <span className="font-serif text-sm font-bold text-zinc-600">Aa</span>
-                <Paperclip className="w-4 h-4 hover:text-zinc-700 cursor-pointer" />
-                <Link2 className="w-4 h-4 hover:text-zinc-700 cursor-pointer" />
-                <Smile className="w-4 h-4 hover:text-zinc-700 cursor-pointer" />
-                <Triangle className="w-4 h-4 hover:text-zinc-700 cursor-pointer" />
-                <ImageIcon className="w-4 h-4 hover:text-zinc-700 cursor-pointer" />
-                <Lock className="w-4 h-4 hover:text-zinc-700 cursor-pointer" />
-                <PenTool className="w-4 h-4 hover:text-zinc-700 cursor-pointer" />
-                <MoreVertical className="w-4 h-4 hover:text-zinc-700 cursor-pointer" />
+                <Paperclip className="w-4 h-4" />
+                <Link2 className="w-4 h-4" />
+                <Smile className="w-4 h-4" />
+                <Triangle className="w-4 h-4" />
+                <ImageIcon className="w-4 h-4" />
+                <Lock className="w-4 h-4" />
+                <PenTool className="w-4 h-4" />
+                <MoreVertical className="w-4 h-4" />
               </div>
             </div>
 
-            <button type="button" className="text-zinc-400 hover:text-zinc-700 cursor-pointer">
+            <div className="text-zinc-400">
               <Trash2 className="w-4 h-4" />
-            </button>
+            </div>
           </div>
         </div>
 
-        {/* ── 4. Bottom 3 Trust Badges (Exact text and icons from video) ── */}
+        {/* ── 4. Bottom 3 Trust Badges ── */}
         <div className="flex flex-col sm:flex-row items-center justify-center gap-6 sm:gap-10 mt-12 text-xs sm:text-sm text-zinc-400">
           <div className="flex items-center gap-2">
             <svg
@@ -559,8 +570,8 @@ export function HumanizedEmailsSection() {
           </div>
 
           <div className="flex items-center gap-2">
-            <Trash2 className="w-4 h-4 text-zinc-400 shrink-0" />
-            <span>Delete everything in one tap.</span>
+            <ShieldCheck className="w-4 h-4 text-zinc-400 shrink-0" />
+            <span>Full audit trail &amp; opt-out guardrails.</span>
           </div>
         </div>
       </div>

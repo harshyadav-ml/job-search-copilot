@@ -35,8 +35,10 @@ export async function GET() {
             typeof data.daily_sends_remaining === "number" ? data.daily_sends_remaining : 10,
           session_sends_remaining:
             typeof data.session_sends_remaining === "number" ? data.session_sends_remaining : 5,
-          max_daily_sends: 10,
-          max_session_sends: 5,
+          max_daily_sends:
+            typeof data.max_daily_sends === "number" ? data.max_daily_sends : 10,
+          max_session_sends:
+            typeof data.max_session_sends === "number" ? data.max_session_sends : 5,
         },
         200
       );

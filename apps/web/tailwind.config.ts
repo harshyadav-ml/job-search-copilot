@@ -16,7 +16,21 @@ const config: Config = {
         mono: ["'JetBrains Mono'", "ui-monospace", "monospace"],
       },
       boxShadow: {
+        "2xs": "0 1px 1px 0 rgba(0, 0, 0, 0.03)",
+        xs: "0 1px 2px 0 rgba(0, 0, 0, 0.05)",
         soft: "0 20px 50px -12px rgba(0, 0, 0, 0.1)",
+      },
+      backdropBlur: {
+        xs: "2px",
+      },
+      keyframes: {
+        fadeIn: {
+          "0%": { opacity: "0", transform: "translateY(2px)" },
+          "100%": { opacity: "1", transform: "translateY(0)" },
+        },
+      },
+      animation: {
+        fadeIn: "fadeIn 0.25s ease-out forwards",
       },
       colors: {
         background: "hsl(var(--background))",

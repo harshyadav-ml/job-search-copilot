@@ -273,7 +273,7 @@ function extractChunksFromContentStream(streamText: string, cmaps: CMap[]): Text
 
   // Tokenize PDF graphics & text operators chronologically across the page stream
   const opRegex =
-    /(\[(?:[^\]\\]|\\[\s\S])*?\]\s*TJ|\((?:[^()\\]|\\[\s\S])*\)\s*(?:Tj|')|<[0-9a-fA-F\s]+>\s*(?:Tj|')|(?:[-+]?\d*\.?\d+\s+){6}(?:cm|Tm)\b|(?:[-+]?\d*\.?\d+\s+){2}(?:Td|TD)\b|[-+]?\d*\.?\d+\s+TL\b|\/[^\s/<>\[\]()]+(?:\s+[-+]?\d*\.?\d+)\s+Tf\b|\b(?:q|Q|BT|ET|T\*)\b)/g;
+    /(\[(?:[^()\[\]\\]|\((?:\\[\s\S]|[^()\\]|\((?:\\[\s\S]|[^()\\])*\))*\)|\\[\s\S])*?\]\s*TJ|\((?:\\[\s\S]|[^()\\]|\((?:\\[\s\S]|[^()\\])*\))*\)\s*(?:Tj|')|<[0-9a-fA-F\s]+>\s*(?:Tj|')|(?:[-+]?\d*\.?\d+\s+){6}(?:cm|Tm)\b|(?:[-+]?\d*\.?\d+\s+){2}(?:Td|TD)\b|[-+]?\d*\.?\d+\s+TL\b|\/[^\s/<>\[\]()]+(?:\s+[-+]?\d*\.?\d+)\s+Tf\b|\b(?:q|Q|BT|ET|T\*)\b)/g;
 
   let m: RegExpExecArray | null;
   while ((m = opRegex.exec(streamText)) !== null) {
@@ -349,7 +349,7 @@ function extractChunksFromContentStream(streamText: string, cmaps: CMap[]): Text
 
     if (op.endsWith("TJ")) {
       const inner = op.slice(1, op.lastIndexOf("]"));
-      const partRegex = /(\((?:[^()\\]|\\[\s\S])*\)|<[0-9a-fA-F\s]+>|[-+]?\d*\.?\d+)/g;
+      const partRegex = /(\((?:\\[\s\S]|[^()\\]|\((?:\\[\s\S]|[^()\\])*\))*\)|<[0-9a-fA-F\s]+>|[-+]?\d*\.?\d+)/g;
       let pm: RegExpExecArray | null;
       while ((pm = partRegex.exec(inner)) !== null) {
         const item = pm[1];
@@ -471,17 +471,17 @@ export function extractTextFromPdfBuffer(buffer: Buffer): string {
   const raw = buffer.toString("latin1");
   const decompressedStreams: string[] = [];
 
-  let searchPos = 0;
-  while (searchPos < raw.length) {
-    const streamIdx = raw.indexOf("stream", searchPos);
-    if (streamIdx === -1) break;
-
-    let dataStart = streamIdx + 6;
-    if (raw[dataStart] === "\r" && raw[dataStart + 1] === "\n") dataStart += 2;
-    else if (raw[dataStart] === "\n" || raw[dataStart] === "\r") dataStart += 1;
-
-    const endIdx = raw.indexOf("endstream", dataStart);
-    if (endIdx === -1) break;
+  const streamMarkerRegex = /(?:^|[\s>])stream(?:\r\n|\n|\r)/g;
+  const endMarkerRegex = /endstream(?=\s|$|endobj)/g;
+  let streamMatch: RegExpExecArray | null;
+  let minSearchPos = 0;
+  while ((streamMatch = streamMarkerRegex.exec(raw)) !== null) {
+    if (streamMatch.index < minSearchPos) continue;
+    const dataStart = streamMatch.index + streamMatch[0].length;
+    endMarkerRegex.lastIndex = dataStart;
+    const endMatch = endMarkerRegex.exec(raw);
+    if (!endMatch) break;
+    const endIdx = endMatch.index;
 
     let dataEnd = endIdx;
     while (dataEnd > dataStart && (raw[dataEnd - 1] === "\n" || raw[dataEnd - 1] === "\r")) {
@@ -505,7 +505,7 @@ export function extractTextFromPdfBuffer(buffer: Buffer): string {
       decompressedStreams.push(textStream);
     }
 
-    searchPos = endIdx + 9;
+    minSearchPos = endIdx + 9;
   }
 
   if (decompressedStreams.length === 0 && raw.includes("BT")) {

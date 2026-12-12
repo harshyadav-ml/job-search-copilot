@@ -95,12 +95,12 @@ export function buildEvidenceLedger(params: BuildEvidenceLedgerParams): Evidence
         const origTokens = new Set(
           (bullet.original || "")
             .toLowerCase()
-            .split(/[^a-z0-9.+/_-]+/)
+            .split(/[^a-z0-9.+_-]+/)
             .filter(Boolean)
         );
         const tailoredTokens = (bullet.tailored || "")
           .toLowerCase()
-          .split(/[^a-z0-9.+/_-]+/)
+          .split(/[^a-z0-9.+_-]+/)
           .filter(Boolean);
 
         for (const token of tailoredTokens) {
@@ -118,9 +118,11 @@ export function buildEvidenceLedger(params: BuildEvidenceLedgerParams): Evidence
           }
         }
       } else if (action === "edit") {
-        const text = decision?.final_text?.trim() || bullet.tailored;
-        const skillsIntersection = (bullet.keywordsAddressed || []).filter((kw) =>
-          resumeSkillsNorm.has(kw.toLowerCase().trim())
+        const text = (decision?.final_text?.trim() || bullet.tailored || "").trim();
+        const textLower = text.toLowerCase();
+        // Verify that claimed skills for this edited bullet actually appear in final_text (or resumeSkills used in the edit)
+        const skillsIntersection = (bullet.keywordsAddressed || []).filter(
+          (kw) => resumeSkillsNorm.has(kw.toLowerCase().trim()) && textLower.includes(kw.toLowerCase().trim())
         );
 
         approvedClaims.push({

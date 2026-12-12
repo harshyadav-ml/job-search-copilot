@@ -29,10 +29,14 @@ class QueryParser:
         'chennai': 'chennai',
         'india': 'india',
     }
-    PREPOSITION_PATTERN = re.compile(r'\b(?:in|at|across)\b', re.IGNORECASE)
+    PREPOSITION_PATTERN = re.compile(r'\b(?:in|at|across|near)\b', re.IGNORECASE)
     LOCATION_SPLIT_PATTERN = re.compile(r'\s*(?:,|\band\b|\bor\b|&)\s*', re.IGNORECASE)
     ROLE_STOP_PATTERN = re.compile(
-        r'\b(?:find|search|looking\s+for|jobs?|roles?|openings?)\b',
+        r'\b(?:find|search|looking\s+for|jobs?|roles?|openings?|positions?|vacanc(?:y|ies)|hiring)\b',
+        re.IGNORECASE,
+    )
+    TRAILING_LOCATION_PATTERN = re.compile(
+        r'\b(bangalore|bengaluru|gurugram|gurgaon|mumbai|pune|delhi|new delhi|noida|hyderabad|chennai|kolkata|ahmedabad|india|remote)\b',
         re.IGNORECASE,
     )
 
@@ -49,6 +53,14 @@ class QueryParser:
         else:
             role_text = query
             location_text = ''
+            # Detect trailing or standalone city/remote tokens when no preposition was typed
+            # (e.g. "python developer bangalore" or "machine learning intern remote")
+            found_locs = self.TRAILING_LOCATION_PATTERN.findall(role_text)
+            if found_locs:
+                location_text = ', '.join(found_locs)
+                cleaned_role = self.TRAILING_LOCATION_PATTERN.sub(' ', role_text).strip(' ,.-')
+                if self.ROLE_STOP_PATTERN.sub(' ', cleaned_role).strip(' ,.-'):
+                    role_text = cleaned_role
 
         role_text = self.ROLE_STOP_PATTERN.sub(' ', role_text)
         role = re.sub(r'\s+', ' ', role_text).strip(' ,.-')

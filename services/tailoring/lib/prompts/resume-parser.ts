@@ -21,12 +21,16 @@ TRUTHFULNESS (non-negotiable):
 OUTPUT JSON SCHEMA:
 {
   "contact": { "name": string, "email": string, "phone": string, "location": string, "linkedin": string, "github": string },
+  "headline": string,
   "summary": string,
   "skills": string[],
+  "skillCategories": [{ "category": string, "skills": string[] }],
   "experience": [{ "company": string, "title": string, "startDate": string, "endDate": string, "bullets": string[] }],
-  "projects": [{ "name": string, "description": string, "bullets": string[], "technologies": string[] }],
-  "education": [{ "institution": string, "degree": string, "field": string, "graduationDate": string, "gpa": string }],
-  "certifications": string[]
+  "projects": [{ "name": string, "description": string, "dates": string, "url": string, "bullets": string[], "technologies": string[] }],
+  "education": [{ "institution": string, "degree": string, "field": string, "graduationDate": string, "location": string, "gpa": string, "details": string, "url": string }],
+  "certifications": string[],
+  "achievements": string[],
+  "positionsOfResponsibility": string[]
 }`;
 
 export function buildResumeParserUserPrompt(resumeText: string): string {

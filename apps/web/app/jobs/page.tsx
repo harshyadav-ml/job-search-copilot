@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -58,15 +58,18 @@ export default function JobsIndexPage() {
   const [jobs, setJobs] = useState<PipelineJobItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [stageFilter, setStageFilter] = useState<StageFilter>("all");
-  const [busyJobId, setBusyJobId] = useState<string | null>(null);
+  const [busyJobIds, setBusyJobIds] = useState<Set<string>>(new Set());
   const [actionMessage, setActionMessage] = useState<string | null>(null);
   const liveRefreshRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const isFetchingRef = useRef<boolean>(false);
 
-  const loadInbox = async () => {
+  const loadInbox = useCallback(async () => {
+    if (isFetchingRef.current) return;
+    isFetchingRef.current = true;
     try {
       const [jobsRes, inboxRes] = await Promise.all([
-        fetch("/api/pipeline/jobs?limit=500"),
-        fetch("/api/pipeline/inbox").catch(() => null),
+        fetch("/api/pipeline/jobs?limit=500", { cache: "no-store" }),
+        fetch("/api/pipeline/inbox", { cache: "no-store" }).catch(() => null),
       ]);
 
       if (jobsRes.status === 401 || inboxRes?.status === 401) {
@@ -75,22 +78,25 @@ export default function JobsIndexPage() {
       }
       if (jobsRes.status === 429) {
         setActionMessage("Rate limit reached while loading jobs. Please wait a moment.");
+        return;
+      }
+      if (!jobsRes.ok) {
+        setActionMessage(`Could not load pipeline jobs (HTTP ${jobsRes.status}).`);
+        return;
       }
 
       const mergedMap = new Map<string, PipelineJobItem>();
 
-      if (jobsRes.ok) {
-        const data = await jobsRes.json();
-        if (data.jobs && Array.isArray(data.jobs)) {
-          for (const j of data.jobs as PipelineJobItem[]) {
-            if (
-              j.state !== "discovered" &&
-              j.state !== "matched" &&
-              j.state !== "skipped" &&
-              !j.job_id.startsWith("job_test_")
-            ) {
-              mergedMap.set(j.job_id, j);
-            }
+      const data = await jobsRes.json();
+      if (data.jobs && Array.isArray(data.jobs)) {
+        for (const j of data.jobs as PipelineJobItem[]) {
+          if (
+            j.state !== "discovered" &&
+            j.state !== "matched" &&
+            j.state !== "skipped" &&
+            !j.job_id.startsWith("job_test_")
+          ) {
+            mergedMap.set(j.job_id, j);
           }
         }
       }
@@ -102,7 +108,6 @@ export default function JobsIndexPage() {
             if (item.job_id.startsWith("job_test_")) continue;
             const existing = mergedMap.get(item.job_id);
             if (!existing) {
-              // Only merge if not explicitly skipped
               mergedMap.set(item.job_id, item);
             }
           }
@@ -119,7 +124,9 @@ export default function JobsIndexPage() {
         approved: 6,
         drafted: 7,
         sent: 8,
-        tailor_failed: 9,
+        replied: 9,
+        opted_out: 10,
+        tailor_failed: 11,
       };
 
       const sorted = Array.from(mergedMap.values()).sort((a, b) => {
@@ -133,19 +140,17 @@ export default function JobsIndexPage() {
       });
 
       setJobs(sorted);
+    } catch (err) {
+      setActionMessage((err as Error).message || "Network error while loading pipeline jobs.");
+    } finally {
+      isFetchingRef.current = false;
       setLoading(false);
-      return;
-    } catch {
-      // Safe catch
     }
-
-    setJobs([]);
-    setLoading(false);
-  };
+  }, [router]);
 
   useEffect(() => {
     loadInbox();
-  }, []);
+  }, [loadInbox]);
 
   const hasActiveTailoring = jobs.some((j) => j.state === "tailoring");
 
@@ -164,16 +169,16 @@ export default function JobsIndexPage() {
         liveRefreshRef.current = null;
       }
     };
-  }, [isSearching, hasActiveTailoring]);
+  }, [isSearching, hasActiveTailoring, loadInbox]);
 
-  const handleRetryTailor = async (jobId: string) => {
-    setBusyJobId(jobId);
+  const handleRetryTailor = async (job: PipelineJobItem) => {
+    setBusyJobIds((prev) => new Set(prev).add(job.job_id));
     setActionMessage(null);
     try {
-      const res = await fetch(`/api/pipeline/jobs/${jobId}/tailor`, {
+      const res = await fetch(`/api/pipeline/jobs/${job.job_id}/tailor`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ profile_id: "prof_default" }),
+        body: JSON.stringify({ profile_id: job.profile_id || "prof_default" }),
       });
       if (res.status === 401) {
         router.push("/unlock");
@@ -190,12 +195,16 @@ export default function JobsIndexPage() {
     } catch (err) {
       setActionMessage((err as Error).message || "Failed to retry tailoring.");
     } finally {
-      setBusyJobId(null);
+      setBusyJobIds((prev) => {
+        const next = new Set(prev);
+        next.delete(job.job_id);
+        return next;
+      });
     }
   };
 
   const handleRemoveFromQueue = async (jobId: string) => {
-    setBusyJobId(jobId);
+    setBusyJobIds((prev) => new Set(prev).add(jobId));
     setActionMessage(null);
     try {
       const res = await fetch(`/api/pipeline/jobs/${jobId}`, {
@@ -216,27 +225,34 @@ export default function JobsIndexPage() {
     } catch (err) {
       setActionMessage((err as Error).message);
     } finally {
-      setBusyJobId(null);
+      setBusyJobIds((prev) => {
+        const next = new Set(prev);
+        next.delete(jobId);
+        return next;
+      });
     }
   };
 
+  const outreachStates = ["composed", "compose_blocked", "approved", "drafted", "sent", "replied", "opted_out"];
   const counts = {
     all: jobs.length,
     review: jobs.filter((j) => j.state === "tailored" || j.state === "review_complete").length,
     in_progress: jobs.filter((j) => j.state === "tailoring" || j.state === "shortlisted").length,
-    outreach: jobs.filter((j) =>
-      ["composed", "compose_blocked", "approved", "drafted", "sent"].includes(j.state)
-    ).length,
+    outreach: jobs.filter((j) => outreachStates.includes(j.state)).length,
     failed: jobs.filter((j) => j.state === "tailor_failed").length,
   };
+
+  useEffect(() => {
+    if (stageFilter === "failed" && counts.failed === 0) {
+      setStageFilter("all");
+    }
+  }, [stageFilter, counts.failed]);
 
   const filteredJobs = jobs.filter((j) => {
     if (stageFilter === "all") return true;
     if (stageFilter === "review") return j.state === "tailored" || j.state === "review_complete";
     if (stageFilter === "in_progress") return j.state === "tailoring" || j.state === "shortlisted";
-    if (stageFilter === "outreach") {
-      return ["composed", "compose_blocked", "approved", "drafted", "sent"].includes(j.state);
-    }
+    if (stageFilter === "outreach") return outreachStates.includes(j.state);
     if (stageFilter === "failed") return j.state === "tailor_failed";
     return true;
   });
@@ -286,6 +302,18 @@ export default function JobsIndexPage() {
             <CheckCircle2 className="h-3 w-3" /> Sent
           </span>
         );
+      case "replied":
+        return (
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-emerald-100 text-emerald-900 border border-emerald-300 whitespace-nowrap">
+            <CheckCircle2 className="h-3 w-3" /> Replied
+          </span>
+        );
+      case "opted_out":
+        return (
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-gray-100 text-gray-700 border border-gray-200 whitespace-nowrap">
+            <AlertCircle className="h-3 w-3" /> Opted Out
+          </span>
+        );
       case "tailor_failed":
         return (
           <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium bg-red-50 text-red-700 border border-red-200 whitespace-nowrap">
@@ -332,7 +360,7 @@ export default function JobsIndexPage() {
           href="/shortlist"
           className="inline-flex h-9 items-center gap-1.5 rounded-full border border-gray-200 bg-white px-4 text-xs font-medium text-gray-800 hover:bg-gray-50 hover:border-gray-300 transition-colors shadow-xs shrink-0"
         >
-          <span>Discovered Roles</span>
+          <span>Discovered Opportunities</span>
           <ArrowUpRight className="h-3.5 w-3.5" />
         </Link>
       </div>
@@ -370,11 +398,10 @@ export default function JobsIndexPage() {
                 key={tab.id}
                 type="button"
                 onClick={() => setStageFilter(tab.id)}
-                className={`px-3 py-1.5 rounded-lg transition-all cursor-pointer ${
-                  stageFilter === tab.id
-                    ? "bg-white text-gray-900 shadow-xs font-semibold"
-                    : "text-gray-600 hover:text-gray-900"
-                }`}
+                className={`px-3 py-1.5 rounded-lg transition-all cursor-pointer ${stageFilter === tab.id
+                  ? "bg-white text-gray-900 shadow-xs font-semibold"
+                  : "text-gray-600 hover:text-gray-900"
+                  }`}
               >
                 {tab.label}
               </button>
@@ -409,7 +436,7 @@ export default function JobsIndexPage() {
             <div className="pt-2">
               <Link href="/shortlist">
                 <Button className="gap-2 font-medium">
-                  Go to Discovered Roles <ArrowUpRight className="h-4 w-4" />
+                  Go to Discovered Opportunities <ArrowUpRight className="h-4 w-4" />
                 </Button>
               </Link>
             </div>
@@ -418,7 +445,7 @@ export default function JobsIndexPage() {
       ) : (
         <Card className="border border-gray-200/80 bg-white rounded-2xl shadow-xs overflow-hidden">
           {/* Desktop Header Row */}
-          <div className="hidden md:grid md:grid-cols-[minmax(0,1fr)_72px_148px_245px] items-center gap-4 border-b border-gray-100 bg-gray-50/80 py-3 px-5 text-[11px] text-gray-500 font-semibold uppercase tracking-wider">
+          <div className="hidden md:grid md:grid-cols-[minmax(0,1fr)_72px_148px_minmax(240px,auto)] items-center gap-4 border-b border-gray-100 bg-gray-50/80 py-3 px-5 text-[11px] text-gray-500 font-semibold uppercase tracking-wider">
             <div>Opportunity</div>
             <div className="text-center">Match</div>
             <div>Status</div>
@@ -427,12 +454,17 @@ export default function JobsIndexPage() {
 
           <div className="divide-y divide-gray-100">
             {filteredJobs.map((job) => {
-              const isBusy = busyJobId === job.job_id;
+              const isBusy = busyJobIds.has(job.job_id);
+              const isTerminal =
+                job.state === "sent" ||
+                job.state === "replied" ||
+                job.state === "opted_out" ||
+                job.state === "skipped";
 
               return (
                 <div
                   key={job.job_id}
-                  className="flex flex-col md:grid md:grid-cols-[minmax(0,1fr)_72px_148px_245px] md:items-center gap-3 md:gap-4 py-4 px-5 hover:bg-gray-50/70 transition-colors"
+                  className="flex flex-col md:grid md:grid-cols-[minmax(0,1fr)_72px_148px_minmax(240px,auto)] md:items-center gap-3 md:gap-4 py-4 px-5 hover:bg-gray-50/70 transition-colors"
                 >
                   {/* Opportunity Details */}
                   <div className="min-w-0">
@@ -472,13 +504,12 @@ export default function JobsIndexPage() {
                   <div className="md:text-center">
                     {job.match_score !== undefined && job.match_score !== null ? (
                       <span
-                        className={`inline-flex items-center px-2.5 py-1 rounded-md text-xs font-mono font-semibold ${
-                          job.match_score >= 75
-                            ? "bg-emerald-500/10 text-emerald-700 border border-emerald-500/20"
-                            : job.match_score >= 50
+                        className={`inline-flex items-center px-2.5 py-1 rounded-md text-xs font-mono font-semibold ${job.match_score >= 75
+                          ? "bg-emerald-500/10 text-emerald-700 border border-emerald-500/20"
+                          : job.match_score >= 50
                             ? "bg-amber-500/10 text-amber-700 border border-amber-500/20"
                             : "bg-gray-100 text-gray-600 border border-gray-200"
-                        }`}
+                          }`}
                       >
                         {job.match_score}%
                       </span>
@@ -496,7 +527,7 @@ export default function JobsIndexPage() {
                       <button
                         type="button"
                         disabled={isBusy}
-                        onClick={() => handleRetryTailor(job.job_id)}
+                        onClick={() => handleRetryTailor(job)}
                         className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-gray-200 bg-white text-xs font-medium text-gray-700 hover:bg-gray-50 hover:border-gray-300 transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
                       >
                         {isBusy ? (
@@ -510,22 +541,29 @@ export default function JobsIndexPage() {
 
                     <Link
                       href={`/job/${job.job_id}`}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-xs font-semibold text-white transition-colors shadow-xs whitespace-nowrap"
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors shadow-xs whitespace-nowrap ${job.state === "sent" || isTerminal
+                        ? "border border-gray-200 bg-white text-gray-800 hover:bg-gray-50"
+                        : "bg-emerald-600 hover:bg-emerald-700 text-white"
+                        }`}
                     >
                       <span>{getPrimaryActionLabel(job.state)}</span>
                       <ArrowUpRight className="h-3.5 w-3.5" />
                     </Link>
 
-                    <button
-                      type="button"
-                      title="Remove from Tailoring & Outreach"
-                      aria-label="Remove job from Tailoring & Outreach"
-                      disabled={isBusy}
-                      onClick={() => handleRemoveFromQueue(job.job_id)}
-                      className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-transparent text-gray-400 hover:text-red-600 hover:bg-red-50 hover:border-red-100 transition-colors cursor-pointer disabled:opacity-50"
-                    >
-                      <X className="h-4 w-4" />
-                    </button>
+                    {!isTerminal ? (
+                      <button
+                        type="button"
+                        title="Remove from Tailoring & Outreach"
+                        aria-label="Remove job from Tailoring & Outreach"
+                        disabled={isBusy}
+                        onClick={() => handleRemoveFromQueue(job.job_id)}
+                        className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-transparent text-gray-400 hover:text-red-600 hover:bg-red-50 hover:border-red-100 transition-colors cursor-pointer disabled:opacity-50"
+                      >
+                        <X className="h-4 w-4" />
+                      </button>
+                    ) : (
+                      <span className="inline-flex h-7 w-7 shrink-0" aria-hidden="true" />
+                    )}
                   </div>
                 </div>
               );

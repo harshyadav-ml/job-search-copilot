@@ -36,8 +36,8 @@ const FOOTER_COLUMNS: FooterColumn[] = [
       { label: "Wellfound", href: "https://wellfound.com", external: true },
       { label: "Remote OK", href: "https://remoteok.com", external: true },
       { label: "Naukri", href: "https://naukri.com", external: true },
-      { label: "YC Work at a Startup", href: "https://www.workatastartup.com", external: true },
-      { label: "LinkedIn Jobs", href: "https://linkedin.com/jobs", external: true },
+      { label: "Discovered feed", href: "/shortlist" },
+      { label: "Match scoring", href: "/shortlist" },
     ],
   },
   {
@@ -71,7 +71,7 @@ const FOOTER_COLUMNS: FooterColumn[] = [
       { label: "Match scoring", href: "/shortlist" },
       { label: "Resume parser", href: "/shortlist" },
       { label: "Email guardrails", href: "/jobs" },
-      { label: "System health", href: "/api/health" },
+      { label: "System health", href: "/api/health", external: true },
       { label: "Search feed", href: "/" },
     ],
   },
@@ -187,15 +187,16 @@ export function Footer() {
     window.addEventListener("pointercancel", onUp);
 
     let rafId = 0;
+    let inView = true;
     const t0 = performance.now();
     let frameCount = 0;
+    const prefersReduced =
+      typeof window !== "undefined" &&
+      window.matchMedia &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
     const tick = (now: number) => {
       const { rect, computedFs, wmRect, anchorX, ghostRestY, centers, wordY } = getMetrics();
-      const prefersReduced =
-        typeof window !== "undefined" &&
-        window.matchMedia &&
-        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
       const t = (now - t0) / 1000;
       const swayX = prefersReduced ? 0 : Math.sin(t * 1.25) * Math.min(26, computedFs * 0.11);
@@ -240,6 +241,7 @@ export function Footer() {
           "stroke-width",
           Math.max(1, (computedFs / 290) * 1.39).toFixed(2)
         );
+        cordPathRef.current.style.opacity = "1";
       }
 
       if (ghostCarrierRef.current) {
@@ -247,18 +249,20 @@ export function Footer() {
         ghostCarrierRef.current.style.transform = `translate(${lx.toFixed(1)}px, ${ghostAttachY.toFixed(1)}px) rotate(${angleRad.toFixed(4)}rad)`;
       }
 
-      if (blob1Ref.current) {
-        blob1Ref.current.style.transform = `translateX(${(Math.sin(t * 0.45) * 6).toFixed(2)}%)`;
-      }
-      if (blob2Ref.current) {
-        blob2Ref.current.style.transform = `translateX(${(Math.sin(t * 0.35 + 2.1) * 8).toFixed(2)}%)`;
-      }
-      if (blob3Ref.current) {
-        blob3Ref.current.style.transform = `translateX(${(Math.cos(t * 0.4 + 0.8) * 9).toFixed(2)}%)`;
+      if (!prefersReduced) {
+        if (blob1Ref.current) {
+          blob1Ref.current.style.transform = `translateX(${(Math.sin(t * 0.45) * 6).toFixed(2)}%)`;
+        }
+        if (blob2Ref.current) {
+          blob2Ref.current.style.transform = `translateX(${(Math.sin(t * 0.35 + 2.1) * 8).toFixed(2)}%)`;
+        }
+        if (blob3Ref.current) {
+          blob3Ref.current.style.transform = `translateX(${(Math.cos(t * 0.4 + 0.8) * 9).toFixed(2)}%)`;
+        }
       }
 
       // Update per-letter cast shadows every 2nd frame or during drag
-      if (frameCount % 2 === 0 || draggingRef.current) {
+      if (frameCount % 2 === 0 || draggingRef.current || prefersReduced) {
         for (let idx = 0; idx < WORDMARK_CHARS.length; idx++) {
           const spanEl = charRefs.current[idx];
           if (!spanEl || WORDMARK_CHARS[idx] === " ") continue;
@@ -267,12 +271,31 @@ export function Footer() {
       }
       frameCount++;
 
-      rafId = requestAnimationFrame(tick);
+      if (!prefersReduced && (inView || draggingRef.current)) {
+        rafId = requestAnimationFrame(tick);
+      } else {
+        rafId = 0;
+      }
     };
+
+    const observer =
+      typeof IntersectionObserver !== "undefined"
+        ? new IntersectionObserver(
+            (entries) => {
+              inView = entries.some((e) => e.isIntersecting);
+              if (inView && !prefersReduced && !rafId) {
+                rafId = requestAnimationFrame(tick);
+              }
+            },
+            { threshold: 0.01 }
+          )
+        : null;
+    observer?.observe(stageEl);
 
     rafId = requestAnimationFrame(tick);
     return () => {
       cancelAnimationFrame(rafId);
+      observer?.disconnect();
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onUp);
@@ -352,7 +375,7 @@ export function Footer() {
         </div>
       </div>
 
-      {/* ── 2. Backdoor-Style Illuminated Stage + Volumetric Ray Shadows ───── */}
+      {/* ── 2. Illuminated Stage + Volumetric Ray Shadows ───── */}
       <div
         ref={stageRef}
         aria-hidden="true"
@@ -418,14 +441,15 @@ export function Footer() {
           />
         </div>
 
-        {/* Dynamic Suspension Cord (centered default on SSR) */}
+        {/* Dynamic Suspension Cord */}
         <svg className="pointer-events-none absolute inset-0 z-20 size-full overflow-visible">
           <path
             ref={cordPathRef}
             fill="none"
             stroke="rgba(255,255,255,0.38)"
             strokeLinecap="round"
-            d="M 50% -40 L 50% 42"
+            d="M 0 0"
+            style={{ opacity: 0 }}
             strokeWidth="1.2"
           />
         </svg>
@@ -443,6 +467,9 @@ export function Footer() {
             role="presentation"
             onPointerDown={(e) => {
               e.preventDefault();
+              try {
+                e.currentTarget.setPointerCapture(e.pointerId);
+              } catch {}
               draggingRef.current = true;
               const stageEl = stageRef.current;
               if (stageEl) {
@@ -516,10 +543,10 @@ export function Footer() {
       <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-x-8 gap-y-2 px-5 py-6 text-[13px] text-white/40 md:px-6">
         <span>© 2026 The Closer</span>
         <span className="flex items-center gap-6">
-          <Link href="/timeline" className="transition-colors duration-150 hover:text-white">
+          <Link href="/terms" className="transition-colors duration-150 hover:text-white">
             Terms
           </Link>
-          <Link href="/timeline" className="transition-colors duration-150 hover:text-white">
+          <Link href="/privacy" className="transition-colors duration-150 hover:text-white">
             Privacy
           </Link>
         </span>

@@ -116,11 +116,11 @@ $COMPOSE up -d discovery-api discovery-worker
 # Wait for Discovery to pass its health check
 wait_healthy() {
   local service="$1"
-  local url="$2"
+  local cmd="$2"
   local max_attempts=20
   local attempt=0
   log "  Waiting for ${service} to become healthy …"
-  until curl -sf "${url}/healthz" > /dev/null 2>&1; do
+  until $COMPOSE exec -T "$service" sh -c "$cmd" > /dev/null 2>&1; do
     attempt=$((attempt + 1))
     if [[ $attempt -ge $max_attempts ]]; then
       die "${service} failed to become healthy after ${max_attempts} attempts. Aborting."
@@ -131,8 +131,7 @@ wait_healthy() {
 }
 
 if [[ "$SCRIPT_DRY_RUN" == "false" ]]; then
-  # In production, services are behind Caddy; check internal ports on the host
-  wait_healthy "discovery-api" "http://localhost:8001"
+  wait_healthy "discovery-api" "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8001/healthz')\""
 fi
 
 # ── 5. Deploy Tailoring ────────────────────────────────────────────────────────
@@ -141,7 +140,7 @@ log "Step 5/6: Deploying Tailoring (producer of evidence ledger) …"
 $COMPOSE up -d tailoring-api tailoring-worker
 
 if [[ "$SCRIPT_DRY_RUN" == "false" ]]; then
-  wait_healthy "tailoring-api" "http://localhost:8002"
+  wait_healthy "tailoring-api" "node -e \"require('http').get('http://localhost:8002/healthz',r=>{process.exit(r.statusCode===200?0:1)})\""
 fi
 
 # ── 6. Deploy Outreach ────────────────────────────────────────────────────────
@@ -151,16 +150,16 @@ log "Step 6/6: Deploying Outreach (consumer of evidence ledger) …"
 $COMPOSE up -d outreach-api outreach-worker
 
 if [[ "$SCRIPT_DRY_RUN" == "false" ]]; then
-  wait_healthy "outreach-api" "http://localhost:8003"
+  wait_healthy "outreach-api" "python -c \"import urllib.request; urllib.request.urlopen('http://localhost:8003/healthz')\""
 fi
 
 # ── 7. Smoke tests ────────────────────────────────────────────────────────────
 log "Smoke tests …"
 
 if [[ "$SCRIPT_DRY_RUN" == "false" ]]; then
-  DISCOVERY_STATUS=$(curl -sf http://localhost:8001/healthz || echo '{"status":"error"}')
-  TAILORING_STATUS=$(curl -sf http://localhost:8002/healthz || echo '{"status":"error"}')
-  OUTREACH_STATUS=$(curl -sf http://localhost:8003/healthz  || echo '{"status":"error"}')
+  DISCOVERY_STATUS=$($COMPOSE exec -T discovery-api python -c "import urllib.request; print(urllib.request.urlopen('http://localhost:8001/healthz').read().decode())" || echo '{"status":"error"}')
+  TAILORING_STATUS=$($COMPOSE exec -T tailoring-api node -e "require('http').get('http://localhost:8002/healthz',r=>{let d='';r.on('data',c=>d+=c);r.on('end',()=>console.log(d))})" || echo '{"status":"error"}')
+  OUTREACH_STATUS=$($COMPOSE exec -T outreach-api python -c "import urllib.request; print(urllib.request.urlopen('http://localhost:8003/healthz').read().decode())" || echo '{"status":"error"}')
 
   log "  discovery: ${DISCOVERY_STATUS}"
   log "  tailoring: ${TAILORING_STATUS}"

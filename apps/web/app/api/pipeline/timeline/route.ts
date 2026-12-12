@@ -14,7 +14,8 @@ export async function GET(req: NextRequest) {
   try {
     const url = new URL(req.url);
     const jobId = url.searchParams.get("job_id") || undefined;
-    const limit = parseInt(url.searchParams.get("limit") || "120", 10);
+    const rawLimit = parseInt(url.searchParams.get("limit") || "120", 10);
+    const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(1, rawLimit), 1000) : 120;
 
     const [events, pipelineJobs] = await Promise.all([
       getEventsAsync(jobId, limit),

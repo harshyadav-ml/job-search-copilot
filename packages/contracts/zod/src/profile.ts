@@ -28,6 +28,8 @@ export const ExperienceEntrySchema = z.object({
 export const ProjectEntrySchema = z.object({
   name: z.string(),
   description: z.string(),
+  dates: z.string().optional(),
+  url: z.string().optional(),
   bullets: z.array(z.string()).default([]),
   technologies: z.array(z.string()).default([]),
 });
@@ -37,17 +39,29 @@ export const EducationEntrySchema = z.object({
   degree: z.string(),
   field: z.string(),
   graduationDate: z.string(),
+  location: z.string().optional(),
   gpa: z.string().optional().default(""),
+  details: z.string().optional(),
+  url: z.string().optional(),
+});
+
+export const SkillCategorySchema = z.object({
+  category: z.string(),
+  skills: z.array(z.string()).default([]),
 });
 
 export const ResumeProfileSchema = z.object({
   contact: ContactInfoSchema,
+  headline: z.string().optional(),
   summary: z.string().default(""),
   skills: z.array(z.string()).default([]),
+  skillCategories: z.array(SkillCategorySchema).optional(),
   experience: z.array(ExperienceEntrySchema).default([]),
   projects: z.array(ProjectEntrySchema).default([]),
   education: z.array(EducationEntrySchema).default([]),
   certifications: z.array(z.string()).default([]),
+  achievements: z.array(z.string()).optional(),
+  positionsOfResponsibility: z.array(z.string()).optional(),
 });
 
 export const CandidateProfileSchema = z.object({
@@ -55,7 +69,7 @@ export const CandidateProfileSchema = z.object({
   candidate: CandidateSchema,
   resume_raw: z.string(),
   resume_format: z.enum(["text", "pdf", "json"]).default("text"),
-  resume_profile: ResumeProfileSchema.optional(),
+  resume_profile: ResumeProfileSchema.nullable().optional(),
   target_roles: z.array(z.string()).default([]),
   target_locations: z.array(z.string()).default([])
 });
@@ -65,5 +79,6 @@ export type ContactInfo = z.infer<typeof ContactInfoSchema>;
 export type ExperienceEntry = z.infer<typeof ExperienceEntrySchema>;
 export type ProjectEntry = z.infer<typeof ProjectEntrySchema>;
 export type EducationEntry = z.infer<typeof EducationEntrySchema>;
+export type SkillCategory = z.infer<typeof SkillCategorySchema>;
 export type ResumeProfile = z.infer<typeof ResumeProfileSchema>;
 export type CandidateProfile = z.infer<typeof CandidateProfileSchema>;

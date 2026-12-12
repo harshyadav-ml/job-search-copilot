@@ -71,9 +71,9 @@ export function normalize_url(rawUrl: string): string {
 
   queryEntries.sort((a, b) => {
     if (a[0] === b[0]) {
-      return a[1].localeCompare(b[1]);
+      return a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0;
     }
-    return a[0].localeCompare(b[0]);
+    return a[0] < b[0] ? -1 : 1;
   });
 
   let search = "";

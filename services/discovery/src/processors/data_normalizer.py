@@ -67,26 +67,29 @@ class DataNormalizer:
         else:
             tags = [str(t).strip().lower() for t in raw_tags if str(t).strip()]
 
-        # Ensure description is never empty
+        # Ensure description is never empty (strictly from real job fields without inventing cities/companies)
         if not clean_desc or len(clean_desc.strip()) < 15:
-            norm_title = self._normalize_title(job.get("title", "")) or "Software Engineer"
-            norm_company = self._normalize_company(job.get("company", "")) or "Technology Company"
-            norm_location = self._normalize_location(job.get("location", "")) or "Bangalore"
+            norm_title = self._normalize_title(job.get("title", "")) or "Open Role"
+            norm_company = self._normalize_company(job.get("company", ""))
+            norm_location = self._normalize_location(job.get("location", "")) or "Location Not Specified"
             norm_salary = self._normalize_salary(job.get("salary", "")) or "Not specified"
             norm_source = str(job.get("source", "job platform")).title()
-            tags_snippet = ", ".join(tags) if tags else "Software Development, Problem Solving, APIs"
-            clean_desc = (
-                f"{norm_company} is actively seeking a {norm_title} to join the team in {norm_location}.\n\n"
-                f"Position Details:\n"
-                f"- Role: {norm_title}\n"
-                f"- Company: {norm_company}\n"
-                f"- Location: {norm_location}\n"
-                f"- Relevant Skills & Stack: {tags_snippet}\n"
-                f"- Compensation: {norm_salary}\n\n"
-                f"Responsibilities & Scope:\n"
-                f"As a {norm_title} at {norm_company}, you will participate in technical implementation, architecture discussions, "
-                f"and collaborate with product and engineering stakeholders. Sourced via {norm_source}."
+            tags_snippet = ", ".join(tags) if tags else ""
+            header_line = (
+                f"{norm_company} is hiring for {norm_title} ({norm_location})."
+                if norm_company
+                else f"Hiring for {norm_title} ({norm_location})."
             )
+            detail_lines = [
+                header_line,
+                f"- Role: {norm_title}",
+                *( [f"- Company: {norm_company}"] if norm_company else [] ),
+                f"- Location: {norm_location}",
+                *( [f"- Skills: {tags_snippet}"] if tags_snippet else [] ),
+                f"- Compensation: {norm_salary}",
+                f"- Source: {norm_source}",
+            ]
+            clean_desc = "\n".join(detail_lines)
 
         # Listing contacts extracted strictly from verbatim description text
         contacts = job.get("listing_contacts")
@@ -137,13 +140,18 @@ class DataNormalizer:
         had_html = False
         raw = text
 
-        # Check if text contains HTML tags
-        if "<" in raw and ">" in raw:
+        # Only invoke HTML parser when actual HTML/XML markup tags are present (never on plain math `<`/`>` bounds)
+        if re.search(r"<\/?[a-zA-Z][^>]*>", raw):
             try:
                 soup = BeautifulSoup(raw, "html.parser")
-                # Replace <br>, <p>, <li> with newlines to keep structure
-                for br in soup.find_all(["br", "p", "div", "li"]):
-                    br.replace_with(f"\n{br.get_text()}\n")
+                for br in list(soup.find_all("br")):
+                    br.replace_with("\n")
+                for li in list(soup.find_all("li")):
+                    li.insert_before("\n- ")
+                    li.insert_after("\n")
+                for blk in list(soup.find_all(["p", "div", "h1", "h2", "h3", "h4", "tr", "ul", "ol"])):
+                    blk.insert_before("\n")
+                    blk.insert_after("\n")
                 raw = soup.get_text()
                 had_html = True
             except Exception:
@@ -172,7 +180,7 @@ class DataNormalizer:
 
         # Recombine lines with clean paragraph breaks (max 2 consecutive newlines)
         result = "\n".join(lines).strip()
-        return result, True
+        return result, had_html
 
     def _normalize_title(self, title: str) -> str:
         """Normalize job title."""
@@ -255,8 +263,15 @@ class DataNormalizer:
         t = (title or "").strip()
         c = (company or "").strip()
 
-        # Handle placeholders or empty values
-        if not raw or raw in ("#", "/", "null", "undefined") or "example.com" in raw.lower() or "placeholder" in raw.lower():
+        # Handle placeholders, unsafe schemes, or empty values
+        lower_raw = raw.lower()
+        if (
+            not raw
+            or raw in ("#", "/", "null", "undefined")
+            or lower_raw.startswith(("javascript:", "data:", "vbscript:"))
+            or "example.com" in lower_raw
+            or "placeholder" in lower_raw
+        ):
             return self._build_platform_fallback_url(src, t, c)
 
         # Handle protocol-relative URL

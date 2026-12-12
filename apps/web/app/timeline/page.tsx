@@ -18,6 +18,7 @@ import {
   FileText,
   Mail,
   Send,
+  Shield,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -149,10 +150,33 @@ function describeEvent(evt: TimelineEvent): {
     };
   }
   if (t === "email.drafted" || t === "email.sent") {
+    const isDry = p.dry_run === true;
+    const baseDetail = typeof p.recipient_email === "string" && p.recipient_email ? p.recipient_email : "Completed";
     return {
       category: "email",
-      label: `${t === "email.sent" ? "Sent email" : "Saved Gmail draft"} for ${role}`,
-      detail: typeof p.recipient_email === "string" && p.recipient_email ? p.recipient_email : "Completed",
+      label: `${t === "email.sent" ? (isDry ? "Simulated email (Dry Run)" : "Sent email") : (isDry ? "Simulated Gmail draft (Dry Run)" : "Saved Gmail draft")} for ${role}`,
+      detail: baseDetail,
+    };
+  }
+  if (t === "email.failed") {
+    const errText =
+      evt.error && typeof evt.error === "object" && "message" in evt.error
+        ? String((evt.error as { message?: unknown }).message || "Delivery failed")
+        : "Delivery failed";
+    return { category: "email", label: `Outreach failed for ${role}`, detail: errText };
+  }
+  if (t === "contact.opted_out") {
+    return {
+      category: "cleanup",
+      label: `Opt-out recorded${p.email ? ` (${p.email})` : ""}`,
+      detail: typeof p.reason === "string" && p.reason ? p.reason : "Recipient suppressed",
+    };
+  }
+  if (t === "pipeline.run_aborted") {
+    return {
+      category: "cleanup",
+      label: "Pipeline run stopped",
+      detail: typeof p.reason === "string" ? p.reason : "Guardrail triggered",
     };
   }
   if (t === "email.skipped") {
@@ -229,16 +253,18 @@ export default function TimelinePage() {
   const { isSearching, progressText, searchStatus } = usePipeline();
   const [events, setEvents] = useState<TimelineEvent[]>([]);
   const [journeys, setJourneys] = useState<JobJourney[]>([]);
-  const [feedFilter, setFeedFilter] = useState<"all" | "search" | "resume" | "composed" | "email" | "all_emails">("all");
+  const [feedFilter, setFeedFilter] = useState<"all" | "search" | "resume" | "composed" | "email">("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
-  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [exportingCsv, setExportingCsv] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const liveRefreshRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const wasSearchingRef = useRef(false);
 
-  const fetchTimeline = async () => {
+  const fetchTimeline = async (isManual = false) => {
+    if (isManual) setRefreshing(true);
     try {
       const res = await fetch("/api/pipeline/timeline?limit=150", { cache: "no-store" });
       if (res.status === 401) {
@@ -249,67 +275,80 @@ export default function TimelinePage() {
         setErrorBanner("Rate limit reached while refreshing timeline. Please wait a moment.");
         return;
       }
-      if (res.ok) {
-        const data = await res.json();
-        setEvents(data.events || []);
-        setJourneys(data.journeys || []);
+      if (!res.ok) {
+        setErrorBanner(`Could not load timeline (HTTP ${res.status}).`);
+        return;
       }
-    } catch {
-      // Safe catch
+      const data = await res.json();
+      setEvents(data.events || []);
+      setJourneys(data.journeys || []);
+    } catch (err) {
+      setErrorBanner((err as Error).message || "Network error while loading timeline.");
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
   };
 
   useEffect(() => {
     fetchTimeline();
-  }, []);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (isSearching) {
-      liveRefreshRef.current = setInterval(fetchTimeline, 5000);
-    } else if (liveRefreshRef.current) {
-      clearInterval(liveRefreshRef.current);
-      liveRefreshRef.current = null;
+      wasSearchingRef.current = true;
+      liveRefreshRef.current = setInterval(() => fetchTimeline(), 5000);
+    } else {
+      if (liveRefreshRef.current) {
+        clearInterval(liveRefreshRef.current);
+        liveRefreshRef.current = null;
+      }
+      if (wasSearchingRef.current) {
+        wasSearchingRef.current = false;
+        fetchTimeline();
+      }
     }
     return () => {
       if (liveRefreshRef.current) clearInterval(liveRefreshRef.current);
     };
   }, [isSearching]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const activeJourneys = journeys.filter((j) => j.state !== "skipped");
+  const cleanEvents = events.filter((e) => !e.job_id?.startsWith("job_test_"));
+  const activeJourneys = journeys.filter((j) => j.state !== "skipped" && !j.job_id.startsWith("job_test_"));
 
-  const searchesRunCount = events.filter((e) => e.type === "search.completed").length;
+  const searchesRunCount = cleanEvents.filter((e) => e.type === "search.completed").length;
   const resumesTailoredCount = Math.max(
     activeJourneys.filter((j) =>
       ["tailored", "review_complete", "composed", "compose_blocked", "approved", "drafted", "sent", "replied"].includes(
         j.state
       )
     ).length,
-    new Set(events.filter((e) => e.type === "tailor.completed" && e.job_id).map((e) => e.job_id)).size
+    new Set(cleanEvents.filter((e) => e.type === "tailor.completed" && e.job_id).map((e) => e.job_id)).size
   );
   const emailsDraftedCount = Math.max(
     activeJourneys.filter((j) => ["composed", "approved", "drafted", "sent", "replied"].includes(j.state)).length,
     new Set(
-      events
+      cleanEvents
         .filter((e) => (e.type === "email.composed" || e.type === "email.drafted") && e.job_id)
         .map((e) => e.job_id)
     ).size
   );
   const emailsSentCount = Math.max(
     activeJourneys.filter((j) => j.state === "sent" || j.state === "replied").length,
-    events.filter((e) => e.type === "email.sent").length
+    new Set(
+      cleanEvents
+        .filter((e) => e.type === "email.sent" && e.payload?.dry_run !== true && e.job_id)
+        .map((e) => e.job_id)
+    ).size
   );
 
   const qLower = searchQuery.trim().toLowerCase();
 
-  const dayBuckets = buildDayBuckets(events)
+  const dayBuckets = buildDayBuckets(cleanEvents)
     .map((bucket) => ({
       ...bucket,
       entries: bucket.entries.filter((entry) => {
-        if (feedFilter === "all_emails") {
-          if (entry.category !== "composed" && entry.category !== "email") return false;
-        } else if (feedFilter !== "all" && entry.category !== feedFilter) {
+        if (feedFilter !== "all" && entry.category !== feedFilter) {
           return false;
         }
         if (!qLower) return true;
@@ -326,42 +365,6 @@ export default function TimelinePage() {
       else next.add(id);
       return next;
     });
-  };
-
-  const handleDeleteEvents = async (groupId: string, eventIds: string[]) => {
-    setDeletingId(groupId);
-    setErrorBanner(null);
-    try {
-      const res = await fetch("/api/pipeline/timeline", {
-        method: "DELETE",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ event_ids: eventIds }),
-      });
-      if (res.status === 401) {
-        router.push("/unlock");
-        return;
-      }
-      if (res.ok) {
-        const idSet = new Set(eventIds);
-        setEvents((prev) => prev.filter((e) => !idSet.has(e.event_id)));
-      } else {
-        const err = await res.json().catch(() => null);
-        if (res.status === 409) {
-          setErrorBanner(
-            err?.error?.message ||
-              "Audit timeline events are immutable and cannot be deleted."
-          );
-        } else if (res.status === 429) {
-          setErrorBanner("Too many delete requests. Please wait a moment and try again.");
-        } else {
-          setErrorBanner(err?.error?.message || `Could not delete event (HTTP ${res.status}).`);
-        }
-      }
-    } catch (err) {
-      setErrorBanner((err as Error).message || "Failed to delete timeline event.");
-    } finally {
-      setDeletingId(null);
-    }
   };
 
   const handleExportCsv = async () => {
@@ -382,11 +385,14 @@ export default function TimelinePage() {
         );
         return;
       }
+      const disp = res.headers.get("Content-Disposition") || "";
+      const filenameMatch = disp.match(/filename="?([^"]+)"?/i);
+      const downloadFilename = filenameMatch?.[1] || `outreach_timeline_${Date.now()}.csv`;
       const blob = await res.blob();
       const url = window.URL.createObjectURL(blob);
       const link = document.createElement("a");
       link.href = url;
-      link.download = "pipeline-export.csv";
+      link.download = downloadFilename;
       document.body.appendChild(link);
       link.click();
       link.remove();
@@ -412,18 +418,23 @@ export default function TimelinePage() {
         </div>
 
         <div className="flex items-center gap-2.5">
+          <span
+            title="Audit log entries are append-only for compliance and cannot be altered or deleted."
+            className="hidden sm:inline-flex items-center gap-1.5 rounded-full border border-gray-200 bg-gray-50 px-3 py-1 text-[11px] font-medium text-gray-600"
+          >
+            <Shield className="h-3 w-3 text-emerald-600" /> Append-only audit log
+          </span>
           <Button
             variant="outline"
             size="sm"
             onClick={() => {
               setErrorBanner(null);
-              setLoading(true);
-              fetchTimeline();
+              fetchTimeline(true);
             }}
-            disabled={loading}
+            disabled={loading || refreshing}
             className="gap-1.5 text-xs rounded-full"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} /> Refresh
+            <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} /> Refresh
           </Button>
           <Button
             variant="default"
@@ -716,26 +727,6 @@ export default function TimelinePage() {
                                     )}
                                   </button>
                                 )}
-
-                                <button
-                                  type="button"
-                                  title={isMulti ? `Permanently delete all ${entry.items.length} events` : "Permanently delete event"}
-                                  aria-label="Delete timeline item"
-                                  disabled={deletingId === entry.id}
-                                  onClick={() =>
-                                    handleDeleteEvents(
-                                      entry.id,
-                                      entry.items.map((i) => i.event_id)
-                                    )
-                                  }
-                                  className="inline-flex h-6 w-6 items-center justify-center rounded-md text-gray-400 hover:text-red-600 hover:bg-red-50 transition-colors cursor-pointer disabled:opacity-50"
-                                >
-                                  {deletingId === entry.id ? (
-                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                  ) : (
-                                    <Trash2 className="h-3.5 w-3.5" />
-                                  )}
-                                </button>
                               </div>
                             </div>
                           </div>
@@ -754,15 +745,6 @@ export default function TimelinePage() {
                                         Open <ArrowUpRight className="h-3 w-3" />
                                       </Link>
                                     )}
-                                    <button
-                                      type="button"
-                                      title="Delete this event"
-                                      disabled={deletingId === item.event_id}
-                                      onClick={() => handleDeleteEvents(item.event_id, [item.event_id])}
-                                      className="p-1 rounded text-gray-400 hover:text-red-600 hover:bg-red-50 cursor-pointer disabled:opacity-50"
-                                    >
-                                      <Trash2 className="h-3 w-3" />
-                                    </button>
                                   </div>
                                 </div>
                               ))}

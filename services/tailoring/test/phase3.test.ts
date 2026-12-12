@@ -1168,4 +1168,171 @@ test("BUG-02 & BUG-04: Zod v3 alignment enables callGroq ZodError retry feedback
   }
 });
 
+test("Heuristics flag fabricated peer/teammate collaboration claims on solo project bullets", async () => {
+  const { checkBulletHeuristics } = await import("../lib/heuristics.js");
+  const orig = "Built an end-to-end classification pipeline on 5,000+ hearing-test records using Gaussian Naive Bayes.";
+  const fabricated = "Designed a classification pipeline collaborating with peers and teammates on 5,000+ hearing-test records.";
+  const honest = "Built an end-to-end classification pipeline on 5,000+ hearing-test records using Gaussian Naive Bayes and Scikit-learn.";
+
+  const badRes = checkBulletHeuristics(orig, fabricated, ["Python", "Scikit-learn", "Gaussian Naive Bayes"]);
+  assert.equal(badRes.valid, false);
+  assert.ok(badRes.riskFlag.includes("unverified-collaboration"));
+
+  const okRes = checkBulletHeuristics(orig, honest, ["Python", "Scikit-learn", "Gaussian Naive Bayes"]);
+  assert.equal(okRes.valid, true);
+  assert.equal(okRes.riskFlag, "");
+});
+
+test("matchJobs cache separates jobs sharing a job_id when title or description changes", async () => {
+  const { matchJobs: runMatchJobs, createCandidateProfile: createProf } = await import("../lib/orchestrator.js");
+  const prof = await createProf({
+    candidate: { name: "Cache Tester", email: "cache@example.com" },
+    resume_raw: SAMPLE_RESUME,
+    resume_format: "text",
+  });
+
+  const sharedJobId = "job_cache_collision_check";
+  const m1 = await runMatchJobs({
+    schema_version: "1.0",
+    profile_id: prof.profile_id,
+    jobs: [
+      {
+        job_id: sharedJobId,
+        title: "Senior Python Backend Engineer",
+        company: "Acme",
+        description: "Requires Python, FastAPI, PostgreSQL, TypeScript, React, Docker.",
+      },
+    ],
+  });
+  const m2 = await runMatchJobs({
+    schema_version: "1.0",
+    profile_id: prof.profile_id,
+    jobs: [
+      {
+        job_id: sharedJobId,
+        title: "Rust Embedded Firmware Lead",
+        company: "Acme",
+        description: "Requires Rust, Embedded C, RTOS, VHDL, Verilog, FPGA.",
+      },
+    ],
+  });
+
+  assert.notEqual(
+    m1.results[0].match_score,
+    m2.results[0].match_score,
+    "Same job_id with different JD content must not return stale cached score"
+  );
+  assert.ok(m1.results[0].match_score > m2.results[0].match_score);
+});
+
+test("callGroq recovers from 400 json_validate_failed without response_format and respects model 429 cooldown", async () => {
+  const { callGroq } = await import("../lib/groq.js");
+  const { MatchScoreSchema } = await import("@copilot/contracts");
+
+  const seenRequests: Array<{ model: string; hasResponseFormat: boolean; maxTokens: number }> = [];
+  let attemptIdx = 0;
+  const fakeClient = {
+    chat: {
+      completions: {
+        create: async (args: any) => {
+          attemptIdx++;
+          seenRequests.push({
+            model: args.model,
+            hasResponseFormat: Boolean(args.response_format),
+            maxTokens: args.max_tokens,
+          });
+          if (attemptIdx === 1) {
+            const err = new Error("400 json_validate_failed: Failed to generate JSON") as Error & { status?: number };
+            err.status = 400;
+            throw err;
+          }
+          return {
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    overallScore: 84,
+                    skillCoverageScore: 85,
+                    responsibilityAlignmentScore: 80,
+                    keywordScore: 85,
+                    seniorityScore: 85,
+                    criticalMissingRequirements: [],
+                    explanation: "Recovered without response_format.",
+                  }),
+                },
+              },
+            ],
+          };
+        },
+      },
+    },
+  } as any;
+
+  const recovered = await callGroq("sys", "user prompt", MatchScoreSchema, {
+    model: "openai/gpt-oss-120b",
+    maxTokens: 2048,
+    maxRetries: 2,
+    client: fakeClient,
+  });
+  assert.equal(recovered.overallScore, 84);
+  assert.equal(seenRequests.length, 2);
+  assert.equal(seenRequests[0].hasResponseFormat, true);
+  assert.equal(seenRequests[0].maxTokens, 4096);
+  assert.equal(seenRequests[1].hasResponseFormat, false);
+
+  // Per-model 429 switches immediately to healthy fallback model without sleeping
+  const modelOrder: string[] = [];
+  const rateLimitClient = {
+    chat: {
+      completions: {
+        create: async (args: any) => {
+          modelOrder.push(args.model);
+          if (args.model === "test-rate-limited-model") {
+            const err = new Error("Rate limit reached (TPD)") as Error & { status?: number };
+            err.status = 429;
+            throw err;
+          }
+          return {
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    overallScore: 78,
+                    skillCoverageScore: 80,
+                    responsibilityAlignmentScore: 75,
+                    keywordScore: 78,
+                    seniorityScore: 80,
+                    criticalMissingRequirements: [],
+                    explanation: "Fallback model succeeded.",
+                  }),
+                },
+              },
+            ],
+          };
+        },
+      },
+    },
+  } as any;
+
+  const fallbackRes = await callGroq("sys", "user prompt", MatchScoreSchema, {
+    model: "test-rate-limited-model",
+    client: rateLimitClient,
+  });
+  assert.equal(fallbackRes.overallScore, 78);
+  assert.deepEqual(modelOrder, ["test-rate-limited-model", "openai/gpt-oss-120b"]);
+});
+
+test("resolveExportBaseDir falls back to writable var/exports when FILE_STORAGE_PATH is unwritable", async () => {
+  const { resolveExportBaseDir } = await import("../lib/pdf-server.js");
+  const prevStorage = process.env.FILE_STORAGE_PATH;
+  try {
+    process.env.FILE_STORAGE_PATH = "/dev/null/unwritable_exports";
+    const resolved = resolveExportBaseDir();
+    assert.ok(resolved.endsWith(path.join("var", "exports")), `Unexpected resolved path: ${resolved}`);
+  } finally {
+    if (prevStorage === undefined) delete process.env.FILE_STORAGE_PATH;
+    else process.env.FILE_STORAGE_PATH = prevStorage;
+  }
+});
+
 

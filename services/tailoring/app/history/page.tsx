@@ -58,10 +58,19 @@ function ImprovementBadge({ delta }: { delta: number }) {
 }
 
 export default async function HistoryPage() {
-  const records = await db.tailoringRunRecord.findMany({
-    orderBy: { createdAt: "desc" },
-    take: 50,
-  });
+  let records: RunRecord[] = [];
+  try {
+    const rawRecords = await db.tailoringRunRecord.findMany({
+      orderBy: { createdAt: "desc" },
+      take: 50,
+    });
+    if (Array.isArray(rawRecords)) {
+      records = rawRecords;
+    }
+  } catch (err) {
+    console.warn("[history] Failed to load tailoring history:", err);
+    records = [];
+  }
 
   return (
     <main className="min-h-screen max-w-4xl mx-auto px-6 py-10 page-enter">

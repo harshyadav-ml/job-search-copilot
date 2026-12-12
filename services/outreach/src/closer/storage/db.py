@@ -20,7 +20,15 @@ from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("closer.storage.db")
 
-_REPO_ROOT = Path(__file__).resolve().parents[5]
+def _find_repo_root() -> Path:
+    resolved = Path(__file__).resolve()
+    for p in resolved.parents:
+        if (p / "db" / "schema_sqlite.sql").exists():
+            return p
+    return resolved.parents[min(3, len(resolved.parents) - 1)]
+
+
+_REPO_ROOT = _find_repo_root()
 _SCHEMA_SQLITE_PATH = _REPO_ROOT / "db" / "schema_sqlite.sql"
 _PG_COOLDOWN_UNTIL: float = 0.0
 _PG_LOCK = threading.Lock()
@@ -94,7 +102,10 @@ def _resolve_sqlite_path(db_url: str = "") -> str:
     return sqlite_path
 
 
-def _ensure_sqlite_schema(conn: sqlite3.Connection) -> None:
+_MIGRATED_SQLITE_PATHS: set = set()
+
+
+def _ensure_sqlite_schema(conn: sqlite3.Connection, db_path: str = "") -> None:
     conn.executescript("""
     CREATE TABLE IF NOT EXISTS optouts (
         email TEXT PRIMARY KEY,
@@ -143,6 +154,22 @@ def _ensure_sqlite_schema(conn: sqlite3.Connection) -> None:
     CREATE INDEX IF NOT EXISTS idx_outreach_attempts_idempotency_key
         ON outreach_attempts(idempotency_key);
     """)
+    cache_key = db_path or str(id(conn))
+    if db_path != ":memory:" and cache_key not in _MIGRATED_SQLITE_PATHS:
+        _MIGRATED_SQLITE_PATHS.add(cache_key)
+        _migrate_sqlite_outreach_attempts_pending(conn)
+    elif db_path == ":memory:":
+        _migrate_sqlite_outreach_attempts_pending(conn)
+
+
+def _is_unique_violation(exc: Exception) -> bool:
+    if isinstance(exc, sqlite3.IntegrityError):
+        return "unique" in str(exc).lower()
+    mod = getattr(type(exc), "__module__", "")
+    name = type(exc).__name__
+    if "psycopg" in mod and "UniqueViolation" in name:
+        return True
+    return getattr(exc, "sqlstate", None) == "23505"
 
 
 class DuplicateSendError(RuntimeError):
@@ -171,7 +198,7 @@ def _get_sqlite_connection(db_url: str = "") -> sqlite3.Connection:
     conn = sqlite3.connect(sqlite_path, timeout=10.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = OFF;")  # Allows isolated service unit tests & resilient cross-service writes
-    _ensure_sqlite_schema(conn)
+    _ensure_sqlite_schema(conn, db_path=sqlite_path)
     return conn
 
 
@@ -184,7 +211,18 @@ def _get_connection():
             cached = getattr(_PG_LOCAL, "conn", None)
             cached_url = getattr(_PG_LOCAL, "db_url", None)
             if cached is not None and cached_url == db_url and not getattr(cached, "closed", True):
-                return _ReusablePgConn(cached)
+                try:
+                    # Recover or discard aborted/stale connections before returning to callers
+                    tx_status = getattr(getattr(cached, "info", None), "transaction_status", None)
+                    if tx_status is not None and int(tx_status) == 3:  # INERROR
+                        cached.rollback()
+                    return _ReusablePgConn(cached)
+                except Exception:
+                    try:
+                        cached.close()
+                    except Exception:
+                        pass
+                    _PG_LOCAL.conn = None
             raw_conn = psycopg.connect(
                 db_url,
                 row_factory=dict_row,
@@ -244,8 +282,65 @@ def init_db() -> None:
                 conn.executescript(schema_sql)
             else:
                 _ensure_sqlite_schema(conn)
+            _migrate_sqlite_outreach_attempts_pending(conn)
     except Exception as exc:
         logger.warning(f"Error initializing outreach db: {exc}")
+
+
+def _migrate_sqlite_outreach_attempts_pending(conn: Any) -> None:
+    """Rebuild existing SQLite outreach_attempts if its CHECK constraint lacks 'pending'."""
+    if _is_postgres(conn):
+        return
+    try:
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='outreach_attempts';"
+        ).fetchone()
+        ddl = (row[0] if row and not isinstance(row, dict) else (row["sql"] if row else "")) or ""
+        if "CHECK" in ddl.upper() and "'pending'" not in ddl:
+            prev_fk = conn.execute("PRAGMA foreign_keys;").fetchone()
+            restore_fk_on = bool(prev_fk and prev_fk[0])
+            conn.executescript("""
+                PRAGMA foreign_keys = OFF;
+                BEGIN TRANSACTION;
+                CREATE TABLE outreach_attempts_new (
+                    attempt_id TEXT PRIMARY KEY,
+                    draft_id TEXT NOT NULL REFERENCES outreach_drafts(draft_id) ON DELETE CASCADE,
+                    status TEXT NOT NULL CHECK (status IN ('pending', 'dry_run', 'drafted', 'sent', 'skipped', 'failed', 'opted_out', 'skipped_duplicate', 'skipped_limit')),
+                    provider TEXT CHECK (provider IN ('gmail_api', 'smtp') OR provider IS NULL),
+                    provider_message_id TEXT,
+                    provider_draft_id TEXT,
+                    dry_run BOOLEAN NOT NULL DEFAULT 1,
+                    sender_alignment TEXT,
+                    error TEXT,
+                    idempotency_key TEXT,
+                    timestamp TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                INSERT INTO outreach_attempts_new (
+                    attempt_id, draft_id, status, provider, provider_message_id,
+                    provider_draft_id, dry_run, sender_alignment, error, idempotency_key, timestamp
+                )
+                SELECT
+                    attempt_id, draft_id, status, provider, provider_message_id,
+                    provider_draft_id, dry_run, sender_alignment, error, idempotency_key, timestamp
+                FROM outreach_attempts;
+                DROP TABLE outreach_attempts;
+                ALTER TABLE outreach_attempts_new RENAME TO outreach_attempts;
+                CREATE UNIQUE INDEX IF NOT EXISTS one_send_per_draft
+                    ON outreach_attempts(draft_id) WHERE status = 'sent';
+                CREATE INDEX IF NOT EXISTS idx_outreach_attempts_draft_id
+                    ON outreach_attempts(draft_id);
+                CREATE INDEX IF NOT EXISTS idx_outreach_attempts_status_ts
+                    ON outreach_attempts(status, timestamp);
+                CREATE INDEX IF NOT EXISTS idx_outreach_attempts_draft_status
+                    ON outreach_attempts(draft_id, status);
+                CREATE INDEX IF NOT EXISTS idx_outreach_attempts_idempotency_key
+                    ON outreach_attempts(idempotency_key);
+                COMMIT;
+            """)
+            if restore_fk_on:
+                conn.execute("PRAGMA foreign_keys = ON;")
+    except Exception as exc:
+        logger.debug("SQLite outreach_attempts pending migration skipped: %s", exc)
 
 
 # ── Optouts ────────────────────────────────────────────────────────────
@@ -260,8 +355,8 @@ def is_email_opted_out(email: str) -> bool:
             cur = _execute(conn, "SELECT 1 FROM optouts WHERE LOWER(email) = LOWER(?) LIMIT 1;", (norm_email,))
             return cur.fetchone() is not None
     except Exception as exc:
-        logger.warning(f"Error checking optout for {email}: {exc}")
-        return False
+        logger.error(f"Error checking optout for {email} (failing closed): {exc}")
+        return True
 
 
 def add_optout(email: str, reason: Optional[str] = None) -> bool:
@@ -405,10 +500,14 @@ def save_draft(
     validation: Dict[str, Any] = None,
     guards: Optional[Dict[str, Any]] = None,
     generation_count: int = 1,
+    compose_context: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Insert or update outreach draft."""
     val_json = json.dumps(validation, default=str)
-    guards_json = json.dumps(guards, default=str) if guards else "{}"
+    guards_payload = dict(guards) if isinstance(guards, dict) else {}
+    if compose_context:
+        guards_payload["_compose_context"] = compose_context
+    guards_json = json.dumps(guards_payload, default=str) if guards_payload else "{}"
     now_iso = datetime.now(timezone.utc).isoformat()
     db_url = os.environ.get("DATABASE_URL", "")
     params = (
@@ -479,6 +578,13 @@ def get_draft(draft_id: str) -> Optional[Dict[str, Any]]:
     db_url = os.environ.get("DATABASE_URL", "")
 
     def _map_draft(row: Any) -> Dict[str, Any]:
+        guards_raw = _safe_json_parse(row["guards"])
+        compose_ctx = {}
+        if isinstance(guards_raw, dict):
+            guards_raw = dict(guards_raw)
+            ctx = guards_raw.pop("_compose_context", None)
+            if isinstance(ctx, dict):
+                compose_ctx = ctx
         return {
             "draft_id": row["draft_id"],
             "job_id": row["job_id"],
@@ -492,7 +598,8 @@ def get_draft(draft_id: str) -> Optional[Dict[str, Any]]:
             "generation_mode": row["generation_mode"],
             "fallback_used": bool(row["fallback_used"]),
             "validation": _safe_json_parse(row["validation"]),
-            "guards": _safe_json_parse(row["guards"]),
+            "guards": guards_raw,
+            "compose_context": compose_ctx,
             "generation_count": row["generation_count"],
             "created_at": row["created_at"],
             "updated_at": row["updated_at"],
@@ -702,11 +809,21 @@ def _claim_pending_sqlite(
         sconn.execute(sql, params)
         sconn.commit()
         return ("claimed", {})
-    except Exception:
+    except DuplicateSendError:
         try:
             sconn.rollback()
         except Exception:
             pass
+        raise
+    except Exception as exc:
+        try:
+            sconn.rollback()
+        except Exception:
+            pass
+        if _is_unique_violation(exc):
+            raise DuplicateSendError(
+                f"Duplicate send blocked by database constraint for draft '{draft_id}'."
+            ) from exc
         raise
     finally:
         sconn.close()
@@ -754,6 +871,32 @@ def claim_pending_attempt(
                             "SELECT draft_id FROM outreach_drafts WHERE draft_id = %s FOR UPDATE;",
                             (draft_id,),
                         )
+                        if cur.fetchone() is None:
+                            # Sync SQLite-only draft into Postgres before FK-checked attempt insert
+                            with _get_sqlite_connection(db_url) as sconn:
+                                srow = sconn.execute(
+                                    "SELECT * FROM outreach_drafts WHERE draft_id = ? LIMIT 1;",
+                                    (draft_id,),
+                                ).fetchone()
+                                if srow:
+                                    _ensure_pg_parent_records(conn, srow["job_id"], run_id=srow["run_id"], ledger_json=json.dumps({}))
+                                    cur.execute(
+                                        """
+                                        INSERT INTO outreach_drafts (
+                                            draft_id, job_id, run_id, recipient_email, recipient_name, recipient_origin,
+                                            subject, body, word_count, generation_mode, fallback_used, validation, guards,
+                                            generation_count, created_at, updated_at
+                                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                                        ON CONFLICT (draft_id) DO NOTHING;
+                                        """,
+                                        (
+                                            srow["draft_id"], srow["job_id"], srow["run_id"], srow["recipient_email"],
+                                            srow["recipient_name"], srow["recipient_origin"], srow["subject"], srow["body"],
+                                            srow["word_count"], srow["generation_mode"], bool(srow["fallback_used"]),
+                                            srow["validation"], srow["guards"], srow["generation_count"],
+                                            srow["created_at"], srow["updated_at"],
+                                        ),
+                                    )
                         if idempotency_key:
                             cur.execute(
                                 "SELECT * FROM outreach_attempts WHERE idempotency_key = %s LIMIT 1;",
@@ -789,7 +932,7 @@ def claim_pending_attempt(
             except DuplicateSendError:
                 raise
             except Exception as exc:
-                if _is_integrity_error(exc):
+                if _is_unique_violation(exc):
                     raise DuplicateSendError(f"Duplicate send blocked by database constraint for draft '{draft_id}'.") from exc
                 _mark_pg_unreachable(exc)
 
@@ -1055,7 +1198,8 @@ def _row_to_attempt(row: Any) -> Dict[str, Any]:
 
 def has_recent_attempt(recipient_email: str, days: int = 30) -> bool:
     """
-    Check if recipient has a 'sent', 'drafted', or active 'pending' attempt within N days.
+    Check if recipient has a 'sent' or active 'pending' attempt within N days.
+    Drafted messages ('drafted') do not block subsequent live sends.
     Deterministically checks SQLite fallback if Postgres fails; fails closed (returns True)
     if database verification cannot complete.
     """
@@ -1068,7 +1212,7 @@ def has_recent_attempt(recipient_email: str, days: int = 30) -> bool:
         FROM outreach_attempts a
         JOIN outreach_drafts d ON a.draft_id = d.draft_id
         WHERE LOWER(d.recipient_email) = LOWER(?)
-          AND a.status IN ('sent', 'drafted', 'pending')
+          AND a.status IN ('sent', 'pending')
           AND a.timestamp >= ?
         LIMIT 1;
     """

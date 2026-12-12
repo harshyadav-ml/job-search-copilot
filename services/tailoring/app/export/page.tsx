@@ -10,6 +10,7 @@ import ReviewGate from "@/components/ReviewGate";
 import ErrorBanner from "@/components/ErrorBanner";
 import { ArrowLeft, Download } from "lucide-react";
 import Link from "next/link";
+import { buildExportFilename } from "@copilot/pdf/checks";
 
 // NOTE: @react-pdf/renderer uses browser-only APIs (canvas, Blob, etc.).
 // Do NOT import it at module level — it crashes during Next.js SSR even on
@@ -65,8 +66,12 @@ export default function ExportPage() {
         import("@/components/pdf/TailoredResumePDF"),
       ]);
       const blob = await pdf(<TailoredResumePDF run={tailoringRun} />).toBlob();
-      const safeCompany = tailoringRun.jdProfile.company.replace(/[^a-zA-Z0-9]/g, "-");
-      downloadBlob(blob, `Tailored_Resume_${safeCompany}.pdf`);
+      const targetName = buildExportFilename(
+        tailoringRun.resumeProfile?.contact?.name,
+        tailoringRun.jdProfile?.jobTitle,
+        "tailored"
+      );
+      downloadBlob(blob, targetName);
     } catch (err) {
       console.error("PDF generation failed:", err);
       const message = err instanceof Error ? err.message : "Unknown error";
@@ -83,8 +88,12 @@ export default function ExportPage() {
         import("@/components/pdf/ComparisonPDF"),
       ]);
       const blob = await pdf(<ComparisonPDF run={tailoringRun} />).toBlob();
-      const safeCompany = tailoringRun.jdProfile.company.replace(/[^a-zA-Z0-9]/g, "-");
-      downloadBlob(blob, `Comparison_Report_${safeCompany}.pdf`);
+      const targetName = buildExportFilename(
+        tailoringRun.resumeProfile?.contact?.name,
+        tailoringRun.jdProfile?.jobTitle,
+        "comparison"
+      );
+      downloadBlob(blob, targetName);
     } catch (err) {
       console.error("Comparison PDF generation failed:", err);
       const message = err instanceof Error ? err.message : "Unknown error";

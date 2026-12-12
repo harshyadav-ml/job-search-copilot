@@ -256,3 +256,111 @@ def test_format_date_and_salary():
     assert len(scraper._format_date("2 days ago")) == 10
     assert scraper._format_salary("") == "Not specified"
     assert "5,00,000" in scraper._format_salary("₹5,00,000 per annum")
+
+
+def test_naukri_parses_internship_tuple_and_skill_tags():
+    scraper = NaukriScraper()
+    html = """
+    <div class="srp-jobtuple-wrapper" data-job-id="180626502541">
+      <div class="cust-job-tuple internship-tuple">
+        <div class="row1"><h2><a class="title" href="/job-listings-junior-ai-123">Junior AI Developer</a></h2></div>
+        <div class="row2"><a class="comp-name">Dentsu Webchutney</a></div>
+        <div class="row3">
+          <span class="exp-wrap">No fixed duration</span>
+          <span class="sal-wrap">Unpaid</span>
+          <span class="loc-wrap">Bengaluru</span>
+        </div>
+        <div class="row5"><ul class="tags-gt"><li class="tag-li">Python</li><li class="tag-li">ML</li></ul></div>
+        <div class="row6"><span class="job-post-day">Starts in 1-3 months</span></div>
+      </div>
+    </div>
+    """
+    card = BeautifulSoup(html, "html.parser").find("div", class_="srp-jobtuple-wrapper")
+    job = scraper._parse_job_card(card)
+    assert job is not None
+    assert job.job_type == "internship"
+    assert "python" in job.tags
+    assert "ml" in job.tags
+
+
+def test_naukri_firecrawl_prefers_v2_scrape():
+    scraper = NaukriScraper()
+    fake_v2 = MagicMock()
+    fake_v2.scrape.return_value = MagicMock(
+        html='<div class="srp-jobtuple-wrapper"><a class="title" href="/job-listings-ml-1">ML Intern</a><a class="comp-name">Acme</a><span class="loc-wrap">Bengaluru</span></div>'
+    )
+    del fake_v2.scrape_url
+    with patch.dict("os.environ", {"FIRECRAWL_API_KEY": "fc-test-key"}), \
+         patch("firecrawl.FirecrawlApp", return_value=fake_v2):
+        jobs = scraper._scrape_with_firecrawl("https://www.naukri.com/machine-learning-intern-jobs-in-bangalore")
+    assert len(jobs) == 1
+    assert jobs[0].title == "ML Intern"
+    fake_v2.scrape.assert_called_once()
+
+
+def test_naukri_extract_detail_from_html_parses_full_jd_and_skips_expired():
+    scraper = NaukriScraper()
+    full_html = """
+    <section class="styles_job-desc-container__txpYf">
+      <div class="styles_JDC__dang-inner-html__h0K4t">
+        <p><strong>Responsibilities:</strong></p>
+        <ul>
+          <li>Own SQL data extraction and cleaning for business metrics dashboards.</li>
+          <li>Partner with product and engineering teams to automate recurring reports and analytics workflows.</li>
+        </ul>
+        <p><strong>What are we looking for?</strong></p>
+        <ul>
+          <li>1 to 3 years of experience with SQL, Python/R, Tableau or Power BI.</li>
+        </ul>
+      </div>
+      <div class="styles_other-details__oEN4O">
+        <div class="styles_details__Y424J"><label>Role:</label><span>Data Analyst</span></div>
+        <div class="styles_details__Y424J"><label>Employment Type:</label><span>Full Time, Permanent</span></div>
+      </div>
+      <div class="styles_key-skill__GIPn_">
+        <a><span>SQL</span></a>
+        <a><span>Python</span></a>
+        <a><span>Power BI</span></a>
+      </div>
+    </section>
+    """
+    detail = scraper._extract_detail_from_html(full_html)
+    assert detail is not None
+    assert "Own SQL data extraction and cleaning" in detail["description"]
+    assert "What are we looking for?" in detail["description"]
+    assert "Key Skills: SQL, Python, Power BI" in detail["description"]
+    assert detail["skills"] == ["sql", "python", "power bi"]
+
+    expired_html = "<div>Job you are looking for is expired. There are similar jobs below.</div>"
+    assert scraper._extract_detail_from_html(expired_html) is None
+
+
+def test_naukri_never_fabricates_python_skills_and_enriches_synthetic_descriptions():
+    scraper = NaukriScraper()
+    html = """
+    <div class="srp-jobtuple-wrapper" data-job-id="999000111">
+      <div class="row1"><h2><a class="title" href="/job-listings-devops-intern-1">DevOps Intern</a></h2></div>
+      <div class="row2"><a class="comp-name">CloudNine</a></div>
+      <div class="row3"><span class="loc-wrap">Bengaluru</span></div>
+    </div>
+    """
+    card = BeautifulSoup(html, "html.parser").find("div", class_="srp-jobtuple-wrapper")
+    job = scraper._parse_job_card(card)
+    assert job is not None
+    assert "Python, Applied Engineering, Problem Solving" not in job.description
+    assert job.tags == []
+    assert scraper._needs_detail_enrichment(job) is True
+
+    # Real JD >= 180 chars must replace low-quality card boilerplate even if slightly shorter
+    concise_real_jd = (
+        "Responsibilities: Manage Terraform AWS infrastructure modules, CI/CD Jenkins pipelines, "
+        "Kubernetes cluster autoscaling, monitoring alerts, and Linux troubleshooting with platform engineers. "
+        "Requirements: 0-1 years with Docker, AWS, and shell scripting."
+    )
+    assert len(concise_real_jd) >= 180
+    job.description = job.description + "\n" + ("Additional card metadata. " * 10)
+    with patch.dict("os.environ", {"FIRECRAWL_API_KEY": "fc-test-key"}), \
+         patch.object(scraper, "fetch_job_detail", return_value={"description": concise_real_jd, "skills": ["aws", "docker"]}):
+        scraper.enrich_job_details([job], max_enrich=1)
+    assert job.description == concise_real_jd
+    assert "aws" in job.tags and "docker" in job.tags

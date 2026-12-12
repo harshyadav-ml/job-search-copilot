@@ -172,6 +172,8 @@ class SearchResult(BaseModel):
     jobs: List[Job]
     attribution: Optional[List[Attribution]] = Field(default_factory=list)
     export_csv: Optional[str] = None
+    progress_text: Optional[str] = None
+    error: Optional[str] = None
 
 
 class Candidate(BaseModel):
@@ -213,6 +215,8 @@ class ProjectEntry(BaseModel):
     )
     name: str
     description: str
+    dates: Optional[str] = None
+    url: Optional[str] = None
     bullets: Optional[List[str]] = []
     technologies: Optional[List[str]] = []
 
@@ -225,7 +229,18 @@ class EducationEntry(BaseModel):
     degree: str
     field: str
     graduationDate: str
+    location: Optional[str] = None
     gpa: Optional[str] = ''
+    details: Optional[str] = None
+    url: Optional[str] = None
+
+
+class SkillCategory(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    category: str
+    skills: Optional[List[str]] = []
 
 
 class ResumeProfile(BaseModel):
@@ -233,12 +248,16 @@ class ResumeProfile(BaseModel):
         extra='forbid',
     )
     contact: ContactInfo
+    headline: Optional[str] = None
     summary: Optional[str] = ''
     skills: Optional[List[str]] = []
+    skillCategories: Optional[List[SkillCategory]] = None
     experience: Optional[List[ExperienceEntry]] = Field(default_factory=list)
     projects: Optional[List[ProjectEntry]] = Field(default_factory=list)
     education: Optional[List[EducationEntry]] = Field(default_factory=list)
     certifications: Optional[List[str]] = []
+    achievements: Optional[List[str]] = None
+    positionsOfResponsibility: Optional[List[str]] = None
 
 
 class ResumeFormat(Enum):
@@ -356,39 +375,6 @@ class ConfidenceLevel(Enum):
     low = 'low'
 
 
-class RewrittenBullet(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    bullet_id: Optional[constr(pattern=r'^b_[0-9]{4,}$')] = 'b_0000'
-    original: Optional[str] = ''
-    tailored: Optional[str] = ''
-    changeReason: Optional[str] = ''
-    keywordsAddressed: Optional[List[str]] = []
-    confidence: Optional[ConfidenceLevel] = 'medium'
-    riskFlag: Optional[str] = ''
-
-
-class TailoredExperienceEntry(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    company: Optional[str] = ''
-    title: Optional[str] = ''
-    bullets: Optional[List[RewrittenBullet]] = Field(default_factory=list)
-
-
-class TailoredResume(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    tailoredSummary: str
-    tailoredSkills: Optional[List[str]] = []
-    tailoredExperience: Optional[List[TailoredExperienceEntry]] = Field(
-        default_factory=list
-    )
-
-
 class GapImportance(Enum):
     high = 'high'
     medium = 'medium'
@@ -467,27 +453,6 @@ class TailorRunAccepted(BaseModel):
     task_id: str
     run_id: constr(pattern=r'^run_[a-zA-Z0-9_-]+$')
     status: Status3
-
-
-class TailoringRun(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    run_id: constr(pattern=r'^run_[a-zA-Z0-9_-]+$')
-    job_id: constr(pattern=r'^job_[a-f0-9]{16}$')
-    profile_id: constr(pattern=r'^prof_[a-zA-Z0-9_-]+$')
-    status: TailoringRunStatus
-    steps: Optional[TailorSteps] = None
-    jdProfile: Optional[JobDescriptionProfile] = None
-    originalScore: Optional[MatchScore] = None
-    tailoredResume: Optional[TailoredResume] = None
-    tailoredScore: Optional[MatchScore] = None
-    gaps: Optional[List[ResumeGap]] = Field(default_factory=list)
-    artifacts: Optional[TailorArtifacts] = Field(
-        default_factory=lambda: TailorArtifacts.model_validate(
-            {'tailored_pdf_url': None, 'comparison_pdf_url': None}
-        )
-    )
 
 
 class BulletDecisionAction(Enum):
@@ -835,6 +800,62 @@ class AuditEvent(BaseModel):
     error: Optional[ErrorDetail] = None
 
 
+class RewrittenBullet(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    bullet_id: Optional[constr(pattern=r'^b_[0-9]{4,}$')] = 'b_0000'
+    original: Optional[str] = ''
+    tailored: Optional[str] = ''
+    changeReason: Optional[str] = ''
+    keywordsAddressed: Optional[List[str]] = []
+    confidence: Optional[ConfidenceLevel] = 'medium'
+    riskFlag: Optional[str] = ''
+    confirmed: Optional[bool] = None
+    reviewAction: Optional[BulletDecisionAction] = None
+
+
+class TailoredExperienceEntry(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    company: Optional[str] = ''
+    title: Optional[str] = ''
+    bullets: Optional[List[RewrittenBullet]] = Field(default_factory=list)
+
+
+class TailoredResume(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    tailoredSummary: str
+    tailoredSkills: Optional[List[str]] = []
+    tailoredExperience: Optional[List[TailoredExperienceEntry]] = Field(
+        default_factory=list
+    )
+
+
+class TailoringRun(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    run_id: constr(pattern=r'^run_[a-zA-Z0-9_-]+$')
+    job_id: constr(pattern=r'^job_[a-f0-9]{16}$')
+    profile_id: constr(pattern=r'^prof_[a-zA-Z0-9_-]+$')
+    status: TailoringRunStatus
+    steps: Optional[TailorSteps] = None
+    jdProfile: Optional[JobDescriptionProfile] = None
+    originalScore: Optional[MatchScore] = None
+    tailoredResume: Optional[TailoredResume] = None
+    tailoredScore: Optional[MatchScore] = None
+    gaps: Optional[List[ResumeGap]] = Field(default_factory=list)
+    artifacts: Optional[TailorArtifacts] = Field(
+        default_factory=lambda: TailorArtifacts.model_validate(
+            {'tailored_pdf_url': None, 'comparison_pdf_url': None}
+        )
+    )
+
+
 class UnifiedContracts(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
@@ -856,6 +877,7 @@ class UnifiedContracts(BaseModel):
     ExperienceEntry_1: ExperienceEntry = Field(..., alias='ExperienceEntry')
     ProjectEntry_1: ProjectEntry = Field(..., alias='ProjectEntry')
     EducationEntry_1: EducationEntry = Field(..., alias='EducationEntry')
+    SkillCategory_1: SkillCategory = Field(..., alias='SkillCategory')
     ResumeProfile_1: ResumeProfile = Field(..., alias='ResumeProfile')
     CandidateProfile_1: CandidateProfile = Field(..., alias='CandidateProfile')
     MatchJobInput_1: MatchJobInput = Field(..., alias='MatchJobInput')

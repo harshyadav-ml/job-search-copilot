@@ -36,12 +36,12 @@ export const ComposeJobSchema = z.object({
 
 export const ComposeRequestSchema = z.object({
   schema_version: z.string().default("1.0"),
-  idempotency_key: z.string().optional(),
+  idempotency_key: z.string().nullable().optional(),
   job: ComposeJobSchema,
   recipient: RecipientSchema,
   sender: SenderSchema,
   evidence_ledger: EvidenceLedgerSchema,
-  personalization_note: z.string().optional(),
+  personalization_note: z.string().nullable().optional(),
   options: ComposeOptionsSchema.default({}),
 });
 
@@ -92,12 +92,12 @@ export const DispatchActionSchema = z.enum(["send", "draft", "skip"]);
 
 export const DispatchRequestSchema = z.object({
   schema_version: z.string().default("1.0"),
-  idempotency_key: z.string().optional(),
+  idempotency_key: z.string().nullable().optional(),
   action: DispatchActionSchema,
   final_subject: z.string(),
   final_body: z.string(),
   user_approved: z.boolean(),
-  approved_at: z.string().optional(),
+  approved_at: z.string().nullable().optional(),
   dry_run: z.boolean().default(true),
 });
 
@@ -126,7 +126,7 @@ export const DispatchResultSchema = z.object({
   provider_message_id: z.string().nullable().optional(),
   provider_draft_id: z.string().nullable().optional(),
   dry_run: z.boolean(),
-  sender_alignment: SenderAlignmentSchema.optional(),
+  sender_alignment: SenderAlignmentSchema.nullable().optional(),
   error: ErrorDetailSchema.nullable().optional(),
   timestamp: z.string(),
 });

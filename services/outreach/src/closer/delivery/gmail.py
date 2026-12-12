@@ -22,8 +22,10 @@ from src.closer.config import settings
 from src.closer.generation.cleaner import clean_email_body
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
-TOKEN_FILE = _PROJECT_ROOT / "token.json"
-CREDENTIALS_FILE = _PROJECT_ROOT / "credentials.json"
+_DEFAULT_TOKEN_FILE = _PROJECT_ROOT / "token.json"
+_DEFAULT_CREDENTIALS_FILE = _PROJECT_ROOT / "credentials.json"
+TOKEN_FILE = Path(os.getenv("GMAIL_TOKEN_PATH", "").strip() or str(_DEFAULT_TOKEN_FILE))
+CREDENTIALS_FILE = Path(os.getenv("GMAIL_CREDENTIALS_PATH", "").strip() or str(_DEFAULT_CREDENTIALS_FILE))
 
 SCOPES = [
     "https://www.googleapis.com/auth/gmail.compose",
@@ -68,7 +70,7 @@ def _build_raw_message(
 build_raw_message = _build_raw_message
 
 
-def get_gmail_service(token_path: Optional[Path | str] = None) -> Any:
+def get_gmail_service(token_path: Optional[Path | str] = None, interactive: bool = True) -> Any:
     """Load or refresh credentials and return authenticated Gmail service.
 
     Handles token refresh automatically, checks cloud/env tokens, and catches RefreshError (EC-4.6).
@@ -182,6 +184,8 @@ def get_gmail_service(token_path: Optional[Path | str] = None) -> Any:
                 )
 
             # Local fallback: try interactive OAuth if client secrets exist
+            if not interactive:
+                return None
             cred_file = CREDENTIALS_FILE if CREDENTIALS_FILE.exists() else Path("credentials.json")
             if cred_file.exists():
                 try:
@@ -241,6 +245,9 @@ def create_gmail_draft(
     subject: str,
     body: str,
     service: Optional[Any] = None,
+    dry_run: Optional[bool] = None,
+    sender_name: Optional[str] = None,
+    sender_email: Optional[str] = None,
 ) -> dict:
     """Create a draft in Gmail via the Gmail API (Criterion 5G.1).
 
@@ -259,7 +266,8 @@ def create_gmail_draft(
         }
 
     # 2. DRY_RUN check
-    if settings.DRY_RUN:
+    is_dry = settings.DRY_RUN if dry_run is None else dry_run
+    if is_dry:
         print("  DRY_RUN=true — draft not created (simulated Gmail API draft)")
         return {"status": "dry_run", "draft_id": None, "error_message": ""}
 
@@ -280,7 +288,7 @@ def create_gmail_draft(
         HttpError = Exception  # type: ignore
 
     try:
-        raw_msg = _build_raw_message(to, subject, body)
+        raw_msg = _build_raw_message(to, subject, body, sender_name=sender_name, sender_email=sender_email)
         draft = srv.users().drafts().create(
             userId="me",
             body={"message": {"raw": raw_msg}},
@@ -294,7 +302,7 @@ def create_gmail_draft(
         if status_code == 429 or status_code == "429":
             print("  [WARNING] Gmail API quota exceeded (HTTP 429). Falling back to SMTP (Criterion 5G.4).")
             from src.closer.delivery.smtp import create_draft as smtp_create_draft
-            return smtp_create_draft(to, subject, body)
+            return smtp_create_draft(to, subject, body, dry_run=is_dry, force_smtp=True)
         print(f"  [ERROR] Gmail API draft failed: {exc}")
         return {"status": "failed", "draft_id": None, "error_message": str(exc)}
     except Exception as exc:
@@ -302,7 +310,7 @@ def create_gmail_draft(
         if "429" in err_str:
             print("  [WARNING] Gmail API quota exceeded (HTTP 429). Falling back to SMTP.")
             from src.closer.delivery.smtp import create_draft as smtp_create_draft
-            return smtp_create_draft(to, subject, body)
+            return smtp_create_draft(to, subject, body, dry_run=is_dry, force_smtp=True)
         print(f"  [ERROR] Gmail API draft exception: {exc}")
         return {"status": "failed", "draft_id": None, "error_message": err_str}
 
@@ -312,6 +320,9 @@ def send_gmail_message(
     subject: str,
     body: str,
     service: Optional[Any] = None,
+    dry_run: Optional[bool] = None,
+    sender_name: Optional[str] = None,
+    sender_email: Optional[str] = None,
 ) -> dict:
     """Send an email via the Gmail API (Criterion 5G.1).
 
@@ -328,7 +339,8 @@ def send_gmail_message(
             "error_message": "Email body cannot be empty",
         }
 
-    if settings.DRY_RUN:
+    is_dry = settings.DRY_RUN if dry_run is None else dry_run
+    if is_dry:
         print("  DRY_RUN=true — email not sent (simulated Gmail API send)")
         return {"status": "dry_run", "message_id": None, "error_message": ""}
 
@@ -347,7 +359,7 @@ def send_gmail_message(
         HttpError = Exception  # type: ignore
 
     try:
-        raw_msg = _build_raw_message(to, subject, body)
+        raw_msg = _build_raw_message(to, subject, body, sender_name=sender_name, sender_email=sender_email)
         msg = srv.users().messages().send(
             userId="me",
             body={"raw": raw_msg},
@@ -357,10 +369,18 @@ def send_gmail_message(
         print(f"  Sent via Gmail API to {to} (id={msg_id})")
         return {"status": "sent", "message_id": msg_id, "error_message": ""}
     except HttpError as exc:
+        status_code = getattr(getattr(exc, "resp", None), "status", None)
+        if status_code == 429 or status_code == "429":
+            print("  [WARNING] Gmail API quota exceeded (HTTP 429). Falling back to SMTP.")
+            from src.closer.delivery.smtp import send_email as smtp_send_email
+            return smtp_send_email(to, subject, body, dry_run=is_dry, sender_name=sender_name, sender_email=sender_email)
         print(f"  [ERROR] Gmail API send failed: {exc}")
         return {"status": "failed", "message_id": None, "error_message": str(exc)}
     except Exception as exc:
         err_str = str(exc)
+        if "429" in err_str:
+            print("  [WARNING] Gmail API quota exceeded (HTTP 429). Falling back to SMTP.")
+            from src.closer.delivery.smtp import send_email as smtp_send_email
+            return smtp_send_email(to, subject, body, dry_run=is_dry, sender_name=sender_name, sender_email=sender_email)
         print(f"  [ERROR] Gmail API send exception: {exc}")
-        return {"status": "failed", "message_id": None, "error_message": err_str}
         return {"status": "failed", "message_id": None, "error_message": err_str}

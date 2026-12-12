@@ -8,7 +8,7 @@
 
 import { NextRequest } from "next/server";
 import { TailorRunRequestSchema } from "@copilot/contracts";
-import { createTailorRun } from "@/lib/orchestrator";
+import { createTailorRun, ProfileNotFoundError } from "@/lib/orchestrator";
 import { requireServiceAuth } from "@/lib/auth";
 import { errorEnvelope, getRequestId, jsonOk } from "@/lib/response";
 
@@ -41,6 +41,9 @@ export async function POST(req: NextRequest) {
     const accepted = await createTailorRun(parseResult.data);
     return jsonOk(accepted, 202);
   } catch (err) {
+    if (err instanceof ProfileNotFoundError) {
+      return errorEnvelope("profile_not_found", err.message, 404, requestId);
+    }
     console.error("[POST /v1/tailor-runs] Error creating tailor run:", err);
     return errorEnvelope(
       "run_creation_failed",

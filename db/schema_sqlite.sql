@@ -109,7 +109,7 @@ CREATE TABLE IF NOT EXISTS outreach_drafts (
 CREATE TABLE IF NOT EXISTS outreach_attempts (
     attempt_id TEXT PRIMARY KEY,
     draft_id TEXT NOT NULL REFERENCES outreach_drafts(draft_id) ON DELETE CASCADE,
-    status TEXT NOT NULL CHECK (status IN ('dry_run', 'drafted', 'sent', 'skipped', 'failed', 'opted_out', 'skipped_duplicate', 'skipped_limit')),
+    status TEXT NOT NULL CHECK (status IN ('pending', 'dry_run', 'drafted', 'sent', 'skipped', 'failed', 'opted_out', 'skipped_duplicate', 'skipped_limit')),
     provider TEXT CHECK (provider IN ('gmail_api', 'smtp') OR provider IS NULL),
     provider_message_id TEXT,
     provider_draft_id TEXT,

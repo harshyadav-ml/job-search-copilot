@@ -355,18 +355,7 @@ async def create_search(
         },
     )
 
-    try:
-        emit(
-            type="search.requested",
-            ref={"search_id": search_id},
-            payload={
-                "query": request.query,
-                "sources": request.sources or ["naukri", "remoteok", "wellfound"],
-                "limit_per_source": request.limit_per_source or 25,
-            },
-        )
-    except Exception:
-        pass
+    # Search queued — audit event logged on completion via pipeline.py
 
     # Run search asynchronously in thread pool so scrapers do not block the event loop
     loop = asyncio.get_event_loop()
@@ -447,6 +436,17 @@ async def get_search(
         partial_source_status = active_snapshot.get("source_status", {})
         partial_jobs = active_snapshot.get("jobs", [])
 
+        # Build attribution dynamically for active/discovered sources
+        has_remoteok = "remoteok" in partial_source_status or any(
+            (j.get("source") if isinstance(j, dict) else getattr(j, "source", None)) == "remoteok"
+            for j in partial_jobs
+        )
+        partial_attribution = (
+            [{"source": "remoteok", "text": "Jobs via Remote OK", "url": "https://remoteok.com"}]
+            if has_remoteok
+            else []
+        )
+
         # Return partial results even while still running so the UI can show them immediately
         partial_outcome = SearchOutcome(
             search_id=search_id,
@@ -454,23 +454,16 @@ async def get_search(
             parsed_query=active_snapshot.get("parsed_query", {}),
             source_status=partial_source_status,
             jobs=partial_jobs,
-            attribution=[
-                {
-                    "source": "remoteok",
-                    "text": "Jobs via Remote OK",
-                    "url": "https://remoteok.com",
-                }
-            ],
+            attribution=partial_attribution,
         )
-        # Add progress_text as extra field on the response (not in the Pydantic schema; kept in custom JSON)
+        # Add progress_text and error fields to JSON response
         progress_text = active_snapshot.get("progress_text", "")
         result = partial_outcome.to_pydantic()
 
-        # We need to inject progress_text; use a JSON response override instead of model return.
-        # mode="json" ensures all Enums (e.g. Status2, Status1, JobType), dates, etc. are serialized
-        # to JSON-safe primitives so JSONResponse does not throw TypeError.
         result_dict = result.model_dump(mode="json")
         result_dict["progress_text"] = progress_text
+        if active_snapshot.get("error"):
+            result_dict["error"] = active_snapshot["error"]
         from fastapi.responses import JSONResponse
         return JSONResponse(content=result_dict)
 
@@ -478,19 +471,31 @@ async def get_search(
     db_search = get_search_by_id(search_id)
     if db_search:
         sanitized_jobs = [_sanitize_job(j) for j in db_search.get("jobs", [])]
-        db_outcome = SearchOutcome(
-            search_id=search_id,
-            status="completed",
-            parsed_query=db_search.get("parsed_query") or {},
-            source_status=db_search.get("source_status") or {},
-            jobs=sanitized_jobs,
-            attribution=[
+        db_source_status = db_search.get("source_status") or {}
+        has_remoteok = "remoteok" in db_source_status or any(
+            j.get("source") == "remoteok" for j in sanitized_jobs
+        )
+        db_attribution = (
+            [
                 {
                     "source": "remoteok",
                     "text": "Jobs via Remote OK",
                     "url": "https://remoteok.com",
                 }
-            ],
+            ]
+            if has_remoteok
+            else []
+        )
+        db_all_failed = bool(db_source_status) and all(
+            st.get("status") == "failed" for st in db_source_status.values()
+        )
+        db_outcome = SearchOutcome(
+            search_id=search_id,
+            status="failed" if (db_all_failed and not sanitized_jobs) else "completed",
+            parsed_query=db_search.get("parsed_query") or {},
+            source_status=db_source_status,
+            jobs=sanitized_jobs,
+            attribution=db_attribution,
         )
         return db_outcome.to_pydantic()
 
@@ -534,15 +539,105 @@ async def get_job(
     )
 
 
+@app.post(
+    "/v1/jobs/{job_id}/enrich",
+    summary="Enrich a job's full description and skills from its live listing page",
+)
+async def enrich_job_detail(
+    job_id: str,
+    request: Request,
+    auth_token: str = Depends(verify_auth),
+):
+    """
+    Fetches the full listing page for Naukri / Wellfound jobs whose stored description
+    was a search-card snippet, returning cleaned full JD, extracted skills, and contacts.
+    """
+    payload: Dict[str, Any] = {}
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+
+    url = str(payload.get("url") or "").strip()
+    source = str(payload.get("source") or "").strip().lower()
+    current_desc = str(payload.get("description") or "").strip()
+
+    if not url or not source:
+        existing = get_job_by_id(job_id)
+        if existing:
+            url = url or str(existing.get("url") or "")
+            source = source or str(existing.get("source") or "").lower()
+            current_desc = current_desc or str(existing.get("description") or "")
+
+    if not url or not url.startswith(("http://", "https://")):
+        return {"job_id": job_id, "enriched": False}
+
+    def _run_fetch() -> Optional[Dict[str, Any]]:
+        if __package__:
+            from .scrapers import NaukriScraper, WellfoundScraper
+            from .processors.data_normalizer import DataNormalizer
+            from .processors.contacts import extract_listing_contacts
+        else:
+            from src.scrapers import NaukriScraper, WellfoundScraper
+            from src.processors.data_normalizer import DataNormalizer
+            from src.processors.contacts import extract_listing_contacts
+
+        detail = None
+        if source == "naukri" or "naukri.com" in url.lower():
+            detail = NaukriScraper().fetch_job_detail(url)
+        elif source == "wellfound" or "wellfound.com" in url.lower():
+            detail = WellfoundScraper().fetch_job_detail(url)
+
+        if not detail or not detail.get("description"):
+            return None
+
+        cleaned_desc, _ = DataNormalizer().clean_description(detail["description"])
+        if len(cleaned_desc) < 180:
+            return None
+        current_low = current_desc.lower()
+        current_is_low_quality = (
+            "..." in current_desc
+            or "collaborate with engineering and product teams" in current_low
+            or "work on startup engineering initiatives and core products" in current_low
+            or "requirements & card details:" in current_low
+            or "requirements & skills:\n- key skills:" in current_low
+        )
+        if not current_is_low_quality and len(cleaned_desc) <= len(current_desc):
+            return None
+
+        contacts = extract_listing_contacts(cleaned_desc)
+        return {
+            "job_id": job_id,
+            "enriched": True,
+            "description": cleaned_desc,
+            "tags": detail.get("skills") or [],
+            "company": detail.get("company") or "",
+            "listing_contacts": contacts,
+        }
+
+    loop = asyncio.get_event_loop()
+    result = await loop.run_in_executor(_THREAD_POOL, _run_fetch)
+    return result or {"job_id": job_id, "enriched": False}
+
+
 @app.get("/healthz", summary="Health check endpoint")
 async def health_check():
     """
     GET /healthz -> Service health and source availability
     """
+    has_firecrawl_key = bool(os.environ.get("FIRECRAWL_API_KEY") or getattr(settings, "FIRECRAWL_API_KEY", ""))
+    try:
+        if __package__:
+            from .scrapers import naukri_scraper as _ns_mod
+        else:
+            from src.scrapers import naukri_scraper as _ns_mod
+        has_uc = bool(getattr(_ns_mod, "_UC_AVAILABLE", False))
+    except Exception:
+        has_uc = False
     sources_health = {
         "remoteok": "ok",
-        "naukri": "ok" if getattr(sys.modules.get("src.scrapers.naukri_scraper"), "_UC_AVAILABLE", True) else "degraded",
-        "wellfound": "ok" if bool(os.environ.get("FIRECRAWL_API_KEY") or getattr(settings, "FIRECRAWL_API_KEY", "")) else "degraded",
+        "naukri": "ok" if (has_uc or has_firecrawl_key) else "degraded",
+        "wellfound": "ok" if has_firecrawl_key else "degraded",
     }
     return {
         "status": "ok",

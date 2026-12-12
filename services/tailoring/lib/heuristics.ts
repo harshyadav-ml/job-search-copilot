@@ -34,7 +34,7 @@ const COMMON_STOP_WORDS = new Set([
   "project", "codebase", "architecture", "performance", "scalability", "reliability", "efficiency",
   "high", "new", "key", "core", "critical", "major", "complex", "robust", "scalable", "secure",
   "gaussian", "naive", "bayes", "chebyshev", "metric", "classifier", "inequality", "z-score", "roc-auc",
-  "f1-score", "zomato", "regression", "classification", "clustering", "supervised", "unsupervised"
+  "f1-score", "regression", "classification", "clustering", "supervised", "unsupervised"
 ]);
 
 function normalizeTerm(term: string): string {
@@ -95,17 +95,17 @@ export function checkBulletHeuristics(
       .filter(Boolean)
   );
 
-  // Also include terms in original bullet as known
+  // Also include terms in original bullet as known (keep slash tokens like ci/cd intact and split ':')
   const origTokens = new Set(
     originalClean
-      .split(/[\s,;.()]+/)
+      .split(/[\s,;.():\[\]]+/)
       .map((t) => normalizeTerm(t))
       .filter(Boolean)
   );
 
   // 3. Check for new technical terms / unsupported skills
   const candTokens = candidateClean
-    .split(/[\s,;.()]+/)
+    .split(/[\s,;.():\[\]]+/)
     .map((t) => normalizeTerm(t))
     .filter(Boolean);
 
@@ -126,7 +126,8 @@ export function checkBulletHeuristics(
   const candWords = candidateClean.split(/\s+/);
 
   for (let i = 1; i < candWords.length; i++) {
-    const tokenClean = candWords[i].replace(/^[^a-zA-Z0-9]+|[^a-zA-Z0-9.+/_-]+$/g, "");
+    const tokenClean = candWords[i]
+      .replace(/^[^a-zA-Z0-9]+|[^a-zA-Z0-9+/_-]+$/g, "");
     const rawWord = candWords[i].replace(/[^a-zA-Z]/g, "");
     if (!rawWord || rawWord.length < 2) continue;
 
@@ -161,9 +162,19 @@ export function checkBulletHeuristics(
   }
 
   const uniqueFlags = Array.from(new Set(riskFlags));
+  const collabMatches = candidateClean.match(/\b(peers?|teammates?|colleagues?|collaborat(?:e|ed|ing|ion))\b/gi) || [];
+  for (const term of collabMatches) {
+    const stem = term.toLowerCase().startsWith("collaborat") ? "collaborat" : term.toLowerCase().replace(/s$/, "");
+    if (!new RegExp(`\\b${stem}`, "i").test(originalClean)) {
+      uniqueFlags.push("unverified-collaboration");
+      reasons.push(`Introduced collaboration claim "${term}" not present in original bullet`);
+      break;
+    }
+  }
+
   return {
     valid: reasons.length === 0,
-    riskFlag: uniqueFlags.join(", "),
+    riskFlag: Array.from(new Set(uniqueFlags)).join(", "),
     reasons,
   };
 }

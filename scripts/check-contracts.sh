@@ -7,6 +7,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${REPO_ROOT}"
 
 echo "Checking contract drift..."
+npm run contracts:build
 npm run contracts:jsonschema
 bash "${REPO_ROOT}/scripts/generate-pydantic.sh"
 

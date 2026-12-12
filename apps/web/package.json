@@ -5,7 +5,7 @@
   "scripts": {
     "dev": "next dev",
     "dev:all": "cd ../.. && bash scripts/start-dev.sh",
-    "build": "next build",
+    "build": "npm --workspace=@copilot/pdf run build && next build",
     "start": "next start",
     "lint": "next lint",
     "test:phase5": "tsx --test test/phase5.test.ts",
@@ -16,6 +16,8 @@
   },
   "dependencies": {
     "@copilot/contracts": "*",
+    "@copilot/pdf": "*",
+    "@react-pdf/renderer": "^4.9.0",
     "better-sqlite3": "^11.0.0",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
@@ -36,6 +38,7 @@
     "eslint": "^8",
     "eslint-config-next": "14.2.35",
     "postcss": "^8",
+    "pdf-parse": "^1.1.1",
     "tailwindcss": "^3.4.1",
     "tsx": "^4.11.0",
     "typescript": "^5"

@@ -33,8 +33,10 @@ def get_remaining_sends() -> Tuple[int, int]:
     """
     Return (session_sends_remaining, daily_sends_remaining).
     """
-    session_cap = getattr(settings, "MAX_SENDS_PER_SESSION", 5) or 5
-    daily_cap = getattr(settings, "MAX_SENDS_PER_DAY", 10) or 10
+    raw_session_cap = getattr(settings, "MAX_SENDS_PER_SESSION", None)
+    raw_daily_cap = getattr(settings, "MAX_SENDS_PER_DAY", None)
+    session_cap = 5 if raw_session_cap is None else int(raw_session_cap)
+    daily_cap = 10 if raw_daily_cap is None else int(raw_daily_cap)
 
     sent_today = count_sent_today()
 

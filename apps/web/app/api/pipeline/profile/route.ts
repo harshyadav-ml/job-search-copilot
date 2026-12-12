@@ -16,7 +16,9 @@ import {
   getCandidateProfileAsync,
   upsertCandidateProfileAsync,
   resetUnreviewedMatchScoresAsync,
+  resetStaleTailoringOnResumeChangeAsync,
 } from "@/lib/storage/pipeline-db";
+import { TailoringClient } from "@/lib/clients";
 import { extractResumeSnapshot } from "@/lib/matching";
 import { extractTextFromPdfBuffer, isCorruptOrBinaryResume } from "@/lib/pdf-extract";
 
@@ -157,6 +159,9 @@ export async function POST(req: NextRequest) {
       email: providedEmail,
     });
 
+    const prevProfile = await getCandidateProfileAsync(profileId).catch(() => null);
+    const resumeChanged = (prevProfile?.resume_raw || "").trim() !== resumeText.trim();
+
     await upsertCandidateProfileAsync({
       profile_id: profileId,
       candidate: { name: snapshot.name, email: snapshot.email },
@@ -164,8 +169,32 @@ export async function POST(req: NextRequest) {
       target_roles: targetRoles,
     });
 
-    // Clear stale pre-scores on un-tailored jobs so Shortlist re-scores against the new resume
-    await resetUnreviewedMatchScoresAsync();
+    // Eagerly sync updated resume to Tailoring Service so subsequent runs use it immediately
+    let tailoringSynced = false;
+    try {
+      const tailoringClient = new TailoringClient();
+      await tailoringClient.createProfile({
+        profile_id: profileId,
+        candidate: {
+          name: snapshot.name,
+          email: snapshot.email || "candidate@example.com",
+          linkedin_url: snapshot.linkedin || null,
+        },
+        resume_raw: resumeText,
+        resume_format: "text",
+        target_roles: targetRoles,
+      });
+      tailoringSynced = true;
+    } catch (syncErr) {
+      console.warn("[POST /api/pipeline/profile] Tailoring profile sync deferred:", (syncErr as Error).message);
+    }
+
+    // Clear stale pre-scores & stale un-composed tailoring runs when resume changes
+    if (resumeChanged) {
+      await resetStaleTailoringOnResumeChangeAsync();
+    } else {
+      await resetUnreviewedMatchScoresAsync();
+    }
 
     return jsonOk({
       profile_id: profileId,
@@ -176,6 +205,7 @@ export async function POST(req: NextRequest) {
       resume_preview: resumeText.slice(0, 200) + (resumeText.length > 200 ? "..." : ""),
       resume_length: resumeText.length,
       has_resume: true,
+      tailoring_synced: tailoringSynced,
       message: "Resume profile saved successfully.",
     }, 200);
 
@@ -250,7 +280,7 @@ export async function DELETE(req: NextRequest) {
       resume_raw: "",
       target_roles: [],
     });
-    await resetUnreviewedMatchScoresAsync();
+    await resetStaleTailoringOnResumeChangeAsync();
     return jsonOk({
       profile_id: profileId,
       has_resume: false,

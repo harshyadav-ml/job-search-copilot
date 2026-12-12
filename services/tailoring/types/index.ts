@@ -26,6 +26,8 @@ export interface ExperienceEntry {
 export interface ProjectEntry {
   name: string;
   description: string;
+  dates?: string;
+  url?: string;
   bullets: string[];
   technologies: string[];
 }
@@ -35,17 +37,29 @@ export interface EducationEntry {
   degree: string;
   field: string;
   graduationDate: string;
+  location?: string;
   gpa?: string;
+  details?: string;
+  url?: string;
+}
+
+export interface SkillCategory {
+  category: string;
+  skills: string[];
 }
 
 export interface ResumeProfile {
   contact: ContactInfo;
+  headline?: string;
   summary: string;
   skills: string[];
+  skillCategories?: SkillCategory[];
   experience: ExperienceEntry[];
   projects: ProjectEntry[];
   education: EducationEntry[];
   certifications: string[];
+  achievements?: string[];
+  positionsOfResponsibility?: string[];
 }
 
 // ----------------------------------------------------------
@@ -96,6 +110,7 @@ export interface RewrittenBullet {
   confidence: ConfidenceLevel;
   riskFlag: string; // Empty string if no risk
   confirmed?: boolean; // Client-side only: user accepted/reverted
+  reviewAction?: "accept" | "revert" | "edit";
 }
 
 export interface TailoredExperienceEntry {

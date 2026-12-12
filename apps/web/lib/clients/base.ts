@@ -141,14 +141,22 @@ export class BaseServiceClient {
               if (parsedError.success) {
                 errorData = parsedError.data;
               } else if (parsed && typeof parsed === "object" && "detail" in parsed) {
-                // FastAPI default error format
+                // FastAPI default / structured error format
+                const detail = (parsed as { detail: unknown }).detail;
+                const detailObj = detail && typeof detail === "object" ? (detail as Record<string, unknown>) : null;
                 errorData = {
                   schema_version: "1.0",
                   request_id: requestId,
                   error: {
-                    code: String(res.status),
-                    message: typeof parsed.detail === "string" ? parsed.detail : JSON.stringify(parsed.detail),
+                    code: typeof detailObj?.code === "string" ? detailObj.code : String(res.status),
+                    message:
+                      typeof detail === "string"
+                        ? detail
+                        : typeof detailObj?.message === "string"
+                        ? detailObj.message
+                        : JSON.stringify(detail),
                     retryable: res.status >= 500 || res.status === 429,
+                    ...(detailObj?.details !== undefined ? { details: detailObj.details as Record<string, unknown> } : {}),
                   },
                 };
               }
@@ -202,6 +210,23 @@ export class BaseServiceClient {
 
         if (err instanceof ServiceClientError) {
           throw err;
+        }
+
+        if (err instanceof z.ZodError) {
+          const summary = err.issues
+            .slice(0, 3)
+            .map((issue) => `${issue.path.join(".") || "response"}: ${issue.message}`)
+            .join("; ");
+          throw new ServiceClientError(
+            summary
+              ? `Unexpected service response (${summary})`
+              : "Unexpected service response format",
+            "contract_validation_error",
+            502,
+            requestId,
+            false,
+            { issues: err.issues }
+          );
         }
 
         const isAbort = (err as { name?: string })?.name === "AbortError";

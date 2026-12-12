@@ -85,9 +85,16 @@ interface PipelineContextValue {
   outreachLimits: {
     dailyRemaining: number;
     sessionRemaining: number;
+    maxDailySends: number;
+    maxSessionSends: number;
     outreachOnline: boolean;
     allowLiveDispatch: boolean;
   };
+  /** Acknowledge completed search badge after visiting /shortlist. */
+  clearCompletedBadge: () => void;
+  /** Whether a resume was uploaded or pasted during the current browser session. */
+  sessionResumeUploaded: boolean;
+  setSessionResumeUploaded: (value: boolean) => void;
   refreshOutreachStatus: () => Promise<void>;
   /** Start a new search — delegates lifecycle management to the context. */
   startSearch: (
@@ -114,7 +121,17 @@ const PipelineContext = createContext<PipelineContextValue>({
   isDryRun: true,
   setIsDryRun: () => {},
   toggleDryRun: () => {},
-  outreachLimits: { dailyRemaining: 10, sessionRemaining: 5, outreachOnline: false, allowLiveDispatch: false },
+  outreachLimits: {
+    dailyRemaining: 10,
+    sessionRemaining: 5,
+    maxDailySends: 10,
+    maxSessionSends: 5,
+    outreachOnline: false,
+    allowLiveDispatch: false,
+  },
+  clearCompletedBadge: () => {},
+  sessionResumeUploaded: false,
+  setSessionResumeUploaded: () => {},
   refreshOutreachStatus: async () => {},
   startSearch: async () => {},
   refreshJobs: async () => {},
@@ -143,9 +160,12 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
   const [progressText, setProgressText] = useState("");
   const [jobs, setJobs] = useState<PipelineJob[]>([]);
   const [isDryRun, setIsDryRunState] = useState(true);
+  const [sessionResumeUploaded, setSessionResumeUploadedState] = useState(false);
   const [outreachLimits, setOutreachLimits] = useState({
     dailyRemaining: 10,
     sessionRemaining: 5,
+    maxDailySends: 10,
+    maxSessionSends: 5,
     outreachOnline: false,
     allowLiveDispatch: false,
   });
@@ -153,6 +173,8 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
   // Refs for the polling interval and auth rehydration
   const pollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const pollAttemptsRef = useRef(0);
+  const pollErrorCountRef = useRef(0);
+  const isStartingSearchRef = useRef(false);
   const didRehydrateRef = useRef(false);
 
   const stopPolling = useCallback(() => {
@@ -161,16 +183,32 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
       pollIntervalRef.current = null;
     }
     pollAttemptsRef.current = 0;
+    pollErrorCountRef.current = 0;
   }, []);
 
   const handleUnauthorized = useCallback(() => {
     stopPolling();
     setIsSearching(false);
+    setSessionResumeUploadedState(false);
+    try {
+      window.sessionStorage.removeItem("closer_session_resume_uploaded");
+    } catch {}
     didRehydrateRef.current = false;
     if (pathname !== "/unlock") {
       router.push("/unlock");
     }
   }, [pathname, router, stopPolling]);
+
+  const setSessionResumeUploaded = useCallback((value: boolean) => {
+    setSessionResumeUploadedState(value);
+    try {
+      if (value) {
+        window.sessionStorage.setItem("closer_session_resume_uploaded", "1");
+      } else {
+        window.sessionStorage.removeItem("closer_session_resume_uploaded");
+      }
+    } catch {}
+  }, []);
 
   const setIsDryRun = useCallback((value: boolean) => {
     setIsDryRunState(value);
@@ -209,8 +247,16 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
             isOnline && typeof data.session_sends_remaining === "number"
               ? data.session_sends_remaining
               : prev.sessionRemaining,
+          maxDailySends:
+            isOnline && typeof data.max_daily_sends === "number"
+              ? data.max_daily_sends
+              : prev.maxDailySends,
+          maxSessionSends:
+            isOnline && typeof data.max_session_sends === "number"
+              ? data.max_session_sends
+              : prev.maxSessionSends,
           outreachOnline: isOnline,
-          allowLiveDispatch: isOnline ? Boolean(data.allow_live_dispatch) : prev.allowLiveDispatch,
+          allowLiveDispatch: isOnline ? Boolean(data.allow_live_dispatch) : false,
         }));
       }
     } catch {}
@@ -221,7 +267,7 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
   const refreshJobs = useCallback(async () => {
     if (pathname === "/unlock") return;
     try {
-      const res = await fetch("/api/pipeline/jobs");
+      const res = await fetch("/api/pipeline/jobs", { cache: "no-store" });
       if (res.status === 401) {
         handleUnauthorized();
         return;
@@ -246,17 +292,34 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
       if (pollAttemptsRef.current > MAX_POLL_ATTEMPTS) {
         stopPolling();
         setIsSearching(false);
-        setSearchStatus("Search is taking longer than expected. Check Shortlist shortly.");
+        setSearchPhase("failed");
+        setSearchStatus("Search timed out before finishing. Check Discovered Opportunities for partial results.");
         return;
       }
 
       try {
-        const res = await fetch(`/api/pipeline/search/${searchId}`);
+        const res = await fetch(`/api/pipeline/search/${searchId}`, { cache: "no-store" });
         if (res.status === 401) {
           handleUnauthorized();
           return;
         }
-        if (!res.ok) return;
+        if (!res.ok) {
+          pollErrorCountRef.current += 1;
+          if (res.status === 404 || pollErrorCountRef.current >= 4) {
+            stopPolling();
+            setIsSearching(false);
+            setSearchPhase("failed");
+            const errJson = await res.json().catch(() => null);
+            setSearchStatus(
+              errJson?.error?.message ||
+                (res.status === 429
+                  ? "Search polling rate limited. Please wait a moment."
+                  : "Discovery service became unavailable while polling search status.")
+            );
+          }
+          return;
+        }
+        pollErrorCountRef.current = 0;
 
         const data = await res.json();
 
@@ -282,7 +345,6 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
             );
             return newJobs.length > 0 ? [...prev, ...newJobs] : prev;
           });
-          await refreshJobs();
         }
 
         if (data.status === "completed") {
@@ -291,18 +353,25 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
           const jobCount = Array.isArray(data.jobs) ? data.jobs.length : 0;
           setLastSearchFoundCount(jobCount);
           setSearchPhase("completed");
+          setProgressText("");
           setSearchStatus(`Done — found ${jobCount} matching roles.`);
-          // Final full refresh from DB to get all pipeline metadata
           await refreshJobs();
         } else if (data.status === "failed") {
           stopPolling();
           setIsSearching(false);
           setSearchPhase("failed");
+          setProgressText("");
           setSearchStatus(`Search failed: ${data.error || "Please try again."}`);
         }
         // If status is "queued" or "running", keep polling
       } catch {
-        // Keep polling on transient errors
+        pollErrorCountRef.current += 1;
+        if (pollErrorCountRef.current >= 5) {
+          stopPolling();
+          setIsSearching(false);
+          setSearchPhase("failed");
+          setSearchStatus("Lost connection while checking search progress. Please try again.");
+        }
       }
     },
     [stopPolling, refreshJobs, handleUnauthorized]
@@ -312,6 +381,10 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
 
   const startSearch = useCallback(
     async (query: string, sources: string[], limitPerSource = 20) => {
+      if (isStartingSearchRef.current) return;
+      const cleanSources = sources.length > 0 ? sources : ["remoteok", "wellfound", "naukri"];
+      isStartingSearchRef.current = true;
+
       // Cancel any existing poll
       stopPolling();
 
@@ -324,7 +397,7 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
       setProgressText("");
       setSourceStatus(
         Object.fromEntries(
-          sources.map((s) => [s, { status: "queued" as const, count: 0 }])
+          cleanSources.map((s) => [s, { status: "queued" as const, count: 0 }])
         )
       );
 
@@ -333,7 +406,7 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
         const res = await fetch("/api/pipeline/search", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ query, sources, limit_per_source: limitPerSource }),
+          body: JSON.stringify({ query, sources: cleanSources, limit_per_source: limitPerSource }),
         });
 
         if (res.status === 401) {
@@ -362,11 +435,14 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
         setIsSearching(false);
         setSearchPhase("failed");
         return;
+      } finally {
+        isStartingSearchRef.current = false;
       }
 
       // Start polling — this interval lives in context, NOT in the page component.
       // Navigating between tabs will NOT cancel it.
       pollAttemptsRef.current = 0;
+      pollErrorCountRef.current = 0;
       pollIntervalRef.current = setInterval(() => {
         pollSearch(searchId);
       }, POLL_INTERVAL_MS);
@@ -377,13 +453,19 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
   // ── Rehydrate on mount ────────────────────────────────────────────────────
 
   useEffect(() => {
+    let restoredSearchId: string | null = null;
     try {
       const saved = window.localStorage.getItem("closer_dry_run");
       if (saved === "false") setIsDryRunState(false);
+      const sessionUploaded = window.sessionStorage.getItem("closer_session_resume_uploaded");
+      setSessionResumeUploadedState(sessionUploaded === "1");
       const lastSearchRaw = window.localStorage.getItem("closer_last_search");
       if (lastSearchRaw) {
         const parsed = JSON.parse(lastSearchRaw);
-        if (parsed?.searchId) setActiveSearchId(parsed.searchId);
+        if (parsed?.searchId) {
+          restoredSearchId = parsed.searchId;
+          setActiveSearchId(parsed.searchId);
+        }
         if (parsed?.query) setActiveSearchQuery(parsed.query);
       }
     } catch {}
@@ -398,7 +480,39 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
     didRehydrateRef.current = true;
     refreshJobs();
     refreshOutreachStatus();
-  }, [pathname, refreshJobs, refreshOutreachStatus, stopPolling]);
+
+    if (restoredSearchId) {
+      const sid = restoredSearchId;
+      fetch(`/api/pipeline/search/${sid}`, { cache: "no-store" })
+        .then(async (res) => {
+          if (res.status === 404) {
+            setActiveSearchId(null);
+            setActiveSearchJobIds([]);
+            try {
+              window.localStorage.removeItem("closer_last_search");
+            } catch {}
+            return;
+          }
+          if (!res.ok) return;
+          const data = await res.json();
+          if (data?.source_status && typeof data.source_status === "object") {
+            setSourceStatus(data.source_status);
+          }
+          if (Array.isArray(data?.jobs)) {
+            setActiveSearchJobIds((data.jobs as PipelineJob[]).map((j) => j.job_id));
+          }
+          if (data?.status === "queued" || data?.status === "running") {
+            setIsSearching(true);
+            setSearchPhase("searching");
+            if (data.progress_text) setProgressText(data.progress_text);
+            pollIntervalRef.current = setInterval(() => {
+              pollSearch(sid);
+            }, POLL_INTERVAL_MS);
+          }
+        })
+        .catch(() => {});
+    }
+  }, [pathname, refreshJobs, refreshOutreachStatus, stopPolling, pollSearch]);
 
   // ── Cleanup on unmount (page navigation outside the app won't trigger this) ──
 
@@ -409,7 +523,18 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
   }, [stopPolling]);
 
   const resetSearchFeedback = useCallback(() => {
-    setSearchPhase((prev) => (prev === "completed" || prev === "failed" ? "idle" : prev));
+    setSearchPhase((prev) => {
+      if (prev === "completed" || prev === "failed") {
+        setSearchStatus(null);
+        setProgressText("");
+        return "idle";
+      }
+      return prev;
+    });
+  }, []);
+
+  const clearCompletedBadge = useCallback(() => {
+    setSearchPhase((prev) => (prev === "completed" ? "idle" : prev));
   }, []);
 
   // ── Context value ─────────────────────────────────────────────────────────
@@ -421,6 +546,9 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
         searchPhase,
         lastSearchFoundCount,
         resetSearchFeedback,
+        clearCompletedBadge,
+        sessionResumeUploaded,
+        setSessionResumeUploaded,
         activeSearchId,
         activeSearchQuery,
         activeSearchJobIds,

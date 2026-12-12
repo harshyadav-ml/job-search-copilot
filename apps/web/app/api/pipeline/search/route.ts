@@ -7,7 +7,7 @@
 
 import { NextRequest } from "next/server";
 import { GatewayOrchestrator } from "@/lib/orchestrator";
-import { jsonError, jsonOk } from "@/lib/api-response";
+import { jsonError, jsonOk, jsonServiceError } from "@/lib/api-response";
 import { checkRateLimit } from "@/lib/rate-limit";
 
 const orchestrator = new GatewayOrchestrator();
@@ -34,6 +34,6 @@ export async function POST(req: NextRequest) {
   } catch (err) {
     const message = (err as Error).message || "Discovery search failed";
     console.error("[api/pipeline/search] POST error:", message);
-    return jsonError("search_failed", message, 500);
+    return jsonServiceError(err, "search_failed", "Discovery search failed", 500);
   }
 }

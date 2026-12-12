@@ -14,16 +14,30 @@ interface ResumeInputProps {
 
 export default function ResumeInput({ value, onChange, className }: ResumeInputProps) {
   const [isDragging, setIsDragging] = useState(false);
+  const [fileWarning, setFileWarning] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const MAX_CHARS = 12000;
 
   const handleFile = (file: File) => {
+    setFileWarning(null);
+    const lowerName = file.name.toLowerCase();
+    if (lowerName.endsWith(".pdf") || lowerName.endsWith(".docx") || lowerName.endsWith(".doc")) {
+      setFileWarning(
+        `Binary "${file.name}" cannot be decoded as plain text here. Copy-paste your resume text below, or upload the PDF from the Discovered view in the main app.`
+      );
+      return;
+    }
     const reader = new FileReader();
     reader.onload = (e) => {
-      const text = e.target?.result as string;
+      const text = typeof e.target?.result === "string" ? e.target.result : "";
+      if (text.startsWith("%PDF-") || text.startsWith("PK\x03\x04") || text.includes("\u0000")) {
+        setFileWarning(
+          `"${file.name}" contains binary data instead of plain text. Please paste plain text or upload via the main dashboard.`
+        );
+        return;
+      }
       onChange(text.slice(0, MAX_CHARS));
     };
-    // For Phase 1 — read as text. Phase 2 will send to backend parser.
     reader.readAsText(file);
   };
 
@@ -123,9 +137,15 @@ Or drag & drop a .txt, .pdf, or .docx file above."
       </div>
 
       {/* Upload hint */}
-      <p className="text-[11px] text-muted-foreground">
-        Accepts .txt, .pdf, .docx — PDF/DOCX parsing via AI backend in Phase 2.
-      </p>
+      {fileWarning ? (
+        <p className="text-[11px] text-amber-400" role="alert">
+          {fileWarning}
+        </p>
+      ) : (
+        <p className="text-[11px] text-muted-foreground">
+          Accepts plain-text (.txt, .md) files or paste your resume text directly above.
+        </p>
+      )}
     </div>
   );
 }

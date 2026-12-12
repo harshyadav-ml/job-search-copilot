@@ -68,8 +68,23 @@ def generate_template_email(
     elif isinstance(evidence_ledger, dict) and "approved_claims" in evidence_ledger:
         approved_claims = [c.get("text", "") for c in evidence_ledger["approved_claims"] if c.get("text")]
 
-    skills_highlight = ", ".join(approved_skills[:3]) if approved_skills else "distributed systems and backend engineering"
-    top_claim = approved_claims[0] if approved_claims else f"building reliable services with {skills_highlight}."
+    # Rank approved skills and claims by relevance to the specific target job
+    job_title_str = str(job_title or "")
+    jd_excerpt = str(job.description_excerpt if hasattr(job, "description_excerpt") else job.get("description_excerpt", "") or "")
+    job_haystack = f"{job_title_str} {jd_excerpt}".lower()
+
+    matched_skills = [s for s in approved_skills if s and s.lower() in job_haystack]
+    ranked_skills = matched_skills + [s for s in approved_skills if s not in matched_skills]
+    skills_highlight = ", ".join(ranked_skills[:4]) if ranked_skills else "software and ML engineering"
+
+    def _claim_relevance(text: str) -> int:
+        low = text.lower()
+        return sum(1 for sk in ranked_skills[:8] if sk.lower() in low) + (
+            1 if any(tok in low for tok in job_title_str.lower().split() if len(tok) > 3) else 0
+        )
+
+    ranked_claims = sorted(approved_claims, key=_claim_relevance, reverse=True)
+    top_claim = ranked_claims[0] if ranked_claims else f"building reliable services with {skills_highlight}."
 
     # Subject line
     subject = generate_subject(job_title, company, job_id)

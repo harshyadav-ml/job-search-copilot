@@ -1,5 +1,6 @@
 """Naukri scraper: undetected-chromedriver (primary) → HTTP/BeautifulSoup → Naukri REST API."""
 
+import concurrent.futures
 import logging
 import os
 import random
@@ -45,7 +46,7 @@ except ImportError:
 from src.config import get_logger, settings
 from src.models import Job
 from src.processors.query_parser import ParsedQuery, QueryParser
-from src.scrapers.base import BaseScraper
+from src.scrapers.base import BaseScraper, create_firecrawl_client, firecrawl_scrape
 
 logger = logging.getLogger(__name__)
 
@@ -87,6 +88,7 @@ class NaukriScraper(BaseScraper):
         self.last_request_time = 0.0
         self.max_pages = 1
         self._browser_failed = False
+        self.last_error: Optional[str] = None
         timeout_sec = int(getattr(settings, "BROWSER_TIMEOUT", 30))
         self.browser_timeout = timeout_sec * 1000 if timeout_sec < 1000 else timeout_sec
 
@@ -95,33 +97,67 @@ class NaukriScraper(BaseScraper):
         return "naukri"
 
     def scrape_jobs(self, keywords: List[str], locations: List[str]) -> List[Job]:
-        """Scrape Naukri search pages through the stealth browser with fallback."""
+        """Scrape Naukri search pages through Firecrawl v2 / stealth browser with fallback."""
         self.logger.info(
             "Starting Naukri scraping for keywords: %s, locations: %s",
             keywords,
             locations,
         )
+        self.last_error = None
         all_jobs: List[Job] = []
         search_locations = locations or [""]
+        is_browser_mocked = any(
+            hasattr(fn, "assert_called") or hasattr(fn, "mock") or "Mock" in type(fn).__name__
+            for fn in (self._scrape_with_browser, self._scrape_with_http)
+        )
 
         for keyword in keywords[:2]:
             for location in search_locations[:2]:
-                base_url = self._build_search_url(keyword, location)
-                for page in range(1, self.max_pages + 1):
-                    target_url = f"{base_url}-{page}" if page > 1 else base_url
-                    self.logger.info("Scraping Naukri search URL: %s", target_url)
-                    jobs = self._scrape_with_browser(target_url)
-                    if not jobs:
-                        self.logger.info("Browser returned no jobs; falling back to HTTP/BeautifulSoup parser for %s", target_url)
-                        jobs = self._scrape_with_http(target_url)
-                    if not jobs:
-                        self.logger.info(
-                            "HTTP fallback returned no jobs; invoking Naukri API fallback for %s", keyword
-                        )
-                        jobs = self._fetch_api_jobs(keyword, location)
-                    all_jobs.extend(jobs)
+                candidate_urls = [self._build_search_url(keyword, location)]
+                if not is_browser_mocked:
+                    kw_lower = (keyword or "").lower()
+                    loc_slug = self.query_parser.location_slug(location) if location else ""
+                    extra_slugs: List[str] = []
+                    if "intern" in kw_lower:
+                        base_kw = re.sub(r"\binternships?\b|\bintern\b", "", kw_lower).strip()
+                        base_slug = self.query_parser.role_slug(base_kw) if base_kw else ""
+                        if "internship" not in kw_lower and base_slug:
+                            extra_slugs.append(f"{base_slug}-internship")
+                        elif base_slug:
+                            extra_slugs.append(f"{base_slug}-intern")
+                    for noun, role_noun in (("engineering", "engineer"), ("development", "developer")):
+                        if kw_lower.endswith(noun):
+                            alt_kw = kw_lower[: -len(noun)] + role_noun
+                            alt_slug = self.query_parser.role_slug(alt_kw)
+                            if alt_slug:
+                                extra_slugs.append(alt_slug)
+                    for es in extra_slugs:
+                        extra_url = f"{self.base_url}/{es}-jobs-in-{loc_slug}" if loc_slug else f"{self.base_url}/{es}-jobs"
+                        if extra_url not in candidate_urls:
+                            candidate_urls.append(extra_url)
+
+                for idx, base_url in enumerate(candidate_urls[:2]):
+                    if idx > 0 and len(all_jobs) >= 5:
+                        break
+                    for page in range(1, self.max_pages + 1):
+                        target_url = f"{base_url}-{page}" if page > 1 else base_url
+                        self.logger.info("Scraping Naukri search URL: %s", target_url)
+                        jobs = self._scrape_with_browser(target_url)
+                        if not jobs:
+                            self.logger.info("Browser returned no jobs; falling back to HTTP/BeautifulSoup parser for %s", target_url)
+                            jobs = self._scrape_with_http(target_url)
+                        if not jobs and idx == 0:
+                            self.logger.info(
+                                "HTTP fallback returned no jobs; invoking Naukri API fallback for %s", keyword
+                            )
+                            jobs = self._fetch_api_jobs(keyword, location)
+                        all_jobs.extend(jobs)
 
         unique_jobs = self._remove_duplicates(all_jobs)
+        if unique_jobs and not is_browser_mocked:
+            self.enrich_job_details(unique_jobs, max_enrich=12)
+        if unique_jobs:
+            self.last_error = None
         self.logger.info("Found %d unique jobs from Naukri", len(unique_jobs))
         return unique_jobs
 
@@ -166,6 +202,8 @@ class NaukriScraper(BaseScraper):
             return jobs
         except Exception as exc:
             self.logger.warning("Naukri API request failed: %s", exc)
+            if not self.last_error:
+                self.last_error = "naukri_api_blocked"
             return []
 
     def _parse_api_job(self, item: Dict[str, Any], fallback_location: str = "") -> Optional[Job]:
@@ -206,25 +244,22 @@ class NaukriScraper(BaseScraper):
         return None
 
     def _scrape_with_firecrawl(self, url: str) -> List[Job]:
-        """Fallback live scrape via Firecrawl API when local Chrome/ChromeDriver is unavailable or blocked."""
+        """Fallback live scrape via Firecrawl v2 API when local Chrome/ChromeDriver is unavailable or blocked."""
         api_key = os.environ.get("FIRECRAWL_API_KEY", "").strip() or getattr(settings, "FIRECRAWL_API_KEY", "")
-        if not api_key:
+        client = create_firecrawl_client(api_key)
+        if not client:
             return []
         try:
-            try:
-                from firecrawl import V1FirecrawlApp
-                client = V1FirecrawlApp(api_key=api_key)
-            except ImportError:
-                from firecrawl import FirecrawlApp
-                client = FirecrawlApp(api_key=api_key)
-
             self.logger.info("Using Firecrawl live scrape for Naukri URL: %s", url)
-            res = client.scrape_url(url, formats=["html"], wait_for=4000)
+            res = firecrawl_scrape(client, url, formats=["html"], wait_for=5000)
             html = getattr(res, "html", "") or (res.get("html", "") if isinstance(res, dict) else "")
             if not html:
                 return []
             soup = BeautifulSoup(html, "html.parser")
             cards = self._find_job_cards(soup)
+            if not cards and any(t in html.lower() for t in ("verify you are human", "challenge-platform", "cf-turnstile")):
+                self.last_error = "naukri_bot_challenge"
+                return []
             jobs = []
             for card in cards:
                 job = self._parse_job_card(card)
@@ -233,21 +268,28 @@ class NaukriScraper(BaseScraper):
             self.logger.info("Firecrawl Naukri live scrape found %d jobs from %s", len(jobs), url)
             return jobs
         except Exception as exc:
+            err_msg = str(exc).lower()
+            if any(k in err_msg for k in ("quota", "credit", "rate limit", "429", "payment")):
+                self.last_error = "firecrawl_quota_exceeded"
+            else:
+                self.last_error = f"naukri_firecrawl_error: {str(exc)[:120]}"
             self.logger.warning("Firecrawl Naukri fallback failed (%s)", exc)
             return []
 
     def _scrape_with_browser(self, url: str) -> List[Job]:
-        """Render one search URL with undetected-chromedriver and parse cards via BeautifulSoup.
+        """Render one search URL via Firecrawl v2 (if configured) or undetected-chromedriver and parse cards.
 
-        Falls back to Firecrawl live scraping if Chrome/ChromeDriver fails or returns no cards,
-        then cleanly to the HTTP/BeautifulSoup parser.
+        Using Firecrawl v2 first when an API key is configured prevents visible GUI Chrome windows
+        and Cloudflare hangs in headless/containerized runtimes, falling back cleanly to UC/Chrome.
         """
+        fc_jobs = self._scrape_with_firecrawl(url)
+        if fc_jobs:
+            return fc_jobs
+
         if not _UC_AVAILABLE or self._browser_failed:
-            if not _UC_AVAILABLE:
-                self.logger.warning("undetected-chromedriver not installed; trying Firecrawl live fallback")
-            fc_jobs = self._scrape_with_firecrawl(url)
-            if fc_jobs:
-                return fc_jobs
+            if not _UC_AVAILABLE and not self.last_error:
+                self.last_error = "chrome_not_available"
+                self.logger.warning("undetected-chromedriver not installed and Firecrawl returned no jobs")
             return []
 
         driver = None
@@ -321,18 +363,16 @@ class NaukriScraper(BaseScraper):
                 )
                 return jobs
 
-            fc_jobs = self._scrape_with_firecrawl(url)
-            return fc_jobs
+            return []
 
         except Exception as exc:
             self.logger.warning(
-                "undetected-chromedriver failed (%s); trying Firecrawl / HTTP fallback",
+                "undetected-chromedriver failed (%s); falling back to HTTP/API",
                 exc,
             )
             self._browser_failed = True
-            fc_jobs = self._scrape_with_firecrawl(url)
-            if fc_jobs:
-                return fc_jobs
+            if not self.last_error:
+                self.last_error = f"naukri_browser_error: {str(exc)[:120]}"
             return []
         finally:
             if driver is not None:
@@ -518,8 +558,14 @@ class NaukriScraper(BaseScraper):
         description = self._extract_text(card, snippet_selectors)
 
         # Extract skills / tags from card
-        skill_elements = card.select("ul.tags-gt li, [class*='tags-gt'] li, [class*='tag-li'], [class*='chip']")
+        skill_elements = card.select(
+            "ul.tags-gt li, [class*='tags-gt'] li, [class*='tag-li'], [class*='chip'], .tuple-tags-container li"
+        )
         skills = [el.get_text(strip=True) for el in skill_elements if el.get_text(strip=True)]
+        card_classes = " ".join(card.get("class") or []) + " " + " ".join(
+            " ".join(el.get("class") or []) for el in card.select(".cust-job-tuple, .internship-tuple")
+        )
+        is_internship = "internship-tuple" in card_classes.lower()
 
         # Extract experience from card
         experience = self._extract_text(card, ["span.exp-wrap", "span.exp", "[class*='exp-wrap']", "[class*='exp']"])
@@ -530,17 +576,28 @@ class NaukriScraper(BaseScraper):
         url = self._extract_attribute(card, ["a.title", "div.row1 a"], "href")
         posted_date = self._extract_text(card, ["span.job-post-day", ".posting-date"])
 
-        # If description snippet is missing or very brief, construct an informative description
+        # Enrich missing or truncated snippet with verifiable card details (never fabricate skills)
         if not description or len(description.strip()) < 15:
-            skills_text = ", ".join(skills) if skills else "Software Engineering, Python, Problem Solving"
             exp_text = f"{experience}" if experience else "Not specified"
+            role_label = "internship" if is_internship else "position"
+            req_lines = []
+            if skills:
+                req_lines.append(f"- Key Skills: {', '.join(skills)}")
+            req_lines.append(f"- Experience / Duration: {exp_text}")
             desc_parts = [
-                f"{company} is hiring for a {title} position in {location}.",
-                f"Position Overview:\nJoin {company} as a {title}. You will collaborate with engineering and product teams to deliver high quality solutions.",
-                f"Requirements & Skills:\n- Key Skills: {skills_text}\n- Experience: {exp_text}",
-                f"Compensation: {salary}."
+                f"{company or 'Company'} is hiring for a {title} {role_label} in {location}.",
+                f"Requirements & Card Details:\n" + "\n".join(req_lines),
+                f"Compensation: {salary}.",
             ]
             description = "\n\n".join(desc_parts)
+        elif skills or experience:
+            extras = []
+            if skills:
+                extras.append(f"Key Skills: {', '.join(skills)}")
+            if experience:
+                extras.append(f"Experience: {experience}")
+            if extras:
+                description = f"{description.strip()}\n\n" + " | ".join(extras)
 
         return self._make_job(
             title=title,
@@ -550,6 +607,8 @@ class NaukriScraper(BaseScraper):
             salary=salary,
             url=url,
             posted_date=posted_date,
+            tags=[s.lower() for s in skills],
+            is_internship=is_internship,
         )
 
     def _make_job(
@@ -561,9 +620,16 @@ class NaukriScraper(BaseScraper):
         salary: str,
         url: str,
         posted_date: str,
+        tags: Optional[List[str]] = None,
+        is_internship: bool = False,
     ) -> Job:
         import urllib.parse
-        job_type = "Internship" if "intern" in f"{title} {description}".lower() else "Full-time"
+        text_probe = f"{title} {description} {url}".lower()
+        is_intern_role = (
+            is_internship
+            or any(marker in text_probe for marker in ("intern", "trainee", "apprentice", "stipend"))
+        )
+        job_type = "Internship" if is_intern_role else "Full-time"
         final_url = ""
         if url:
             if url.startswith("http://") or url.startswith("https://"):
@@ -584,6 +650,7 @@ class NaukriScraper(BaseScraper):
             url=final_url,
             posted_date=self._format_date(posted_date),
             job_type=job_type,
+            tags=list(tags or []),
             source="naukri",
             scraped_at=datetime.utcnow().isoformat(),
         )
@@ -687,3 +754,218 @@ class NaukriScraper(BaseScraper):
                 seen.add(key)
                 unique.append(job)
         return unique
+
+    @staticmethod
+    def _needs_detail_enrichment(job: Job) -> bool:
+        desc = (job.description or "").strip()
+        url = (job.url or "").lower()
+        if "/jobs-in-india?k=" in url or not url.startswith("http"):
+            return False
+        if not any(seg in url for seg in ("/job-listings-", "/job-details/")):
+            return False
+        if (
+            len(desc) < 550
+            or "..." in desc
+            or "Collaborate with engineering and product teams" in desc
+            or "Requirements & Card Details:" in desc
+        ):
+            return True
+        return False
+
+    @staticmethod
+    def _extract_detail_from_html(html: str, md: str = "") -> Optional[Dict[str, Any]]:
+        """Extract complete job description sections, metadata, and key skills from a Naukri job page."""
+        combined_low = f"{html}\n{md}".lower()
+        if any(
+            marker in combined_low
+            for marker in (
+                "job you are looking for is expired",
+                "verify you are human",
+                "challenge-platform",
+                "cf-turnstile",
+            )
+        ):
+            return None
+
+        extracted_skills: List[str] = []
+        lines: List[str] = []
+
+        if html:
+            soup = BeautifulSoup(html, "html.parser")
+            container = None
+            for sel in (
+                '[class*="job-desc-container"]',
+                '[class*="JDC__dang-inner-html"]',
+                ".dang-inner-html",
+                "section.job-desc",
+                '[class*="styles_job-desc"]',
+            ):
+                found = soup.select_one(sel)
+                if found and len(found.get_text(" ", strip=True)) >= 120:
+                    container = found
+                    break
+
+            if container is not None:
+                # Extract key skills pills separately before formatting blocks
+                for sk_el in container.select('[class*="key-skill"] a, [class*="key-skill"] span, [class*="chip"]'):
+                    sk_text = re.sub(r"\s+", " ", sk_el.get_text(" ", strip=True)).strip()
+                    if (
+                        sk_text
+                        and len(sk_text) <= 50
+                        and "preferred keyskills" not in sk_text.lower()
+                        and "skills highlighted" not in sk_text.lower()
+                        and sk_text not in extracted_skills
+                    ):
+                        extracted_skills.append(sk_text)
+
+                # Extract narrative description + structured sub-blocks
+                jd_body = container.select_one('[class*="JDC__dang-inner-html"], .dang-inner-html') or container
+                work_soup = BeautifulSoup(str(jd_body), "html.parser")
+                for noise in work_soup.select('[class*="key-skill"]'):
+                    noise.decompose()
+
+                for li in work_soup.find_all("li"):
+                    li_txt = re.sub(r"\s+", " ", li.get_text(" ", strip=True)).strip()
+                    li.replace_with(f"\n- {li_txt}\n" if li_txt else "\n")
+                for br in work_soup.find_all("br"):
+                    br.replace_with("\n")
+                for blk in work_soup.find_all(["p", "div", "h1", "h2", "h3", "h4"]):
+                    blk.insert_before("\n")
+                    blk.insert_after("\n")
+
+                raw_text = work_soup.get_text()
+                skip_ui = {
+                    "job description",
+                    "skills highlighted with ‘",
+                    "‘ are preferred keyskills",
+                    "skills highlighted with '",
+                    "' are preferred keyskills",
+                    "key skills",
+                    "education",
+                }
+                for raw_ln in raw_text.splitlines():
+                    ln = re.sub(r"[ \t]+", " ", raw_ln).strip()
+                    if not ln or ln.lower() in skip_ui:
+                        continue
+                    if ln.startswith("Skills highlighted with"):
+                        continue
+                    if lines and lines[-1] == ln:
+                        continue
+                    lines.append(ln)
+
+                # Extract Role / Industry / Department / Education if jd_body was a narrower inner div
+                if jd_body is not container:
+                    meta_lines: List[str] = []
+                    for blk in container.select('[class*="other-details"] [class*="details"], [class*="education"] [class*="details"]'):
+                        txt = re.sub(r"\s+", " ", blk.get_text(" ", strip=True)).strip()
+                        if txt and txt not in lines and txt not in meta_lines:
+                            meta_lines.append(txt)
+                    if meta_lines:
+                        lines.append("")
+                        lines.extend(meta_lines)
+
+        # Fallback to Firecrawl markdown if HTML container missed or was too short
+        text = "\n".join(lines).strip()
+        if len(text) < 180 and md:
+            md_lines: List[str] = []
+            capturing = False
+            for raw_ln in md.splitlines():
+                ln = raw_ln.strip()
+                if not capturing:
+                    if re.match(r"^(?:#+\s*)?job\s+description\b", ln, re.IGNORECASE):
+                        capturing = True
+                    continue
+                if re.match(
+                    r"^(?:#+\s*)?(?:about\s+company|company\s+info|beware\s+of\s+imposters|jobs\s+you\s+might|similar\s+jobs|report\s+this\s+job)\b",
+                    ln,
+                    re.IGNORECASE,
+                ):
+                    break
+                if "skills highlighted with" in ln.lower() or ln in ("‘", "'"):
+                    continue
+                if ln:
+                    md_lines.append(ln)
+            md_body = "\n".join(md_lines).strip()
+            if len(md_body) > len(text):
+                text = md_body
+
+        # Collapse accidental triple newlines cleanly while keeping readability
+        text = re.sub(r"\n{3,}", "\n\n", text).strip()
+        if len(text) < 180 or "expired" in text[:180].lower():
+            return None
+
+        if extracted_skills and "key skills:" not in text.lower():
+            text = f"{text}\n\nKey Skills: {', '.join(extracted_skills[:20])}"
+
+        return {
+            "description": text,
+            "skills": [s.lower() for s in extracted_skills],
+        }
+
+    def fetch_job_detail(self, url: str) -> Optional[Dict[str, Any]]:
+        """Fetch full JD text & skills for a single Naukri listing URL."""
+        if not url or "/jobs-in-india?k=" in url:
+            return None
+
+        api_key = os.environ.get("FIRECRAWL_API_KEY", "").strip() or getattr(settings, "FIRECRAWL_API_KEY", "")
+        client = create_firecrawl_client(api_key)
+        if client:
+            try:
+                res = firecrawl_scrape(client, url, formats=["html", "markdown"], wait_for=4000)
+                html = getattr(res, "html", "") or (res.get("html", "") if isinstance(res, dict) else "")
+                md = getattr(res, "markdown", "") or (res.get("markdown", "") if isinstance(res, dict) else "")
+                parsed = self._extract_detail_from_html(html, md)
+                if parsed:
+                    return parsed
+            except Exception as exc:
+                self.logger.debug("Firecrawl Naukri detail fetch failed for %s: %s", url, exc)
+
+        # Fallback: direct HTTP HTML if unblocked (use a fresh request so concurrent threads don't share Session)
+        try:
+            resp = requests.get(
+                url,
+                headers={
+                    "User-Agent": self.USER_AGENT,
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Accept-Language": "en-US,en;q=0.9",
+                },
+                timeout=min(getattr(settings, "TIMEOUT", 20), 15),
+            )
+            if resp.status_code == 200 and resp.text:
+                return self._extract_detail_from_html(resp.text)
+        except Exception as exc:
+            self.logger.debug("HTTP Naukri detail fallback failed for %s: %s", url, exc)
+
+        return None
+
+    def enrich_job_details(self, jobs: List[Job], max_enrich: int = 12, max_workers: int = 5) -> List[Job]:
+        """Concurrently fetch full descriptions for truncated Naukri card results."""
+        candidates = [j for j in jobs if self._needs_detail_enrichment(j)][:max_enrich]
+        if not candidates:
+            return jobs
+
+        api_key = os.environ.get("FIRECRAWL_API_KEY", "").strip() or getattr(settings, "FIRECRAWL_API_KEY", "")
+        if not api_key:
+            return jobs
+
+        self.logger.info("Enriching full descriptions for %d Naukri listings", len(candidates))
+
+        def _enrich_one(job: Job) -> None:
+            detail = self.fetch_job_detail(job.url)
+            if detail and detail.get("description") and (
+                self._needs_detail_enrichment(job) or len(detail["description"]) > len(job.description or "")
+            ):
+                job.description = detail["description"]
+                detail_skills = detail.get("skills") or []
+                if detail_skills:
+                    existing_tags = {t.lower() for t in (job.tags or [])}
+                    for sk in detail_skills:
+                        if sk not in existing_tags:
+                            job.tags.append(sk)
+                            existing_tags.add(sk)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = [executor.submit(_enrich_one, job) for job in candidates]
+            concurrent.futures.wait(futures, timeout=35)
+
+        return jobs

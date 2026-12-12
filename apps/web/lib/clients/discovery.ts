@@ -74,6 +74,34 @@ export class DiscoveryClient extends BaseServiceClient {
     );
   }
 
+  async enrichJob(
+    jobId: string,
+    job: { url?: string | null; source?: string | null; description?: string | null },
+    options?: { requestId?: string; timeoutMs?: number }
+  ): Promise<{
+    job_id: string;
+    enriched: boolean;
+    description?: string;
+    tags?: string[];
+    company?: string;
+    listing_contacts?: Array<{ kind: string; value: string; origin: string }>;
+  } | null> {
+    return this.request(
+      `/v1/jobs/${jobId}/enrich`,
+      {
+        method: "POST",
+        body: {
+          url: job.url || "",
+          source: job.source || "",
+          description: job.description || "",
+        },
+        maxRetries: 0,
+        timeoutMs: options?.timeoutMs ?? 12000,
+        requestId: options?.requestId,
+      }
+    );
+  }
+
   async healthz(): Promise<{ status: string }> {
     return this.request("/healthz", { method: "GET", maxRetries: 0, timeoutMs: 3000 });
   }

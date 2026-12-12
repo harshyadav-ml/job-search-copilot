@@ -11,6 +11,7 @@ import {
   AuditEvent,
   EventType,
   ComposeRequest,
+  Job,
   MatchResult,
   SearchResponse,
   SearchResult,
@@ -34,6 +35,8 @@ import {
   getCandidateProfileAsync,
   upsertEvidenceLedgerAsync,
   getEvidenceLedgerAsync,
+  upsertBulletDecisionsAsync,
+  updateJobEnrichmentAsync,
 } from "./storage/pipeline-db";
 
 export type PipelineState =
@@ -61,8 +64,8 @@ export const ALLOWED_TRANSITIONS: Record<PipelineState, PipelineState[]> = {
   tailor_failed: ["tailoring", "shortlisted", "skipped"],
   tailored: ["review_complete", "tailoring", "shortlisted", "skipped"],
   review_complete: ["composed", "compose_blocked", "tailoring", "skipped"],
-  composed: ["approved", "compose_blocked", "tailoring", "skipped"],
-  compose_blocked: ["composed", "tailoring", "skipped"],
+  composed: ["approved", "compose_blocked", "review_complete", "tailoring", "skipped"],
+  compose_blocked: ["composed", "review_complete", "tailoring", "skipped"],
   approved: ["drafted", "sent", "skipped"],
   drafted: ["sent", "skipped"],
   sent: ["replied", "opted_out", "skipped"],
@@ -213,13 +216,18 @@ export class GatewayOrchestrator {
     // Map state transition to valid AuditEvent type
     const eventTypeMap: Record<string, EventType> = {
       matched: "job.matched",
+      shortlisted: "job.matched",
       tailoring: "tailor.started",
       tailored: "tailor.completed",
+      tailor_failed: "tailor.completed",
       review_complete: "tailor.review_completed",
       composed: "email.composed",
       compose_blocked: "email.validation_failed",
+      approved: "email.composed",
       drafted: "email.drafted",
       sent: "email.sent",
+      replied: "email.sent",
+      opted_out: "contact.opted_out",
       skipped: "email.skipped",
     };
     const eventType: EventType = eventTypeMap[toState] || "job.discovered";
@@ -240,6 +248,7 @@ export class GatewayOrchestrator {
       payload: {
         from: currentState,
         to: toState,
+        ...(typeof evidence.dry_run === "boolean" ? { dry_run: evidence.dry_run } : {}),
         evidence: {
           user_action: evidence.user_action,
           review_status: evidence.review_status,
@@ -359,19 +368,88 @@ export class GatewayOrchestrator {
   }
 
   /**
+   * Ensure a Naukri / Wellfound job has its full listing description (not just search card snippet)
+   * before displaying or tailoring. Safe no-op in tests or when already enriched.
+   */
+  async ensureFullJobDescription(job: Job): Promise<Job> {
+    if (!job || !job.job_id || !job.url) return job;
+    const desc = (job.description || "").trim();
+    const src = (job.source || "").toLowerCase();
+    const url = job.url.trim();
+    const looksTruncated =
+      desc.length < 300 ||
+      /\.\.\.(?:\r?\n|$)/.test(desc) ||
+      /Collaborate with engineering and product teams|Work with the team on core technical challenges|Work on startup engineering initiatives/i.test(desc);
+    const isEnrichableSource =
+      (src === "naukri" || src === "wellfound") &&
+      /(?:naukri\.com\/.*(?:job-listings-|job-details\/)|wellfound\.com\/jobs\/)/i.test(url);
+
+    if (!looksTruncated || !isEnrichableSource) return job;
+    if (typeof (this.discovery as { enrichJob?: unknown })?.enrichJob !== "function") return job;
+
+    try {
+      const res = await this.discovery.enrichJob(
+        job.job_id,
+        { url, source: src, description: desc },
+        { timeoutMs: 10000 }
+      );
+      if (res?.enriched && res.description && res.description.length > desc.length) {
+        const mergedTags = Array.from(
+          new Set([
+            ...(Array.isArray(job.tags) ? job.tags : []),
+            ...(Array.isArray(res.tags) ? res.tags : []),
+          ].map((t) => String(t).toLowerCase()).filter(Boolean))
+        );
+        const updatedContacts =
+          Array.isArray(res.listing_contacts) && res.listing_contacts.length > 0
+            ? (res.listing_contacts as Job["listing_contacts"])
+            : job.listing_contacts;
+        const updatedCompany =
+          res.company && (!job.company || job.company === "Startup (Wellfound)" || job.company === "N/A")
+            ? res.company
+            : job.company;
+
+        await updateJobEnrichmentAsync(job.job_id, {
+          description: res.description,
+          tags: mergedTags,
+          company: updatedCompany,
+          listing_contacts: updatedContacts as Array<{ kind: string; value: string; origin: string }>,
+        }).catch(() => { });
+
+        return {
+          ...job,
+          description: res.description,
+          tags: mergedTags,
+          company: updatedCompany,
+          listing_contacts: updatedContacts,
+        };
+      }
+    } catch {
+      // Non-fatal fallback to existing description
+    }
+    return job;
+  }
+
+  /**
    * Tailoring: start run for a shortlisted job (or re-tailor from tailored / tailor_failed / review_complete).
    * On failure, automatically transitions to 'tailor_failed'.
    */
   async startTailor(jobId: string, profileId?: string): Promise<{ run_id: string; task_id?: string }> {
-    const canonicalJob = getJob(jobId) || (await getJobAsync(jobId));
+    let canonicalJob = getJob(jobId) || (await getJobAsync(jobId));
     if (!canonicalJob) {
       throw new Error(`Job '${jobId}' not found`);
     }
+    canonicalJob = await this.ensureFullJobDescription(canonicalJob);
 
     const pJobLocal = getPipelineJob(jobId);
     const pJobAsync = await getPipelineJobAsync(jobId).catch(() => null);
-    const pJob = pJobLocal || pJobAsync;
-    if (pJobAsync && pJobLocal && pJobAsync.state !== pJobLocal.state) {
+    const localTs = pJobLocal?.updated_at ? Date.parse(pJobLocal.updated_at) : 0;
+    const asyncTs = pJobAsync?.updated_at ? Date.parse(pJobAsync.updated_at) : 0;
+    const pJob =
+      pJobLocal && (!pJobAsync || localTs > asyncTs)
+        ? pJobLocal
+        : (pJobAsync || pJobLocal);
+    if (pJobAsync && pJobLocal && pJobAsync.state !== pJobLocal.state && pJob === pJobAsync) {
       // Sync local SQLite state with authoritative async state before validating transition
       upsertPipelineJob({
         job_id: jobId,
@@ -383,7 +461,7 @@ export class GatewayOrchestrator {
     const profId = profileId || pJob?.profile_id || "prof_default";
 
     // Advance to shortlisted first if not already there (also re-activate skipped roles)
-    const currentState = (pJobAsync?.state || pJob?.state || "discovered") as PipelineState;
+    const currentState = (pJob?.state || "discovered") as PipelineState;
     if (currentState === "discovered") {
       await this.transition(jobId, "matched");
       await this.transition(jobId, "shortlisted");
@@ -403,7 +481,6 @@ export class GatewayOrchestrator {
         const storedProfile =
           (await getCandidateProfileAsync(profId)) ||
           (await getCandidateProfileAsync("prof_default"));
-
         if (storedProfile && storedProfile.resume_raw && storedProfile.resume_raw.trim().length >= 20) {
           resumeHash = crypto
             .createHash("sha256")
@@ -423,10 +500,10 @@ export class GatewayOrchestrator {
             resume_raw: storedProfile.resume_raw,
             resume_format: "text",
             target_roles: storedProfile.target_roles || [],
-          }).catch(() => { });
+          });
         }
-      } catch {
-        // Non-fatal sync attempt
+      } catch (syncErr) {
+        console.warn("[orchestrator] Warning syncing profile to tailoring:", (syncErr as Error).message);
       }
 
       const idempotencyKey =
@@ -448,6 +525,7 @@ export class GatewayOrchestrator {
       await upsertPipelineJobAsync({
         job_id: jobId,
         run_id: runAccepted.run_id,
+        draft_id: null,
         profile_id: profId,
       });
 
@@ -492,21 +570,34 @@ export class GatewayOrchestrator {
 
     try {
       const run = await this.tailoring.getTailorRun(pJob.run_id);
+      const latest = (await getPipelineJobAsync(jobId).catch(() => null)) || getPipelineJob(jobId) || pJob;
       if (run.status === "success" || run.status === "partial") {
-        if (pJob.state === "tailoring") {
-          return await this.transition(jobId, "tailored", {
-            run_id: run.run_id,
-          });
+        if (latest.state === "tailoring") {
+          try {
+            return await this.transition(jobId, "tailored", {
+              run_id: run.run_id,
+              last_error: "",
+            });
+          } catch (transErr) {
+            if (transErr instanceof IllegalTransitionError) {
+              return (await getPipelineJobAsync(jobId).catch(() => null)) || getPipelineJob(jobId) || latest;
+            }
+            throw transErr;
+          }
         }
       } else if (run.status === "failed") {
-        if (pJob.state === "tailoring") {
+        if (latest.state === "tailoring") {
           return await this.transition(jobId, "tailor_failed", {
             last_error: "Tailoring run status: failed",
           });
         }
       }
     } catch (err) {
-      if (pJob.state === "tailoring") {
+      const isDefinitiveFailure =
+        err instanceof ServiceClientError &&
+        (err.statusCode === 404 || err.statusCode === 400 || err.statusCode === 422);
+      const latest = (await getPipelineJobAsync(jobId).catch(() => null)) || getPipelineJob(jobId) || pJob;
+      if (isDefinitiveFailure && latest.state === "tailoring") {
         return await this.transition(jobId, "tailor_failed", {
           last_error: (err as Error).message,
         });
@@ -534,6 +625,17 @@ export class GatewayOrchestrator {
       throw new Error(`Job '${jobId}' has no active tailoring run`);
     }
 
+    const allowedReviewStates = new Set([
+      "tailoring",
+      "tailored",
+      "review_complete",
+      "composed",
+      "compose_blocked",
+    ]);
+    if (!allowedReviewStates.has(pJob.state)) {
+      throw new IllegalTransitionError(pJob.state, "review_complete");
+    }
+
     const response = await this.tailoring.submitDecisions(
       pJob.run_id,
       decisions,
@@ -541,6 +643,7 @@ export class GatewayOrchestrator {
     );
 
     if (response.review_status === "complete") {
+      await upsertBulletDecisionsAsync(pJob.run_id, decisions);
       if (response.evidence_ledger) {
         await upsertEvidenceLedgerAsync(pJob.run_id, jobId, response.evidence_ledger);
       }
@@ -613,7 +716,7 @@ export class GatewayOrchestrator {
         title: detailed.job.title,
         company: detailed.job.company,
         url: detailed.job.url,
-        description_excerpt: detailed.job.description.slice(0, 300),
+        description_excerpt: detailed.job.description.slice(0, 1500),
       },
       recipient,
       sender,
@@ -755,26 +858,33 @@ export class GatewayOrchestrator {
         dry_run: params.dry_run !== undefined ? params.dry_run : true,
         idempotency_key: `${detailed.draft_id}:dispatch`,
       });
-      await this.transition(jobId, "composed", {
-        draft_id: detailed.draft_id,
-        ledger_id: detailed.run_id || undefined,
-        evidence_ledger: detailed.ledger || { ok: true },
-      });
-      await this.transition(jobId, "approved", {
-        validation: { passed: true },
-        guards: { optout: "clear" },
-        user_action: params.user_action,
-      });
-      if (result.status === "sent") {
-        await this.transition(jobId, "sent", { user_action: params.user_action });
-      } else if (result.status === "drafted" || result.status === "dry_run") {
-        await this.transition(jobId, "drafted", { user_action: params.user_action });
+      if (result.status === "sent" || result.status === "drafted" || result.status === "dry_run") {
+        await this.transition(jobId, "composed", {
+          draft_id: detailed.draft_id,
+          ledger_id: detailed.run_id || undefined,
+          evidence_ledger: detailed.ledger || { ok: true },
+        });
+        await this.transition(jobId, "approved", {
+          validation: { passed: true },
+          guards: { optout: "clear" },
+          user_action: params.user_action,
+        });
+        if (result.status === "sent") {
+          await this.transition(jobId, "sent", { user_action: params.user_action });
+        } else {
+          await this.transition(jobId, "drafted", { user_action: params.user_action });
+        }
       }
       return result;
     }
 
     const isDryRun = params.dry_run !== undefined ? params.dry_run : true;
-    const idempKey = `${detailed.draft_id}:dispatch:${action}:${isDryRun ? "dry" : "live"}`;
+    const contentDigest = crypto
+      .createHash("sha1")
+      .update(`${params.final_subject || ""}\n${params.final_body || ""}`)
+      .digest("hex")
+      .slice(0, 8);
+    const idempKey = `${detailed.draft_id}:dispatch:${action}:${isDryRun ? "dry" : "live"}:${contentDigest}`;
     const approvalEvidence: TransitionEvidence = {
       validation: { passed: validationPassed },
       guards: { optout: optoutClear ? "clear" : "blocked" },
@@ -808,13 +918,13 @@ export class GatewayOrchestrator {
       if (detailed.state === "composed") {
         await this.transition(jobId, "approved", approvalEvidence);
       }
-      await this.transition(jobId, "sent", { user_action: params.user_action });
+      await this.transition(jobId, "sent", { user_action: params.user_action, dry_run: isDryRun });
     } else if (result.status === "drafted" || result.status === "dry_run") {
       if (detailed.state === "composed") {
         await this.transition(jobId, "approved", approvalEvidence);
-        await this.transition(jobId, "drafted", { user_action: params.user_action });
+        await this.transition(jobId, "drafted", { user_action: params.user_action, dry_run: isDryRun });
       } else if (detailed.state === "approved") {
-        await this.transition(jobId, "drafted", { user_action: params.user_action });
+        await this.transition(jobId, "drafted", { user_action: params.user_action, dry_run: isDryRun });
       } else if (detailed.state === "drafted") {
         // Already in 'drafted' (e.g., saving a Gmail draft after dry_run); record audit event cleanly
         await recordEventAsync({

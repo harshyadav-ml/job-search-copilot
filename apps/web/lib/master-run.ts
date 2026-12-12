@@ -289,10 +289,18 @@ export async function masterRun(
 
   if (picksToTailor.length > 0) {
     const outcomes = await runWithConcurrency(picksToTailor, concurrency, async (pick) => {
-      // Start tailoring
+      // Start tailoring and poll briefly for terminal completion
       const run = await orchestrator.startTailor(pick.job_id, profileId);
-      // Wait or check status to reach tailored
-      await orchestrator.checkTailorProgress(pick.job_id);
+      let progress = await orchestrator.checkTailorProgress(pick.job_id);
+      let checks = 0;
+      while (progress.state === "tailoring" && checks < 20) {
+        await new Promise((r) => setTimeout(r, 1500));
+        progress = await orchestrator.checkTailorProgress(pick.job_id);
+        checks++;
+      }
+      if (progress.state === "tailor_failed") {
+        throw new Error(progress.last_error || "Tailoring failed");
+      }
       return run;
     });
 

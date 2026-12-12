@@ -338,6 +338,16 @@ def test_compose_and_dispatch_contracts():
     res = DispatchResult.model_validate(disp_res)
     assert res.status.value == "drafted"
 
+    disp_res_null_alignment = {
+        **disp_res,
+        "status": "skipped_duplicate",
+        "provider": None,
+        "provider_draft_id": None,
+        "sender_alignment": None,
+    }
+    res_null = DispatchResult.model_validate(disp_res_null_alignment)
+    assert res_null.sender_alignment is None
+
 
 def test_audit_event_contract():
     event_payload = {

@@ -26,9 +26,11 @@ from pathlib import Path
 # Inside the container: WORKDIR=/app, this file is at /app/src/worker.py
 # Two levels up → /app which is the Python root.
 # ---------------------------------------------------------------------------
-_repo_root = Path(__file__).resolve().parent.parent
-if str(_repo_root) not in sys.path:
-    sys.path.insert(0, str(_repo_root))
+_service_dir = Path(__file__).resolve().parent.parent
+_monorepo_root = _service_dir.parent.parent
+for _p in (_monorepo_root, _service_dir):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 from src.config import get_logger, settings
 from src.pipeline import run_search
@@ -45,10 +47,10 @@ def _run_once() -> None:
     logger.info("Discovery worker: starting pipeline run (query=%r)", query)
     try:
         outcome = run_search(query=query)
+        found_count = len(getattr(outcome, "jobs", []) or [])
         logger.info(
-            "Discovery worker: pipeline run complete — %d jobs found, %d persisted",
-            getattr(outcome, "total_found", 0),
-            getattr(outcome, "total_persisted", 0),
+            "Discovery worker: pipeline run complete — %d jobs found",
+            found_count,
         )
     except Exception as exc:  # noqa: BLE001
         logger.error("Discovery worker: pipeline run failed: %s", exc, exc_info=True)

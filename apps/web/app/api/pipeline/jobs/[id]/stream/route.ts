@@ -22,38 +22,55 @@ export async function GET(
   const stream = new ReadableStream({
     async start(controller) {
       let active = true;
+      let closed = false;
       let count = 0;
       const maxTicks = 60; // 2 minutes max (60 * 2s)
+      let intervalId: ReturnType<typeof setInterval> | null = null;
 
-      req.signal.addEventListener("abort", () => {
+      const closeStream = () => {
         active = false;
-        try {
-          controller.close();
-        } catch {}
-      });
-
-      const intervalId = setInterval(async () => {
-        if (!active || count++ >= maxTicks) {
+        if (intervalId) {
           clearInterval(intervalId);
+          intervalId = null;
+        }
+        if (!closed) {
+          closed = true;
           try {
             controller.close();
           } catch {}
+        }
+      };
+
+      const safeEnqueue = (chunk: string) => {
+        if (!active || closed) return;
+        try {
+          controller.enqueue(encoder.encode(chunk));
+        } catch {
+          closeStream();
+        }
+      };
+
+      req.signal.addEventListener("abort", closeStream);
+
+      const tick = async () => {
+        if (!active || closed || count++ >= maxTicks) {
+          closeStream();
           return;
         }
 
         try {
-          // Check progress if job is currently tailoring
           const detailed = await getDetailedJobAsync(jobId);
+          if (!active || closed) return;
           if (!detailed) {
-            controller.enqueue(encoder.encode(`event: error\ndata: ${JSON.stringify({ error: "job_not_found" })}\n\n`));
-            clearInterval(intervalId);
-            controller.close();
+            safeEnqueue(`event: error\ndata: ${JSON.stringify({ error: "job_not_found" })}\n\n`);
+            closeStream();
             return;
           }
 
           if (detailed.state === "tailoring" && detailed.run_id) {
             await orchestrator.checkTailorProgress(jobId).catch(() => {});
           }
+          if (!active || closed) return;
 
           const current = await getDetailedJobAsync(jobId);
           const update = {
@@ -66,23 +83,26 @@ export async function GET(
             timestamp: new Date().toISOString(),
           };
 
-          controller.enqueue(encoder.encode(`event: progress\ndata: ${JSON.stringify(update)}\n\n`));
+          safeEnqueue(`event: progress\ndata: ${JSON.stringify(update)}\n\n`);
 
-          // Terminal states for tailoring streaming
           if (
             current?.state !== "tailoring" &&
             current?.state !== "shortlisted" &&
             current?.state !== "discovered" &&
             current?.state !== "matched"
           ) {
-            controller.enqueue(encoder.encode(`event: done\ndata: ${JSON.stringify(update)}\n\n`));
-            clearInterval(intervalId);
-            controller.close();
+            safeEnqueue(`event: done\ndata: ${JSON.stringify(update)}\n\n`);
+            closeStream();
           }
         } catch (err) {
-          controller.enqueue(encoder.encode(`event: error\ndata: ${JSON.stringify({ message: (err as Error).message })}\n\n`));
+          safeEnqueue(`event: error\ndata: ${JSON.stringify({ message: (err as Error).message })}\n\n`);
         }
+      };
+
+      intervalId = setInterval(() => {
+        void tick();
       }, 2000);
+      void tick();
     },
   });
 

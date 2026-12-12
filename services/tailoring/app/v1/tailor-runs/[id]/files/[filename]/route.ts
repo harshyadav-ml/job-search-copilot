@@ -10,9 +10,11 @@ import { NextRequest, NextResponse } from "next/server";
 import {
   ALLOWED_EXPORT_FILENAMES,
   RUN_ID_REGEX,
+  buildExportFilename,
   getCachedPdf,
   sanitizeContentDispositionFilename,
 } from "@/lib/pdf-server";
+import { getCandidateProfile, getTailorRun } from "@/lib/orchestrator";
 import { requireServiceAuth } from "@/lib/auth";
 import { errorEnvelope, getRequestId } from "@/lib/response";
 
@@ -49,15 +51,35 @@ export async function GET(
     );
   }
 
-  const safeFilename = sanitizeContentDispositionFilename(filename);
+  let derivedDownloadFilename = cached.downloadFilename;
+  if (!derivedDownloadFilename) {
+    try {
+      const run = await getTailorRun(runId);
+      const profile = run?.profile_id ? await getCandidateProfile(run.profile_id) : null;
+      const candidateName =
+        profile?.candidate?.name || profile?.resume_profile?.contact?.name;
+      const docType = filename === "tailored-resume.pdf" ? "tailored" : "comparison";
+      derivedDownloadFilename = buildExportFilename(
+        candidateName,
+        run?.jdProfile?.jobTitle,
+        docType
+      );
+    } catch {
+      derivedDownloadFilename = filename;
+    }
+  }
+
+  const safeFilename = sanitizeContentDispositionFilename(
+    derivedDownloadFilename || filename
+  );
 
   return new NextResponse(cached.buffer as unknown as BodyInit, {
     status: 200,
     headers: {
       "Content-Type": cached.contentType || "application/pdf",
-      "Content-Disposition": `inline; filename="${safeFilename}"`,
+      "Content-Disposition": `attachment; filename="${safeFilename}"`,
       "Content-Length": cached.buffer.length.toString(),
-      "Cache-Control": "public, max-age=3600",
+      "Cache-Control": "no-store",
     },
   });
 }

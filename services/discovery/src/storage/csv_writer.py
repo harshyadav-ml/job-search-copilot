@@ -135,10 +135,15 @@ class CSVWriter:
                 return str(filepath)
             
             else:
-                # Add scraped timestamp to each job
-                for job in jobs:
-                    job['posted_date'] = job.get('posted_date') or job.get('posting_date') or ""
-                    job['scraped_at'] = job.get('scraped_at') or scraped_at
+                # Build shallow copies so CSV export never mutates in-memory search records
+                csv_rows = [
+                    {
+                        **job,
+                        'posted_date': job.get('posted_date') or job.get('posting_date') or "",
+                        'scraped_at': job.get('scraped_at') or scraped_at,
+                    }
+                    for job in jobs
+                ]
                 
                 # Write to CSV using csv module:
                 # Header is explicitly written as the first row with writer.writeheader()
@@ -154,7 +159,7 @@ class CSVWriter:
                     if write_header:
                         writer.writeheader()
                     
-                    writer.writerows(jobs)
+                    writer.writerows(csv_rows)
                 
                 self.logger.info(f"Saved {len(jobs)} jobs to {filepath}")
                 return str(filepath)

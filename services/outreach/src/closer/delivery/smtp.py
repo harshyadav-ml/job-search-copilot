@@ -89,7 +89,14 @@ build_message = _build_message
 
 # ── Public API ────────────────────────────────────────────────────────
 
-def send_email(to: str, subject: str, body: str, dry_run: Optional[bool] = None) -> dict:
+def send_email(
+    to: str,
+    subject: str,
+    body: str,
+    dry_run: Optional[bool] = None,
+    sender_name: Optional[str] = None,
+    sender_email: Optional[str] = None,
+) -> dict:
     """Send *body* to *to* via SMTP. Returns a status dict.
 
     When dry_run is True (or settings.DRY_RUN is True when dry_run is None), no network connection is made.
@@ -101,7 +108,7 @@ def send_email(to: str, subject: str, body: str, dry_run: Optional[bool] = None)
         return {"status": "dry_run", "message_id": None, "error_message": ""}
 
     try:
-        msg = _build_message(to, subject, body)
+        msg = _build_message(to, subject, body, sender_name=sender_name, sender_email=sender_email)
         smtp_user = (settings.SMTP_USER or "").strip()
         with _get_smtp_connection() as server:
             server.sendmail(smtp_user, to, msg.as_string())
@@ -133,11 +140,19 @@ def send_email(to: str, subject: str, body: str, dry_run: Optional[bool] = None)
         }
 
 
-def create_draft(to: str, subject: str, body: str, dry_run: Optional[bool] = None) -> dict:
+def create_draft(
+    to: str,
+    subject: str,
+    body: str,
+    dry_run: Optional[bool] = None,
+    force_smtp: bool = False,
+    sender_name: Optional[str] = None,
+    sender_email: Optional[str] = None,
+) -> dict:
     """Create draft via Gmail API if SEND_METHOD=gmail_api, or via Gmail IMAP [Gmail]/Drafts when SMTP credentials exist."""
-    if settings.SEND_METHOD == "gmail_api":
+    if settings.SEND_METHOD == "gmail_api" and not force_smtp:
         from src.closer.delivery.gmail import create_gmail_draft
-        return create_gmail_draft(to, subject, body)
+        return create_gmail_draft(to, subject, body, dry_run=dry_run, sender_name=sender_name, sender_email=sender_email)
 
     is_dry = settings.DRY_RUN if dry_run is None else dry_run
     if is_dry:
@@ -148,7 +163,7 @@ def create_draft(to: str, subject: str, body: str, dry_run: Optional[bool] = Non
     smtp_password = (settings.SMTP_PASSWORD or "").strip()
     if smtp_user and smtp_password and "gmail.com" in (settings.SMTP_HOST or "").lower():
         try:
-            msg = _build_message(to, subject, body)
+            msg = _build_message(to, subject, body, sender_name=sender_name, sender_email=sender_email)
             with imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=15) as imap:
                 imap.login(smtp_user, smtp_password)
                 imap.append(

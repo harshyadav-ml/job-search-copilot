@@ -8,7 +8,7 @@
 
 import { NextRequest } from "next/server";
 import { MatchRequestSchema } from "@copilot/contracts";
-import { matchJobs } from "@/lib/orchestrator";
+import { matchJobs, ProfileNotFoundError } from "@/lib/orchestrator";
 import { requireServiceAuth } from "@/lib/auth";
 import { errorEnvelope, getRequestId, jsonOk } from "@/lib/response";
 
@@ -41,6 +41,9 @@ export async function POST(req: NextRequest) {
     const result = await matchJobs(parseResult.data);
     return jsonOk(result, 200);
   } catch (err) {
+    if (err instanceof ProfileNotFoundError) {
+      return errorEnvelope("profile_not_found", err.message, 404, requestId);
+    }
     console.error("[POST /v1/match] Error processing match request:", err);
     return errorEnvelope(
       "match_failed",

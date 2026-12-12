@@ -72,6 +72,13 @@ import {
 } from "./prompts/quick-match";
 
 // ── In-Memory Fallback Stores ────────────────────────────────────────────────
+export class ProfileNotFoundError extends Error {
+  constructor(profileId: string) {
+    super(`Profile not found: ${profileId}`);
+    this.name = "ProfileNotFoundError";
+  }
+}
+
 export const DEFAULT_CANDIDATE_PROFILE: CandidateProfile = {
   profile_id: "prof_default",
   candidate: {
@@ -135,9 +142,7 @@ const _g = globalThis as typeof globalThis & {
   __tailoringIdempotency?: Map<string, string>;
   __tailoringMatch?: Map<string, MatchItem>;
 };
-const _PROFILES_CACHE = (_g.__tailoringProfiles ??= new Map<string, CandidateProfile>([
-  ["prof_default", DEFAULT_CANDIDATE_PROFILE],
-]));
+const _PROFILES_CACHE = (_g.__tailoringProfiles ??= new Map<string, CandidateProfile>());
 const _TAILOR_RUNS_CACHE = (_g.__tailoringRuns ??= new Map<string, TailoringRun>());
 const _IDEMPOTENCY_MAP = (_g.__tailoringIdempotency ??= new Map<string, string>()); // idempotency_key -> run_id
 const _MATCH_CACHE = (_g.__tailoringMatch ??= new Map<string, MatchItem>()); // sha256(profile_id + ":" + jd) -> MatchItem
@@ -175,7 +180,13 @@ function findMonorepoRoot(startDir: string): string {
 }
 
 function getSqliteDbPath(): string {
-  const rawPath = (process.env.SQLITE_DB_PATH || "db/dev.db").trim();
+  const envSqlite = (process.env.SQLITE_DB_PATH || "").trim();
+  const envDb = (process.env.DATABASE_URL || "").trim();
+  let rawPath = envSqlite;
+  if (!rawPath && envDb && !envDb.startsWith("postgres://") && !envDb.startsWith("postgresql://")) {
+    rawPath = envDb;
+  }
+  if (!rawPath) rawPath = "db/dev.db";
   const dbPath = rawPath.replace(/^(sqlite:\/\/\/|file:)/, "");
   if (dbPath === ":memory:" || path.isAbsolute(dbPath)) {
     return dbPath;
@@ -206,14 +217,27 @@ function extractKnownSkills(text: string): string[] {
   return skills;
 }
 
-function classifySectionHeader(line: string): "summary" | "education" | "skills" | "experience" | "projects" | "certifications" | null {
+function classifySectionHeader(
+  line: string
+):
+  | "summary"
+  | "education"
+  | "skills"
+  | "experience"
+  | "projects"
+  | "certifications"
+  | "achievements"
+  | "positions"
+  | null {
   const clean = line.toLowerCase().replace(/[:\-_•*]/g, "").trim();
   if (/^(professional summary|summary|profile|objective|about me|about)$/.test(clean)) return "summary";
   if (/^(education|academic background|academics|qualifications)$/.test(clean)) return "education";
   if (/^(skills|technical skills|core competencies|technologies|tools & technologies)$/.test(clean)) return "skills";
   if (/^(experience|work experience|employment|employment history|internships|professional experience)$/.test(clean)) return "experience";
   if (/^(projects|personal projects|academic projects|key projects|selected projects)$/.test(clean)) return "projects";
-  if (/^(certifications|licenses|certificates|achievements|awards)$/.test(clean)) return "certifications";
+  if (/^(certifications|licenses|certificates)$/.test(clean)) return "certifications";
+  if (/^(achievements|honors & awards|honors|awards)$/.test(clean)) return "achievements";
+  if (/^(positions of responsibility|leadership|extracurriculars|volunteering)$/.test(clean)) return "positions";
   return null;
 }
 
@@ -225,7 +249,11 @@ export function heuristicParseResume(
   roles: string[] = [],
   locations: string[] = []
 ): ResumeProfile {
-  const rawLines = (resumeRaw || "").split("\n").map((l) => l.trim()).filter(Boolean);
+  const rawLines = (resumeRaw || "")
+    .replace(/\uFFFD/g, "-")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
 
   const emailMatch = resumeRaw.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
   const phoneMatch = resumeRaw.match(/(?:\+?\d{1,3}[-.\s]?)?(?:\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}|\b[6-9]\d{9}\b)/);
@@ -266,6 +294,8 @@ export function heuristicParseResume(
     experience: [],
     projects: [],
     certifications: [],
+    achievements: [],
+    positions: [],
   };
   let currentSection = "header";
   for (const line of rawLines) {
@@ -277,9 +307,29 @@ export function heuristicParseResume(
     sections[currentSection].push(line);
   }
 
+  // Extract optional role headline from header lines after candidate name
+  let headline = "";
+  for (const hLine of sections.header.slice(1, 4)) {
+    const candidateH = hLine.trim();
+    if (
+      candidateH.length >= 4 &&
+      candidateH.length <= 70 &&
+      !candidateH.includes("@") &&
+      !/\b[6-9]\d{9}\b/.test(candidateH) &&
+      !/(linkedin\.com|github\.com|https?:)/i.test(candidateH) &&
+      !/,\s*(India|USA|US|UK|Rajasthan|Karnataka)/i.test(candidateH)
+    ) {
+      headline = candidateH;
+      break;
+    }
+  }
+
   // Merge wrapped continuation lines inside Skills before splitting
   const mergedSkillLines: string[] = [];
   for (const sLine of sections.skills) {
+    if (/^technical skills$/i.test(sLine.replace(/[:\-_]/g, "").trim())) {
+      continue;
+    }
     const isBulletOrCat = /^[-*•–—]\s*/.test(sLine) || /^[A-Za-z &/]+:\s*/.test(sLine);
     if (isBulletOrCat || mergedSkillLines.length === 0) {
       mergedSkillLines.push(sLine.replace(/^[-*•–—]\s*/, "").trim());
@@ -291,18 +341,34 @@ export function heuristicParseResume(
     }
   }
 
+  // Preserve ordered skill categories ("Category: item, item")
+  const skillCategories: Array<{ category: string; skills: string[] }> = [];
+  for (const sLine of mergedSkillLines) {
+    const catMatch = sLine.match(/^([A-Za-z0-9 &/+()-]+):\s*(.+)$/);
+    if (catMatch) {
+      const cat = catMatch[1].trim();
+      const vals = catMatch[2]
+        .split(",")
+        .map((v) => v.trim())
+        .filter(Boolean);
+      if (cat && vals.length > 0 && !/^technical skills$/i.test(cat)) {
+        skillCategories.push({ category: cat, skills: vals });
+      }
+    }
+  }
+
   const cleanJoinedSkillsText = mergedSkillLines.join("\n");
   const skills = extractKnownSkills(cleanJoinedSkillsText + "\n" + resumeRaw.replace(/-\n([a-z])/g, "-$1"));
   for (const sLine of mergedSkillLines) {
     const clean = sLine
       .replace(/^technical skills$/i, "")
-      .replace(/^[A-Za-z &/]+:\s*/, "");
+      .replace(/^[A-Za-z &/+()-]+:\s*/, "");
     if (!clean) continue;
-    for (const part of clean.split(/[,|•·/]+/)) {
+    for (const part of clean.split(/[,|•·]+/)) {
       const trimmed = part.trim();
       if (
         trimmed.length >= 2 &&
-        trimmed.length <= 35 &&
+        trimmed.length <= 45 &&
         !trimmed.endsWith("-") &&
         !/^(technical skills|languages|databases|libraries|frameworks|tools)$/i.test(trimmed) &&
         !skills.some((s) => s.toLowerCase() === trimmed.toLowerCase())
@@ -324,26 +390,33 @@ export function heuristicParseResume(
   const summary =
     sections.summary.length > 0
       ? sections.summary.join(" ").trim()
-      : `Candidate with skills in ${skills.slice(0, 5).join(", ") || roles.join(", ") || "software & data engineering"}.`;
+      : `Candidate with skills in ${normalizedSkills.slice(0, 5).join(", ") || roles.join(", ") || "software & data engineering"}.`;
 
-  // Parse Education
+  // Parse Education (captures location, multi-line institution, and coursework details)
   const education: ResumeProfile["education"] = [];
   if (sections.education.length > 0) {
-    const eduTextLines = sections.education.filter((l) => l.length > 3);
+    const eduTextLines = sections.education.filter((l) => l.length > 2);
     for (const line of eduTextLines) {
       const dateMatch = line.match(DATE_RANGE_REGEX) || line.match(/\b(19\d{2}|20\d{2})\b/);
       const gradDate = dateMatch ? dateMatch[0].trim() : "";
-      const withoutDate = dateMatch ? line.replace(dateMatch[0], "").trim() : line;
+      const withoutDate = (dateMatch ? line.replace(dateMatch[0], "") : line).trim();
 
-      const isDegreeLine = /(bachelor|master|b\.?\s?tech|b\.?\s?e\.?|b\.?\s?s\.?|m\.?\s?tech|m\.?\s?s\.?|ph\.?\s?d|diploma|b\.?\s?sc|m\.?\s?sc)/i.test(withoutDate);
+      const isDegreeLine = /\b(bachelor|master|credit-linked|program|certificate|b\.?\s?tech|b\.?\s?e\.?|b\.?\s?s\.?|m\.?\s?tech|m\.?\s?s\.?|ph\.?\s?d|diploma|b\.?\s?sc|m\.?\s?sc)\b/i.test(
+        withoutDate
+      );
+      const isInstitutionLine =
+        education.length > 0 &&
+        !education[education.length - 1].institution &&
+        /(university|college|institute|school|iit|nit|gurukul|academy)/i.test(withoutDate);
+
       if (isDegreeLine) {
-        const parts = withoutDate.split(/[,|–—-]\s+/).map((p) => p.trim()).filter(Boolean);
-        let degree = withoutDate;
+        const cleanedNoTrailComma = withoutDate.replace(/,\s*$/, "").trim();
+        let degree = cleanedNoTrailComma;
         let field = "";
         let institution = "";
 
-        const inMatch = withoutDate.match(/^(.+?)\s+in\s+([^,]+)(?:,\s*(.+))?$/i);
-        const parenMatch = withoutDate.match(/^(.+?)\s*\(([^)]+)\)\s*,?\s*(.*)$/);
+        const inMatch = cleanedNoTrailComma.match(/^(.+?)\s+in\s+([^,]+)(?:,\s*(.+))?$/i);
+        const parenMatch = cleanedNoTrailComma.match(/^(.+?)\s*\(([^)]+)\)\s*,?\s*(.*)$/);
         if (inMatch) {
           degree = inMatch[1].trim();
           field = inMatch[2].trim();
@@ -352,37 +425,75 @@ export function heuristicParseResume(
           degree = parenMatch[1].trim();
           field = parenMatch[2].trim();
           institution = parenMatch[3].trim();
-        } else if (parts.length >= 2) {
-          degree = parts[0];
-          institution = parts.slice(1).join(", ");
+        } else {
+          const parts = cleanedNoTrailComma.split(/[,|–—-]\s+/).map((p) => p.trim()).filter(Boolean);
+          if (parts.length >= 2) {
+            degree = parts[0];
+            institution = parts.slice(1).join(", ");
+          }
         }
 
         education.push({
-          institution: institution || "Educational Institution",
+          institution: institution || "",
           degree,
-          field: field || "Computer Science / IT",
+          field,
           graduationDate: gradDate,
+          location: "",
           gpa: "",
+          details: "",
+          url: "",
         });
-      } else if (education.length > 0 && gradDate && !education[education.length - 1].graduationDate) {
-        education[education.length - 1].graduationDate = gradDate;
+      } else if (education.length > 0) {
+        const currentEdu = education[education.length - 1];
+        if (gradDate && !currentEdu.graduationDate) {
+          currentEdu.graduationDate = gradDate;
+        }
+        if (isInstitutionLine && withoutDate) {
+          currentEdu.institution = withoutDate;
+        } else if (
+          !currentEdu.location &&
+          /^[A-Z][a-zA-Z\s]+,\s*[A-Z][a-zA-Z\s]+$/.test(withoutDate) &&
+          withoutDate.length < 45
+        ) {
+          currentEdu.location = withoutDate;
+        } else if (withoutDate) {
+          const gpaMatch = withoutDate.match(/(?:CGPA|GPA)\s*[:\-]?\s*([0-9.]+(?:\s*\/\s*[0-9.]+)?)/i);
+          if (gpaMatch && !currentEdu.gpa) {
+            currentEdu.gpa = gpaMatch[1].trim();
+          } else {
+            currentEdu.details = currentEdu.details
+              ? `${currentEdu.details} ${withoutDate}`.trim()
+              : withoutDate;
+          }
+        }
       }
+    }
+    for (const ed of education) {
+      if (!ed.institution) ed.institution = "Educational Institution";
     }
   }
 
   // Parse Projects (properly merging wrapped bullet & URL continuation lines)
   const projects: ResumeProfile["projects"] = [];
   if (sections.projects.length > 0) {
-    let currentProj: { name: string; description: string; bullets: string[]; technologies: string[] } | null = null;
+    let currentProj: {
+      name: string;
+      description: string;
+      dates: string;
+      url: string;
+      bullets: string[];
+      technologies: string[];
+    } | null = null;
     let lastWasUrl = false;
     for (const line of sections.projects) {
       const isBullet = /^[-*•–—]\s*/.test(line);
       if (isBullet) {
         const clean = line.replace(/^[-*•–—]\s*/, "").trim();
         if (!currentProj) {
-          currentProj = { name: "Project", description: "", bullets: [], technologies: [] };
+          currentProj = { name: "Project", description: "", dates: "", url: "", bullets: [], technologies: [] };
         }
         if (/^https?:\/\/\S+$/i.test(clean)) {
+          currentProj.url = currentProj.url || clean;
           currentProj.description = currentProj.description ? `${currentProj.description} | ${clean}` : clean;
           lastWasUrl = true;
         } else if (clean.length > 5) {
@@ -396,8 +507,16 @@ export function heuristicParseResume(
             ? currentProj.bullets[currentProj.bullets.length - 1]
             : "";
 
+        // Handle right-aligned date printed standalone mid-block by PDF OCR
+        if (dateMatch && line.replace(dateMatch[0], "").trim().length === 0 && currentProj && !currentProj.dates) {
+          currentProj.dates = dateMatch[0].trim();
+          if (!currentProj.description) currentProj.description = dateMatch[0].trim();
+          continue;
+        }
+
         // Append wrapped URL continuation fragment (e.g. "...X\n6G?usp=sharing")
         if (lastWasUrl && currentProj && !dateMatch && /^[A-Za-z0-9_?=&/%.-]{4,40}$/.test(line.trim())) {
+          currentProj.url = (currentProj.url || "") + line.trim();
           currentProj.description = currentProj.description + line.trim();
           continue;
         }
@@ -426,9 +545,12 @@ export function heuristicParseResume(
           projects.push(currentProj);
         }
         const titleClean: string = (dateMatch ? line.replace(dateMatch[0], "") : line).trim();
+        const extractedDate = dateMatch ? dateMatch[0].trim() : "";
         currentProj = {
           name: titleClean || line,
-          description: dateMatch ? dateMatch[0].trim() : "",
+          description: extractedDate,
+          dates: extractedDate,
+          url: "",
           bullets: [],
           technologies: [],
         };
@@ -509,21 +631,17 @@ export function heuristicParseResume(
         if (clean.length > 15) bulletLines.push(clean);
       }
     }
-    let companyFound = "";
-    if (resumeRaw.includes("CloudScale Inc.")) companyFound = "CloudScale Inc.";
-    else if (resumeRaw.includes("DevWorks LLC")) companyFound = "DevWorks LLC";
-
     if (bulletLines.length > 0) {
       experience.push({
-        company: companyFound || "Engineering Work",
-        title: roles[0] || (companyFound === "CloudScale Inc." ? "Senior Backend Engineer" : "Software Engineer"),
+        company: "Experience",
+        title: roles[0] || "Software Engineer",
         startDate: "",
         endDate: "",
         bullets: bulletLines,
       });
     } else if (rawLines.length > 0) {
       experience.push({
-        company: companyFound || "Independent Work",
+        company: "Independent Work",
         title: roles[0] || "Candidate",
         startDate: "",
         endDate: "",
@@ -532,18 +650,111 @@ export function heuristicParseResume(
     }
   }
 
+  const cleanBulletList = (items: string[]) =>
+    items.map((l) => l.replace(/^[-*•–—]\s*/, "").trim()).filter(Boolean);
+
   return {
     contact,
+    headline,
     summary,
     skills: normalizedSkills.length > 0 ? normalizedSkills : ["Python", "SQL", "Git"],
+    skillCategories,
     experience,
     projects,
     education,
-    certifications: sections.certifications,
+    certifications: cleanBulletList(sections.certifications),
+    achievements: cleanBulletList(sections.achievements),
+    positionsOfResponsibility: cleanBulletList(sections.positions),
   };
 }
 
 // ── Step 3.1: Persistent Candidate Profile ───────────────────────────────────
+
+function mergeGroqAndHeuristicResume(
+  groqParsed: ResumeProfile,
+  heuristicParsed: ResumeProfile
+): ResumeProfile {
+  const groqWorkCount = groqParsed.experience?.length ?? 0;
+  const groqProjCount = groqParsed.projects?.length ?? 0;
+  const heurWorkCount = heuristicParsed.experience?.length ?? 0;
+  const heurProjCount = heuristicParsed.projects?.length ?? 0;
+
+  const useHeuristicProjects =
+    groqProjCount === 0 && heurProjCount > 0;
+  const useHeuristicExperience =
+    groqWorkCount === 0 && heurWorkCount > 0 && groqProjCount === 0;
+
+  const mergedProjects = useHeuristicProjects
+    ? heuristicParsed.projects
+    : (groqParsed.projects || []).map((pr, idx) => {
+      const hPr = heuristicParsed.projects?.[idx];
+      return {
+        ...pr,
+        dates: pr.dates || hPr?.dates || "",
+        url: pr.url || hPr?.url || "",
+        bullets:
+          pr.bullets && pr.bullets.length > 0
+            ? pr.bullets
+            : hPr?.bullets || [],
+        technologies:
+          pr.technologies && pr.technologies.length > 0
+            ? pr.technologies
+            : hPr?.technologies || [],
+      };
+    });
+
+  const mergedEducation =
+    (groqParsed.education?.length ?? 0) > 0
+      ? (groqParsed.education || []).map((ed, idx) => {
+        const hEd = heuristicParsed.education?.[idx];
+        return {
+          ...ed,
+          location: ed.location || hEd?.location || "",
+          details: ed.details || hEd?.details || "",
+          url: ed.url || hEd?.url || "",
+        };
+      })
+      : heuristicParsed.education;
+
+  return {
+    ...groqParsed,
+    contact: {
+      name: groqParsed.contact?.name || heuristicParsed.contact.name,
+      email: groqParsed.contact?.email || heuristicParsed.contact.email,
+      phone: groqParsed.contact?.phone || heuristicParsed.contact.phone || "",
+      location: groqParsed.contact?.location || heuristicParsed.contact.location || "",
+      linkedin: groqParsed.contact?.linkedin || heuristicParsed.contact.linkedin || "",
+      github: groqParsed.contact?.github || heuristicParsed.contact.github || "",
+    },
+    headline: groqParsed.headline || heuristicParsed.headline || "",
+    summary: groqParsed.summary?.trim() || heuristicParsed.summary || "",
+    skills:
+      (groqParsed.skills?.length ?? 0) > 0
+        ? Array.from(new Set([...(groqParsed.skills || []), ...(heuristicParsed.skills || [])]))
+        : heuristicParsed.skills || [],
+    skillCategories:
+      groqParsed.skillCategories && groqParsed.skillCategories.length > 0
+        ? groqParsed.skillCategories
+        : heuristicParsed.skillCategories || [],
+    experience: useHeuristicExperience
+      ? heuristicParsed.experience
+      : groqParsed.experience || [],
+    projects: mergedProjects || [],
+    education: mergedEducation || [],
+    certifications:
+      groqParsed.certifications && groqParsed.certifications.length > 0
+        ? groqParsed.certifications
+        : heuristicParsed.certifications || [],
+    achievements:
+      groqParsed.achievements && groqParsed.achievements.length > 0
+        ? groqParsed.achievements
+        : heuristicParsed.achievements || [],
+    positionsOfResponsibility:
+      groqParsed.positionsOfResponsibility && groqParsed.positionsOfResponsibility.length > 0
+        ? groqParsed.positionsOfResponsibility
+        : heuristicParsed.positionsOfResponsibility || [],
+  };
+}
 
 export async function createCandidateProfile(params: {
   profile_id?: string;
@@ -559,17 +770,19 @@ export async function createCandidateProfile(params: {
   const locations = params.target_locations || [];
 
   let parsedResume: ResumeProfile;
+  const heuristicParsed = heuristicParseResume(params.resume_raw, params.candidate, roles, locations);
 
   try {
-    // Attempt Groq LLM parsing
-    parsedResume = await callGroq(
+    // Attempt Groq LLM parsing, backfilling any sparse/omitted fields from heuristic parser
+    const groqParsed = await callGroq(
       RESUME_PARSER_SYSTEM_PROMPT,
       buildResumeParserUserPrompt(params.resume_raw),
       ResumeProfileSchema
     );
+    parsedResume = mergeGroqAndHeuristicResume(groqParsed, heuristicParsed);
   } catch (err) {
     console.warn("[orchestrator] Groq parsing failed or not configured; using heuristic fallback:", err);
-    parsedResume = heuristicParseResume(params.resume_raw, params.candidate, roles, locations);
+    parsedResume = heuristicParsed;
   }
 
   const profile: CandidateProfile = {
@@ -589,11 +802,12 @@ export async function createCandidateProfile(params: {
   }
 
   // Persist to SQLite
+  let sdb: InstanceType<typeof Database> | null = null;
   try {
     const dbPath = getSqliteDbPath();
     const dir = path.dirname(dbPath);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    const sdb = new Database(dbPath);
+    sdb = new Database(dbPath);
     sdb.prepare(`
       INSERT INTO candidate_profiles (profile_id, candidate, resume_raw, resume_format, resume_profile, target_roles, target_locations, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
@@ -614,9 +828,10 @@ export async function createCandidateProfile(params: {
       JSON.stringify(roles),
       JSON.stringify(locations)
     );
-    sdb.close();
   } catch (sqliteErr) {
     console.warn(`[orchestrator] Could not persist profile ${profileId} to SQLite:`, sqliteErr);
+  } finally {
+    try { sdb?.close(); } catch { }
   }
 
   // Persist to DB if available
@@ -637,7 +852,10 @@ export async function createCandidateProfile(params: {
         update: {
           candidate: params.candidate as unknown as PrismaJsonRecord,
           resumeRaw: params.resume_raw,
+          resumeFormat: format,
           resumeProfile: parsedResume as unknown as PrismaJsonRecord,
+          targetRoles: roles as PrismaJsonList,
+          targetLocations: locations as PrismaJsonList,
         },
       });
     }
@@ -649,106 +867,158 @@ export async function createCandidateProfile(params: {
 }
 
 export async function getCandidateProfile(profileId: string): Promise<CandidateProfile | null> {
-  // 1. Check SQLite candidate_profiles table first to pick up real user resumes
-  try {
-    const dbPath = getSqliteDbPath();
-    if (fs.existsSync(dbPath)) {
-      const sdb = new Database(dbPath, { readonly: false });
-      const row = sdb.prepare(
-        "SELECT profile_id, candidate, resume_raw, resume_format, resume_profile, target_roles, target_locations FROM candidate_profiles WHERE profile_id = ?"
-      ).get(profileId) as Record<string, string | undefined> | undefined;
+  const dbUrl = (process.env.DATABASE_URL || "").trim();
+  const isPgMode = dbUrl.startsWith("postgres://") || dbUrl.startsWith("postgresql://");
 
-      if (row && row.resume_raw && row.resume_raw.trim().length >= 20) {
-        let parsedResume: ResumeProfile | null = null;
-        if (row.resume_profile) {
-          try {
-            parsedResume = JSON.parse(row.resume_profile);
-          } catch { }
+  const readFromSqlite = async (): Promise<CandidateProfile | null> => {
+    let sdb: InstanceType<typeof Database> | null = null;
+    try {
+      const dbPath = getSqliteDbPath();
+      if (fs.existsSync(dbPath)) {
+        sdb = new Database(dbPath, { readonly: false });
+        const row = sdb.prepare(
+          "SELECT profile_id, candidate, resume_raw, resume_format, resume_profile, target_roles, target_locations FROM candidate_profiles WHERE profile_id = ?"
+        ).get(profileId) as Record<string, string | undefined> | undefined;
+
+        if (row && (!row.resume_raw || row.resume_raw.trim().length < 20)) {
+          _PROFILES_CACHE.delete(profileId);
+          return null;
         }
-
-        let candObj: Candidate = { name: "Candidate", email: "candidate@example.com" };
-        try { candObj = JSON.parse(row.candidate || "{}"); } catch { }
-
-        const roles: string[] = row.target_roles ? (typeof row.target_roles === "string" ? JSON.parse(row.target_roles) : row.target_roles) : [];
-        const locs: string[] = row.target_locations ? (typeof row.target_locations === "string" ? JSON.parse(row.target_locations) : row.target_locations) : [];
-
-        const hasWorkOrProjects =
-          parsedResume &&
-          ((Array.isArray(parsedResume.experience) && parsedResume.experience.length > 0) ||
-            (Array.isArray(parsedResume.projects) && parsedResume.projects.length > 0));
-
-        if (!hasWorkOrProjects) {
-          try {
-            parsedResume = await callGroq(
-              RESUME_PARSER_SYSTEM_PROMPT,
-              buildResumeParserUserPrompt(row.resume_raw),
-              ResumeProfileSchema
-            );
-          } catch {
-            parsedResume = heuristicParseResume(row.resume_raw, candObj, roles, locs);
+        if (row && row.resume_raw && row.resume_raw.trim().length >= 20) {
+          let parsedResume: ResumeProfile | null = null;
+          if (row.resume_profile) {
+            try {
+              parsedResume = JSON.parse(row.resume_profile);
+            } catch { }
           }
 
-          try {
-            sdb.prepare("UPDATE candidate_profiles SET resume_profile = ? WHERE profile_id = ?").run(
-              JSON.stringify(parsedResume),
-              profileId
-            );
-          } catch { }
-        }
-        sdb.close();
+          let candObj: Candidate = { name: "Candidate", email: "candidate@example.com" };
+          try { candObj = JSON.parse(row.candidate || "{}"); } catch { }
 
-        const profile: CandidateProfile = {
-          profile_id: String(row.profile_id || profileId),
-          candidate: candObj,
-          resume_raw: row.resume_raw,
-          resume_format: (row.resume_format as CandidateProfile["resume_format"]) || "text",
-          resume_profile: parsedResume ?? undefined,
-          target_roles: roles,
-          target_locations: locs,
-        };
-        _PROFILES_CACHE.set(profileId, profile);
-        return profile;
+          const roles: string[] = row.target_roles ? (typeof row.target_roles === "string" ? JSON.parse(row.target_roles) : row.target_roles) : [];
+          const locs: string[] = row.target_locations ? (typeof row.target_locations === "string" ? JSON.parse(row.target_locations) : row.target_locations) : [];
+
+          const hasWorkOrProjects =
+            parsedResume &&
+            ((Array.isArray(parsedResume.experience) && parsedResume.experience.length > 0) ||
+              (Array.isArray(parsedResume.projects) && parsedResume.projects.length > 0));
+
+          if (!hasWorkOrProjects) {
+            const heuristicParsed = heuristicParseResume(row.resume_raw, candObj, roles, locs);
+            try {
+              const groqParsed = await callGroq(
+                RESUME_PARSER_SYSTEM_PROMPT,
+                buildResumeParserUserPrompt(row.resume_raw),
+                ResumeProfileSchema
+              );
+              parsedResume = mergeGroqAndHeuristicResume(groqParsed, heuristicParsed);
+            } catch {
+              parsedResume = heuristicParsed;
+            }
+
+            try {
+              sdb.prepare("UPDATE candidate_profiles SET resume_profile = ? WHERE profile_id = ?").run(
+                JSON.stringify(parsedResume),
+                profileId
+              );
+            } catch { }
+          }
+
+          const profile: CandidateProfile = {
+            profile_id: String(row.profile_id || profileId),
+            candidate: candObj,
+            resume_raw: row.resume_raw,
+            resume_format: (row.resume_format as CandidateProfile["resume_format"]) || "text",
+            resume_profile: parsedResume ?? undefined,
+            target_roles: roles,
+            target_locations: locs,
+          };
+          _PROFILES_CACHE.set(profileId, profile);
+          return profile;
+        }
       }
-      sdb.close();
+    } catch (err) {
+      console.warn(`[orchestrator] Error reading candidate_profiles from SQLite:`, err);
+    } finally {
+      try { sdb?.close(); } catch { }
     }
-  } catch (err) {
-    console.warn(`[orchestrator] Error reading candidate_profiles from SQLite:`, err);
+    return null;
+  };
+
+  const readFromPrisma = async (): Promise<CandidateProfile | null> => {
+    try {
+      const prisma = await getPrisma();
+      if (prisma?.candidateProfile?.findUnique) {
+        const record = await prisma.candidateProfile.findUnique({
+          where: { profileId },
+        });
+        if (record && (!record.resumeRaw || record.resumeRaw.trim().length < 20)) {
+          _PROFILES_CACHE.delete(profileId);
+          return null;
+        }
+        if (record && record.resumeRaw && record.resumeRaw.trim().length >= 20) {
+          const candObj = (record.candidate || { name: "Candidate", email: "candidate@example.com" }) as Candidate;
+          const roles = (record.targetRoles as string[]) || [];
+          const locs = (record.targetLocations as string[]) || [];
+          let parsedResume = record.resumeProfile as ResumeProfile | null;
+          const hasWorkOrProjects =
+            parsedResume &&
+            ((Array.isArray(parsedResume.experience) && parsedResume.experience.length > 0) ||
+              (Array.isArray(parsedResume.projects) && parsedResume.projects.length > 0));
+          if (!hasWorkOrProjects) {
+            const heuristicParsed = heuristicParseResume(record.resumeRaw, candObj, roles, locs);
+            try {
+              const groqParsed = await callGroq(
+                RESUME_PARSER_SYSTEM_PROMPT,
+                buildResumeParserUserPrompt(record.resumeRaw),
+                ResumeProfileSchema
+              );
+              parsedResume = mergeGroqAndHeuristicResume(groqParsed, heuristicParsed);
+            } catch {
+              parsedResume = heuristicParsed;
+            }
+            try {
+              await prisma.candidateProfile.update({
+                where: { profileId },
+                data: { resumeProfile: parsedResume as unknown as PrismaJsonRecord },
+              });
+            } catch { }
+          }
+          const profile: CandidateProfile = {
+            profile_id: record.profileId,
+            candidate: candObj,
+            resume_raw: record.resumeRaw,
+            resume_format: (record.resumeFormat as "text" | "pdf" | "json") || "text",
+            resume_profile: parsedResume ?? undefined,
+            target_roles: roles,
+            target_locations: locs,
+          };
+          _PROFILES_CACHE.set(profileId, profile);
+          return profile;
+        }
+      }
+    } catch (err) {
+      console.warn(`[orchestrator] Error reading profile ${profileId} from database:`, err);
+    }
+    return null;
+  };
+
+  // In PostgreSQL mode, read Postgres FIRST so updates from Gateway are never shadowed by stale SQLite
+  if (isPgMode) {
+    const pgProf = await readFromPrisma();
+    if (pgProf) return pgProf;
+    const sqlProf = await readFromSqlite();
+    if (sqlProf) return sqlProf;
+  } else {
+    const sqlProf = await readFromSqlite();
+    if (sqlProf) return sqlProf;
+    const pgProf = await readFromPrisma();
+    if (pgProf) return pgProf;
   }
 
-  // 2. Check in-memory cache
+  // Fallback to in-memory cache (for in-memory test runs)
   if (_PROFILES_CACHE.has(profileId)) {
     return _PROFILES_CACHE.get(profileId)!;
-  }
-
-  // 3. Check Prisma
-  try {
-    const prisma = await getPrisma();
-    if (prisma?.candidateProfile?.findUnique) {
-      const record = await prisma.candidateProfile.findUnique({
-        where: { profileId },
-      });
-      if (record) {
-        const profile: CandidateProfile = {
-          profile_id: record.profileId,
-          candidate: record.candidate as Candidate,
-          resume_raw: record.resumeRaw,
-          resume_format: (record.resumeFormat as "text" | "pdf" | "json") || "text",
-          resume_profile: record.resumeProfile as ResumeProfile,
-          target_roles: (record.targetRoles as string[]) || [],
-          target_locations: (record.targetLocations as string[]) || [],
-        };
-        _PROFILES_CACHE.set(profileId, profile);
-        return profile;
-      }
-    }
-  } catch (err) {
-    console.warn(`[orchestrator] Error reading profile ${profileId} from database:`, err);
-  }
-
-  // Fallback to default candidate profile if requesting prof_default
-  if (profileId === "prof_default") {
-    _PROFILES_CACHE.set(profileId, DEFAULT_CANDIDATE_PROFILE);
-    return DEFAULT_CANDIDATE_PROFILE;
   }
 
   return null;
@@ -759,7 +1029,7 @@ export async function getCandidateProfile(profileId: string): Promise<CandidateP
 export async function matchJobs(request: MatchRequest): Promise<MatchResult> {
   const profile = await getCandidateProfile(request.profile_id);
   if (!profile || !profile.resume_profile) {
-    throw new Error(`Profile not found: ${request.profile_id}`);
+    throw new ProfileNotFoundError(request.profile_id);
   }
 
   const results: MatchItem[] = [];
@@ -774,7 +1044,7 @@ export async function matchJobs(request: MatchRequest): Promise<MatchResult> {
     const batch = request.jobs.slice(i, i + BATCH_SIZE);
 
     for (const job of batch) {
-      const cacheKey = sha256(`${request.profile_id}:${job.description}`);
+      const cacheKey = sha256(`${request.profile_id}:${job.job_id}:${job.title}:${job.description}`);
       if (_MATCH_CACHE.has(cacheKey)) {
         results.push(_MATCH_CACHE.get(cacheKey)!);
         continue;
@@ -818,9 +1088,16 @@ export async function matchJobs(request: MatchRequest): Promise<MatchResult> {
             titleLower.includes("designer") ||
             titleLower.includes("recruiter");
 
-          const matchedSkills = resumeSkills.filter(
-            (s) => jdLower.includes(s.toLowerCase()) || titleLower.includes(s.toLowerCase())
-          );
+          const matchedSkills = resumeSkills.filter((s) => {
+            const term = s.trim();
+            if (!term) return false;
+            if (term.length <= 2) {
+              const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+              return new RegExp(`(?:^|[^a-zA-Z0-9])${escaped}(?:$|[^a-zA-Z0-9])`).test(`${job.title} ${job.description}`);
+            }
+            const low = term.toLowerCase();
+            return jdLower.includes(low) || titleLower.includes(low);
+          });
           const coverage = matchedSkills.length / Math.max(1, Math.min(5, resumeSkills.length));
 
           if (isMismatchRole) {
@@ -878,14 +1155,16 @@ function persistRunToSqlite(
   run: TailoringRun,
   job: { job_id: string; title: string; company: string; description?: string }
 ) {
+  let sdb: InstanceType<typeof Database> | null = null;
   try {
     const dbPath = getSqliteDbPath();
     const dir = path.dirname(dbPath);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
 
-    const sdb = new Database(dbPath);
+    sdb = new Database(dbPath);
 
-    const activeProfile = _PROFILES_CACHE.get(run.profile_id) || DEFAULT_CANDIDATE_PROFILE;
+    const activeProfile = _PROFILES_CACHE.get(run.profile_id);
+    const activeCandidate = activeProfile?.candidate || { name: "Candidate", email: "" };
 
     // Ensure candidate_profiles entry exists
     sdb.prepare(`
@@ -893,9 +1172,9 @@ function persistRunToSqlite(
       VALUES (?, ?, ?, ?)
     `).run(
       run.profile_id,
-      JSON.stringify(activeProfile.candidate),
-      activeProfile.resume_raw,
-      JSON.stringify(activeProfile.resume_profile || {})
+      JSON.stringify(activeCandidate),
+      activeProfile?.resume_raw || "",
+      JSON.stringify(activeProfile?.resume_profile || {})
     );
 
     // Ensure jobs entry exists
@@ -908,7 +1187,7 @@ function persistRunToSqlite(
       job.company,
       "Unknown",
       job.description || "",
-      "https://example.com/job/" + job.job_id,
+      "",
       "direct"
     );
 
@@ -939,22 +1218,23 @@ function persistRunToSqlite(
       JSON.stringify(run.gaps || []),
       JSON.stringify(run.artifacts || {})
     );
-    sdb.close();
   } catch {
     // Non-fatal
+  } finally {
+    try { sdb?.close(); } catch { }
   }
 }
 
 function loadRunFromSqlite(runId: string): TailoringRun | null {
+  let sdb: InstanceType<typeof Database> | null = null;
   try {
     const dbPath = getSqliteDbPath();
     if (!fs.existsSync(dbPath)) return null;
 
-    const sdb = new Database(dbPath, { readonly: true });
+    sdb = new Database(dbPath, { readonly: true });
     const row = sdb.prepare(
       "SELECT run_id, job_id, profile_id, status, steps, jd_profile, original_score, tailored_resume, tailored_score, gaps, artifacts FROM tailoring_runs WHERE run_id = ?"
     ).get(runId) as Record<string, string | null | undefined> | undefined;
-    sdb.close();
 
     if (!row) return null;
 
@@ -986,6 +1266,8 @@ function loadRunFromSqlite(runId: string): TailoringRun | null {
     };
   } catch {
     return null;
+  } finally {
+    try { sdb?.close(); } catch { }
   }
 }
 
@@ -999,16 +1281,17 @@ export async function createTailorRun(
   // Idempotency check
   if (idempotency_key && _IDEMPOTENCY_MAP.has(idempotency_key)) {
     const existingRunId = _IDEMPOTENCY_MAP.get(idempotency_key)!;
+    const existingRun = _TAILOR_RUNS_CACHE.get(existingRunId);
     return {
       task_id: mintTaskId(),
       run_id: existingRunId,
-      status: "queued",
+      status: existingRun?.status === "running" || existingRun?.status === "queued" ? existingRun.status : "queued",
     };
   }
 
   const profile = await getCandidateProfile(profile_id);
   if (!profile || !profile.resume_profile) {
-    throw new Error(`Profile not found: ${profile_id}`);
+    throw new ProfileNotFoundError(profile_id);
   }
 
   const runId = mintRunId();
@@ -1197,26 +1480,32 @@ export async function executeTailoringPipeline(
       });
     };
 
-    let originalScore: MatchScore;
-    try {
-      originalScore = normalizeScore(
-        await callGroq(
-          MATCH_SCORING_SYSTEM_PROMPT,
-          buildMatchScoringUserPrompt(
-            resumeProfile as unknown as PrismaJsonRecord,
-            jdProfile as unknown as PrismaJsonRecord
-          ),
-          MatchScoreSchema
-        )
-      );
-    } catch {
-      originalScore = computeFallbackMatch(resumeSkills);
-    }
-    run.originalScore = originalScore;
+    // Step 3-5 run concurrently once JD extraction completes to eliminate sequential wait latency
+    let originalScore: MatchScore = computeFallbackMatch(resumeSkills);
     if (run.steps) {
-      run.steps.score_original = "ok";
+      run.steps.score_original = "running";
       run.steps.rewrite_bullets = "running";
+      run.steps.gap_analysis = "running";
     }
+
+    const scoreOriginalPromise = (async () => {
+      try {
+        originalScore = normalizeScore(
+          await callGroq(
+            MATCH_SCORING_SYSTEM_PROMPT,
+            buildMatchScoringUserPrompt(
+              resumeProfile as unknown as PrismaJsonRecord,
+              jdProfile as unknown as PrismaJsonRecord
+            ),
+            MatchScoreSchema
+          )
+        );
+      } catch {
+        originalScore = computeFallbackMatch(resumeSkills);
+      }
+      run.originalScore = originalScore;
+      if (run.steps) run.steps.score_original = "ok";
+    })();
 
     // ── Step 4: Rewrite Bullets (Experience + Projects) in Parallel (limit 4) ─
     let bulletCounter = 1;
@@ -1239,138 +1528,6 @@ export async function executeTailoringPipeline(
       return results;
     };
 
-    const rewriteBulletsForBlock = async (
-      orgName: string,
-      roleTitle: string,
-      bullets: string[]
-    ): Promise<RewrittenBullet[]> => {
-      const validBullets = bullets
-        .map((b) => b.trim())
-        .filter((b) => b.length > 0 && !/^https?:\/\/\S+$/i.test(b));
-      if (validBullets.length === 0) return [];
-
-      // Assign stable deterministic bullet_ids in order before concurrent execution
-      const assigned = validBullets.map((bulletText) => ({
-        bulletText,
-        bulletId: `b_${String(bulletCounter++).padStart(4, "0")}`,
-      }));
-
-      return runBoundedConcurrency(assigned, 4, async ({ bulletText, bulletId }) => {
-        const cleanOrig = bulletText.replace(/^[-•*]\s*/, "").trim();
-
-        if (/^https?:\/\/\S+$/i.test(cleanOrig)) {
-          return {
-            bullet_id: bulletId,
-            original: bulletText,
-            tailored: cleanOrig,
-            changeReason: "Preserved project reference URL verbatim",
-            keywordsAddressed: [],
-            confidence: "high",
-            riskFlag: "",
-          };
-        }
-
-        // Edge-case §2.4: fragment too short -> do not invent a full sentence
-        if (cleanOrig.length < 15 || cleanOrig.split(/\s+/).length < 3) {
-          return {
-            bullet_id: bulletId,
-            original: bulletText,
-            tailored: bulletText,
-            changeReason: "Original bullet too short to rewrite safely",
-            keywordsAddressed: [],
-            confidence: "low",
-            riskFlag: "original-too-short",
-          };
-        }
-
-        let rewritten: RewrittenBullet;
-        try {
-          rewritten = await callGroq(
-            BULLET_REWRITER_SYSTEM_PROMPT,
-            buildBulletRewriterUserPrompt(
-              cleanOrig,
-              orgName,
-              roleTitle,
-              jdProfile as unknown as PrismaJsonRecord
-            ),
-            RewrittenBulletSchema
-          );
-          rewritten.bullet_id = bulletId;
-          rewritten.original = bulletText;
-        } catch {
-          const matchedSkillsInBullet = resumeSkills.filter((s) =>
-            cleanOrig.toLowerCase().includes(s.toLowerCase())
-          );
-          const tailoredBullet =
-            cleanOrig.charAt(0).toUpperCase() + cleanOrig.slice(1);
-
-          rewritten = {
-            bullet_id: bulletId,
-            original: bulletText,
-            tailored: tailoredBullet,
-            changeReason: `Preserved verifiable details${matchedSkillsInBullet.length > 0 ? ` highlighting ${matchedSkillsInBullet.join(", ")}` : ""
-              }`,
-            keywordsAddressed: matchedSkillsInBullet.slice(0, 3),
-            confidence: "high",
-            riskFlag: "",
-          };
-        }
-
-        // Edge-case §2.4: Keep bullets crisp (< 220 chars)
-        let finalTailored = (rewritten.tailored || bulletText).trim();
-        if (finalTailored.length > 220) {
-          const clipped = finalTailored.slice(0, 217);
-          const lastSpace = clipped.lastIndexOf(" ");
-          finalTailored = (lastSpace > 120 ? clipped.slice(0, lastSpace) : clipped) + "...";
-        }
-        rewritten.tailored = finalTailored;
-
-        // Edge-case §4.1: No change -> clear false riskFlag
-        if (rewritten.tailored === cleanOrig || rewritten.tailored === bulletText) {
-          rewritten.changeReason = "No changes needed";
-          rewritten.riskFlag = "";
-        } else {
-          const heuristic = checkBulletHeuristics(bulletText, rewritten.tailored, resumeSkills);
-          if (!heuristic.valid && heuristic.riskFlag) {
-            rewritten.riskFlag = heuristic.riskFlag;
-          }
-        }
-
-        // Edge-case §4.1 & §4.2: Never report high confidence alongside a non-empty riskFlag
-        if (rewritten.riskFlag && rewritten.confidence === "high") {
-          rewritten.confidence = "medium";
-        }
-
-        return rewritten;
-      });
-    };
-
-    for (const exp of resumeProfile.experience || []) {
-      const bullets = exp.bullets || [];
-      if (bullets.length === 0) continue;
-      const rewrittenBullets = await rewriteBulletsForBlock(exp.company, exp.title, bullets);
-      if (rewrittenBullets.length > 0) {
-        tailoredExperience.push({
-          company: exp.company,
-          title: exp.title,
-          bullets: rewrittenBullets,
-        });
-      }
-    }
-
-    for (const proj of resumeProfile.projects || []) {
-      const bullets = proj.bullets || [];
-      if (bullets.length === 0) continue;
-      const rewrittenBullets = await rewriteBulletsForBlock(proj.name, "Project", bullets);
-      if (rewrittenBullets.length > 0) {
-        tailoredExperience.push({
-          company: proj.name,
-          title: "Project",
-          bullets: rewrittenBullets,
-        });
-      }
-    }
-
     // Prioritize verified candidate skills matching the JD first; NEVER inject unverified JD skills
     const jdSignalLower = new Set(
       [
@@ -1390,37 +1547,180 @@ export async function executeTailoringPipeline(
     const remainingCandidateSkills = resumeSkills.filter((s) => !matchedCandidateSkills.includes(s));
     const reorderedSkills = Array.from(new Set([...matchedCandidateSkills, ...remainingCandidateSkills]));
 
+    // Pre-assign deterministic bullet IDs across blocks so all blocks can rewrite concurrently
+    const blockPlans: Array<{
+      company: string;
+      title: string;
+      bullets: string[];
+      startId: number;
+    }> = [];
+    for (const exp of resumeProfile.experience || []) {
+      const bullets = (exp.bullets || []).map((b) => b.trim()).filter((b) => b.length > 0 && !/^https?:\/\/\S+$/i.test(b));
+      if (bullets.length > 0) {
+        blockPlans.push({ company: exp.company, title: exp.title, bullets, startId: bulletCounter });
+        bulletCounter += bullets.length;
+      }
+    }
+    for (const proj of resumeProfile.projects || []) {
+      const bullets = (proj.bullets || []).map((b) => b.trim()).filter((b) => b.length > 0 && !/^https?:\/\/\S+$/i.test(b));
+      if (bullets.length > 0) {
+        blockPlans.push({ company: proj.name, title: "Project", bullets, startId: bulletCounter });
+        bulletCounter += bullets.length;
+      }
+    }
+
+    const rewriteBlocksPromise = (async () => {
+      const rewrittenBlocks = await Promise.all(
+        blockPlans.map(async (plan) => {
+          const blockBullets = await runBoundedConcurrency(plan.bullets, 4, async (bulletText, idx) => {
+            const bulletId = `b_${String(plan.startId + idx).padStart(4, "0")}`;
+            const cleanOrig = bulletText.replace(/^[-•*]\s*/, "").trim();
+
+            if (cleanOrig.length < 15 || cleanOrig.split(/\s+/).length < 3) {
+              return {
+                bullet_id: bulletId,
+                original: bulletText,
+                tailored: bulletText,
+                changeReason: "Original bullet too short to rewrite safely",
+                keywordsAddressed: [],
+                confidence: "low" as const,
+                riskFlag: "original-too-short",
+              };
+            }
+
+            let rewritten: RewrittenBullet;
+            try {
+              rewritten = await callGroq(
+                BULLET_REWRITER_SYSTEM_PROMPT,
+                buildBulletRewriterUserPrompt(
+                  cleanOrig,
+                  plan.company,
+                  plan.title,
+                  jdProfile as unknown as PrismaJsonRecord
+                ),
+                RewrittenBulletSchema
+              );
+              rewritten.bullet_id = bulletId;
+              rewritten.original = bulletText;
+            } catch {
+              const matchedSkillsInBullet = resumeSkills.filter((s) =>
+                cleanOrig.toLowerCase().includes(s.toLowerCase())
+              );
+              const tailoredBullet = cleanOrig.charAt(0).toUpperCase() + cleanOrig.slice(1);
+              rewritten = {
+                bullet_id: bulletId,
+                original: bulletText,
+                tailored: tailoredBullet,
+                changeReason: `Preserved verifiable details${matchedSkillsInBullet.length > 0 ? ` highlighting ${matchedSkillsInBullet.join(", ")}` : ""
+                  }`,
+                keywordsAddressed: matchedSkillsInBullet.slice(0, 3),
+                confidence: "high",
+                riskFlag: "",
+              };
+            }
+
+            let finalTailored = (rewritten.tailored || bulletText).trim();
+            if (finalTailored.length > 260) {
+              const slice = finalTailored.slice(0, 260);
+              const lastSentenceEnd = Math.max(
+                slice.lastIndexOf(". "),
+                slice.lastIndexOf("! "),
+                slice.lastIndexOf("? ")
+              );
+              if (lastSentenceEnd > 100) {
+                finalTailored = slice.slice(0, lastSentenceEnd + 1).trim();
+              } else {
+                const cleaned = cleanOrig.trim();
+                finalTailored = cleaned.length <= 260 ? cleaned : slice.trim();
+              }
+            }
+            rewritten.tailored = finalTailored;
+
+            if (rewritten.tailored === cleanOrig || rewritten.tailored === bulletText) {
+              rewritten.changeReason = "No changes needed";
+              rewritten.riskFlag = "";
+            } else {
+              const heuristic = checkBulletHeuristics(bulletText, rewritten.tailored, resumeSkills);
+              if (!heuristic.valid && heuristic.riskFlag) {
+                rewritten.riskFlag = heuristic.riskFlag;
+              }
+            }
+
+            if (rewritten.riskFlag && rewritten.confidence === "high") {
+              rewritten.confidence = "medium";
+            }
+            return rewritten;
+          });
+          return { company: plan.company, title: plan.title, bullets: blockBullets };
+        })
+      );
+      for (const blk of rewrittenBlocks) {
+        if (blk.bullets.length > 0) tailoredExperience.push(blk);
+      }
+    })();
+
     // Generate grounded summary aligned to candidate's actual education, projects, and skills
     let tailoredSummary = "";
-    try {
-      const SummarySchema = z.object({ tailoredSummary: z.string() });
-      const topEdu = resumeProfile.education?.[0];
-      const projNames = (resumeProfile.projects || []).map((p) => p.name).join(", ");
-      const expRoles = (resumeProfile.experience || []).map((e) => `${e.title} at ${e.company}`).join(", ");
-      const summaryResult = await callGroq(
-        `You are a truthful technical resume writer. Write a concise 2-3 sentence Professional Summary tailored for "${job.title}" at "${job.company}".
+    const summaryPromise = (async () => {
+      try {
+        const SummarySchema = z.object({ tailoredSummary: z.string() });
+        const topEdu = resumeProfile.education?.[0];
+        const projNames = (resumeProfile.projects || []).map((p) => p.name).join(", ");
+        const expRoles = (resumeProfile.experience || []).map((e) => `${e.title} at ${e.company}`).join(", ");
+        const summaryResult = await callGroq(
+          `You are a truthful technical resume writer. Write a concise 2-3 sentence Professional Summary tailored for "${job.title}" at "${job.company}".
 RULES (non-negotiable):
 - Ground EVERY claim strictly in the candidate's real background (summary, education, skills, experience/projects).
 - If the candidate is a student or has projects instead of work history, frame them accurately as a student/candidate — NEVER invent job titles, years of experience, companies, or unverified tools.
 - Return ONLY JSON: { "tailoredSummary": "..." }.`,
-        `Candidate Summary: ${resumeProfile.summary}
+          `Candidate Summary: ${resumeProfile.summary}
 Education: ${topEdu ? `${topEdu.degree} (${topEdu.field}) at ${topEdu.institution} (${topEdu.graduationDate})` : "None"}
 Verified Skills: ${reorderedSkills.slice(0, 14).join(", ")}
 Work Experience: ${expRoles || "None (project-focused candidate)"}
 Projects: ${projNames || "None"}
 Target Role: ${job.title} at ${job.company}`,
-        SummarySchema
-      );
-      tailoredSummary = summaryResult.tailoredSummary.trim();
-    } catch {
-      const topEdu = resumeProfile.education?.[0];
-      const topSkillsStr = reorderedSkills.slice(0, 6).join(", ");
-      if (topEdu) {
-        tailoredSummary = `${topEdu.degree}${topEdu.field ? ` (${topEdu.field})` : ""} candidate at ${topEdu.institution} with hands-on experience in ${topSkillsStr || "technical projects"}. Targeting the ${job.title} role at ${job.company} to apply analytical problem-solving and practical project delivery.`;
-      } else {
-        tailoredSummary = `${resumeProfile.summary || "Technical candidate"} Skilled in ${topSkillsStr || "core engineering"}, targeting the ${job.title} role at ${job.company}.`;
+          SummarySchema
+        );
+        tailoredSummary = summaryResult.tailoredSummary.trim();
+        if (!tailoredSummary) throw new Error("Empty summary from LLM");
+      } catch {
+        const topEdu = resumeProfile.education?.[0];
+        const topSkillsStr = reorderedSkills.slice(0, 6).join(", ");
+        if (topEdu) {
+          tailoredSummary = `${topEdu.degree}${topEdu.field ? ` (${topEdu.field})` : ""} candidate at ${topEdu.institution} with hands-on experience in ${topSkillsStr || "technical projects"}. Targeting the ${job.title} role at ${job.company} to apply analytical problem-solving and practical project delivery.`;
+        } else {
+          tailoredSummary = `${resumeProfile.summary || "Technical candidate"} Skilled in ${topSkillsStr || "core engineering"}, targeting the ${job.title} role at ${job.company}.`;
+        }
       }
-    }
+    })();
+
+    let gaps: ResumeGap[] = [];
+    const gapPromise = (async () => {
+      try {
+        const gapResult = await callGroq(
+          GAP_ANALYSIS_SYSTEM_PROMPT,
+          buildGapAnalysisUserPrompt(
+            resumeProfile as unknown as PrismaJsonRecord,
+            jdProfile as unknown as PrismaJsonRecord
+          ),
+          GapAnalysisResultSchema
+        );
+        gaps = gapResult.gaps;
+      } catch {
+        const lowerSkills = new Set(reorderedSkills.map((s) => s.toLowerCase()));
+        const missingReq = (jdProfile.requiredSkills || []).filter((s) => !lowerSkills.has(s.toLowerCase()));
+        gaps = missingReq.slice(0, 2).map((skill) => ({
+          name: skill,
+          importance: "medium" as const,
+          jdEvidence: `Job description mentions ${skill}`,
+          resumeEvidence: "Not explicitly listed in candidate skills",
+          suggestedAction: `Mention transferable projects or coursework related to ${skill} if applicable`,
+          canSafelyAdd: false,
+        }));
+      }
+    })();
+
+    await Promise.all([scoreOriginalPromise, rewriteBlocksPromise, summaryPromise, gapPromise]);
 
     run.tailoredResume = {
       tailoredSummary,
@@ -1429,32 +1729,6 @@ Target Role: ${job.title} at ${job.company}`,
     };
     if (run.steps) {
       run.steps.rewrite_bullets = "ok";
-      run.steps.gap_analysis = "running";
-    }
-
-    // ── Step 5: Gap Analysis ──────────────────────────────────────────────
-    let gaps: ResumeGap[] = [];
-    try {
-      const gapResult = await callGroq(
-        GAP_ANALYSIS_SYSTEM_PROMPT,
-        buildGapAnalysisUserPrompt(
-          resumeProfile as unknown as PrismaJsonRecord,
-          jdProfile as unknown as PrismaJsonRecord
-        ),
-        GapAnalysisResultSchema
-      );
-      gaps = gapResult.gaps;
-    } catch {
-      const lowerSkills = new Set(reorderedSkills.map((s) => s.toLowerCase()));
-      const missingReq = (jdProfile.requiredSkills || []).filter((s) => !lowerSkills.has(s.toLowerCase()));
-      gaps = missingReq.slice(0, 2).map((skill) => ({
-        name: skill,
-        importance: "medium" as const,
-        jdEvidence: `Job description mentions ${skill}`,
-        resumeEvidence: "Not explicitly listed in candidate skills",
-        suggestedAction: `Mention transferable projects or coursework related to ${skill} if applicable`,
-        canSafelyAdd: false,
-      }));
     }
     // Post-process gaps per edge-cases §2.5: cross-check skills, dedupe, verify canSafelyAdd, sort & cap at 8
     const skillLowerSet = new Set(reorderedSkills.map((s) => s.toLowerCase()));
@@ -1503,7 +1777,7 @@ Target Role: ${job.title} at ${job.company}`,
       const base = computeFallbackMatch(reorderedSkills);
       tailoredScore = normalizeScore({
         ...base,
-        overallScore: Math.min(95, Math.max(base.overallScore, (originalScore.overallScore || base.overallScore) + 8)),
+        overallScore: Math.max(originalScore.overallScore, base.overallScore),
         explanation: "Tailored bullet revisions and skill prioritization strengthen alignment with role requirements.",
       });
     }
@@ -1554,8 +1828,26 @@ Target Role: ${job.title} at ${job.company}`,
     return run;
   } catch (pipelineErr) {
     console.error(`[orchestrator] Error during pipeline steps for run ${runId}:`, pipelineErr);
-    run.status = "partial";
+    if (run.steps) {
+      for (const key of Object.keys(run.steps) as Array<keyof NonNullable<typeof run.steps>>) {
+        if (run.steps[key] === "running" || run.steps[key] === "queued") {
+          run.steps[key] = "failed";
+        }
+      }
+    }
+    const nextStatus = run.tailoredResume ? "partial" : "failed";
+    run.status = nextStatus;
     _TAILOR_RUNS_CACHE.set(runId, run);
+    persistRunToSqlite(run, job);
+    try {
+      const prisma = await getPrisma();
+      if (prisma?.tailoringRun?.update) {
+        await prisma.tailoringRun.update({
+          where: { runId },
+          data: { status: nextStatus, steps: run.steps as unknown as PrismaJsonRecord },
+        });
+      }
+    } catch { }
     return run;
   }
 }
@@ -1567,7 +1859,8 @@ async function ensureTailoringRunInPg(
   job?: { job_id: string; title: string; company: string; description?: string }
 ): Promise<void> {
   if (!prisma?.tailoringRun?.upsert) return;
-  const resolvedProfile = profile || (await getCandidateProfile(run.profile_id)) || DEFAULT_CANDIDATE_PROFILE;
+  const resolvedProfile = profile || (await getCandidateProfile(run.profile_id));
+  if (!resolvedProfile) return;
 
   if (prisma?.candidateProfile?.upsert) {
     await prisma.candidateProfile.upsert({
@@ -1794,7 +2087,30 @@ export async function processDecisions(
     }
   }
 
-  // 3. Persist bullet decisions
+  // 3. Persist bullet decisions (SQLite + Postgres)
+  let sdbDec: InstanceType<typeof Database> | null = null;
+  try {
+    const dbPath = getSqliteDbPath();
+    if (fs.existsSync(path.dirname(dbPath))) {
+      sdbDec = new Database(dbPath);
+      const stmt = sdbDec.prepare(`
+        INSERT INTO bullet_decisions (run_id, bullet_id, action, final_text, decided_at)
+        VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(run_id, bullet_id) DO UPDATE SET
+          action = excluded.action,
+          final_text = excluded.final_text,
+          decided_at = CURRENT_TIMESTAMP
+      `);
+      for (const d of request.decisions) {
+        stmt.run(runId, d.bullet_id, d.action, d.final_text || null);
+      }
+    }
+  } catch (sqliteDecErr) {
+    console.warn(`[orchestrator] Could not persist bullet decisions to SQLite for run ${runId}:`, sqliteDecErr);
+  } finally {
+    try { sdbDec?.close(); } catch { }
+  }
+
   try {
     const prisma = await getPrisma();
     if (prisma?.bulletDecision?.upsert) {
@@ -1821,15 +2137,24 @@ export async function processDecisions(
     console.warn(`[orchestrator] Could not persist bullet decisions for run ${runId}:`, err);
   }
 
-  // 4. Build Evidence Ledger (Step 3.5)
+  // 4. Build Evidence Ledger (Step 3.5) with genuinely verified matched terms
+  const verifiedSkillsLower = new Set(resumeSkills.map((s) => s.toLowerCase()));
+  const matchedKeywords = (run.jdProfile?.keywords || []).filter((kw) => {
+    const kLow = kw.toLowerCase().trim();
+    return kLow && (verifiedSkillsLower.has(kLow) || allBullets.some((b) => (b.original || "").toLowerCase().includes(kLow)));
+  });
+  const topMatchedTerms = matchedKeywords.length > 0
+    ? matchedKeywords.slice(0, 3)
+    : resumeSkills.slice(0, 3);
+
   const evidenceLedger = buildEvidenceLedger({
     candidateName,
     resumeSkills,
     tailoredExperience: run.tailoredResume?.tailoredExperience || [],
     decisions: request.decisions,
     gaps: run.gaps || [],
-    tailoredScore: run.tailoredScore?.overallScore ?? 85,
-    topMatches: run.jdProfile?.keywords?.slice(0, 3) || [],
+    tailoredScore: run.tailoredScore?.overallScore ?? run.originalScore?.overallScore ?? 0,
+    topMatches: topMatchedTerms,
     topGaps: run.gaps?.filter((g) => !g.canSafelyAdd).map((g) => g.name) || [],
   });
 
@@ -1840,19 +2165,33 @@ export async function processDecisions(
     bullets: exp.bullets.map((b) => {
       const dec = decisionsByBulletId.get(b.bullet_id);
       if (dec?.action === "revert") {
-        return { ...b, tailored: b.original, confirmed: false };
+        return { ...b, tailored: b.original, confirmed: false, reviewAction: "revert" as const };
       }
       if (dec?.action === "edit" && dec.final_text) {
-        return { ...b, tailored: dec.final_text, confirmed: true };
+        return { ...b, tailored: dec.final_text, confirmed: true, reviewAction: "edit" as const };
       }
-      return { ...b, confirmed: true };
+      return { ...b, confirmed: true, reviewAction: "accept" as const };
     }),
   }));
 
-  const resolvedResumeProfile =
+  const resolvedResumeProfile: ResumeProfile =
     (run as TailoringRunWithProfile).resumeProfile ||
-    profile?.resume_profile ||
-    DEFAULT_CANDIDATE_PROFILE.resume_profile!;
+    profile?.resume_profile || {
+      contact: {
+        name: candidateName,
+        email: profile?.candidate?.email || "",
+        phone: "",
+        location: "",
+        linkedin: profile?.candidate?.linkedin_url || "",
+        github: "",
+      },
+      summary: run.tailoredResume?.tailoredSummary || "",
+      skills: resumeSkills,
+      experience: [],
+      projects: [],
+      education: [],
+      certifications: [],
+    };
 
   const finalizedRun: TailoringRun & { resumeProfile: ResumeProfile } = {
     ...run,
@@ -1868,23 +2207,32 @@ export async function processDecisions(
     finalizedRun as unknown as Parameters<typeof generateServerPdfs>[1]
   );
   run.artifacts = artifacts;
+  run.tailoredResume = finalizedRun.tailoredResume;
   (run as TailoringRunWithProfile).resumeProfile = resolvedResumeProfile;
   _TAILOR_RUNS_CACHE.set(runId, run);
+  persistRunToSqlite(run, {
+    job_id: run.job_id,
+    title: run.jdProfile?.jobTitle || "Target Role",
+    company: run.jdProfile?.company || "Company",
+    description: "",
+  });
 
   // 6. Persist Evidence Ledger (SQLite + Postgres)
+  let sdbLed: InstanceType<typeof Database> | null = null;
   try {
     const dbPath = getSqliteDbPath();
     if (fs.existsSync(path.dirname(dbPath))) {
-      const sdb = new Database(dbPath);
-      sdb.prepare(`
+      sdbLed = new Database(dbPath);
+      sdbLed.prepare(`
         INSERT INTO evidence_ledgers (run_id, job_id, ledger)
         VALUES (?, ?, ?)
         ON CONFLICT(run_id) DO UPDATE SET ledger = excluded.ledger
       `).run(runId, run.job_id, JSON.stringify(evidenceLedger));
-      sdb.close();
     }
   } catch (sqliteErr) {
     console.warn(`[orchestrator] Could not persist evidence ledger to SQLite for run ${runId}:`, sqliteErr);
+  } finally {
+    try { sdbLed?.close(); } catch { }
   }
 
   try {

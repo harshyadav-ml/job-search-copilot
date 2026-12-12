@@ -35,3 +35,13 @@ def test_dynamic_role_and_location_slugs():
     assert parser.role_slug("frontend developer") == "frontend-developer"
     assert parser.location_slug("Bengaluru") == "bangalore"
     assert parser.location_slug("New Delhi") == "new-delhi"
+
+
+def test_parse_trailing_locations_without_preposition():
+    parser = QueryParser()
+
+    assert parser.parse("python developer bangalore") == ParsedQuery("python developer", ["bangalore"])
+    assert parser.parse("machine learning intern remote") == ParsedQuery("machine learning intern", ["remote"])
+    assert parser.parse("find machine learning intern roles in bangalore") == ParsedQuery(
+        "machine learning intern", ["bangalore"]
+    )

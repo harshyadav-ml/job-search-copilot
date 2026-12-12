@@ -23,6 +23,7 @@ import {
   ExperienceEntrySchema,
   ProjectEntrySchema,
   ResumeProfileSchema,
+  SkillCategorySchema,
 } from "./profile.js";
 import {
   MatchFailedItemSchema,
@@ -113,6 +114,7 @@ const allDefinitions: Record<string, z.ZodTypeAny> = {
   ExperienceEntry: ExperienceEntrySchema,
   ProjectEntry: ProjectEntrySchema,
   EducationEntry: EducationEntrySchema,
+  SkillCategory: SkillCategorySchema,
   ResumeProfile: ResumeProfileSchema,
   CandidateProfile: CandidateProfileSchema,
 

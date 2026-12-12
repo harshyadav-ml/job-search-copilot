@@ -12,7 +12,10 @@
           "type": "string"
         },
         "idempotency_key": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -34,8 +37,15 @@
           "default": false
         },
         "details": {
-          "type": "object",
-          "additionalProperties": {}
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": {}
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -108,7 +118,10 @@
           "pattern": "^job_[a-f0-9]{16}$"
         },
         "search_id": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "title": {
           "type": "string"
@@ -373,6 +386,18 @@
             "string",
             "null"
           ]
+        },
+        "progress_text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -480,6 +505,12 @@
         "description": {
           "type": "string"
         },
+        "dates": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
+        },
         "bullets": {
           "type": "array",
           "items": {
@@ -516,9 +547,18 @@
         "graduationDate": {
           "type": "string"
         },
+        "location": {
+          "type": "string"
+        },
         "gpa": {
           "type": "string",
           "default": ""
+        },
+        "details": {
+          "type": "string"
+        },
+        "url": {
+          "type": "string"
         }
       },
       "required": [
@@ -529,11 +569,33 @@
       ],
       "additionalProperties": false
     },
+    "SkillCategory": {
+      "type": "object",
+      "properties": {
+        "category": {
+          "type": "string"
+        },
+        "skills": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      },
+      "required": [
+        "category"
+      ],
+      "additionalProperties": false
+    },
     "ResumeProfile": {
       "type": "object",
       "properties": {
         "contact": {
           "$ref": "#/definitions/ContactInfo"
+        },
+        "headline": {
+          "type": "string"
         },
         "summary": {
           "type": "string",
@@ -545,6 +607,12 @@
             "type": "string"
           },
           "default": []
+        },
+        "skillCategories": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/SkillCategory"
+          }
         },
         "experience": {
           "type": "array",
@@ -573,6 +641,18 @@
             "type": "string"
           },
           "default": []
+        },
+        "achievements": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "positionsOfResponsibility": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "required": [
@@ -603,7 +683,14 @@
           "default": "text"
         },
         "resume_profile": {
-          "$ref": "#/definitions/ResumeProfile"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ResumeProfile"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "target_roles": {
           "type": "array",
@@ -946,6 +1033,12 @@
         "riskFlag": {
           "type": "string",
           "default": ""
+        },
+        "confirmed": {
+          "type": "boolean"
+        },
+        "reviewAction": {
+          "$ref": "#/definitions/BulletDecisionAction"
         }
       },
       "additionalProperties": false
@@ -1185,19 +1278,54 @@
           "$ref": "#/definitions/TailoringRunStatus"
         },
         "steps": {
-          "$ref": "#/definitions/TailorSteps"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TailorSteps"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "jdProfile": {
-          "$ref": "#/definitions/JobDescriptionProfile"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/JobDescriptionProfile"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "originalScore": {
-          "$ref": "#/definitions/MatchScore"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/MatchScore"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "tailoredResume": {
-          "$ref": "#/definitions/TailoredResume"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TailoredResume"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "tailoredScore": {
-          "$ref": "#/definitions/MatchScore"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/MatchScore"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "gaps": {
           "type": "array",
@@ -1241,7 +1369,10 @@
           "$ref": "#/definitions/BulletDecisionAction"
         },
         "final_text": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -1552,7 +1683,10 @@
           "default": "1.0"
         },
         "idempotency_key": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "job": {
           "$ref": "#/definitions/ComposeJob"
@@ -1567,7 +1701,10 @@
           "$ref": "#/definitions/EvidenceLedger"
         },
         "personalization_note": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "options": {
           "$ref": "#/definitions/ComposeOptions",
@@ -1769,7 +1906,10 @@
           "default": "1.0"
         },
         "idempotency_key": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "action": {
           "$ref": "#/definitions/DispatchAction"
@@ -1784,7 +1924,10 @@
           "type": "boolean"
         },
         "approved_at": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "dry_run": {
           "type": "boolean",
@@ -1876,7 +2019,14 @@
           "type": "boolean"
         },
         "sender_alignment": {
-          "$ref": "#/definitions/SenderAlignment"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/SenderAlignment"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "error": {
           "anyOf": [
@@ -1924,16 +2074,28 @@
       "type": "object",
       "properties": {
         "run_id": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "draft_id": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "search_id": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "task_id": {
-          "type": "string"
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "additionalProperties": false
@@ -1983,7 +2145,14 @@
           "$ref": "#/definitions/EventType"
         },
         "ref": {
-          "$ref": "#/definitions/AuditEventRef"
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AuditEventRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "actor": {
           "type": "string",

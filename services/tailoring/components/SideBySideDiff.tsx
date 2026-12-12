@@ -28,11 +28,13 @@ export default function SideBySideDiff({ experience, className }: SideBySideDiff
 
   const filteredExperience = experience.map((exp) => ({
     ...exp,
-    bullets: exp.bullets.filter((b) => {
-      if (filter === "high") return b.confidence === "high";
-      if (filter === "risks") return !!b.riskFlag;
-      return true;
-    }),
+    bullets: exp.bullets
+      .map((bullet, origIdx) => ({ bullet, origIdx }))
+      .filter(({ bullet }) => {
+        if (filter === "high") return bullet.confidence === "high";
+        if (filter === "risks") return !!bullet.riskFlag;
+        return true;
+      }),
   }));
 
   const totalRisks = experience.reduce(
@@ -119,12 +121,12 @@ export default function SideBySideDiff({ experience, className }: SideBySideDiff
             {/* Bullets */}
             {!isCollapsed && (
               <div className="px-4 pb-4 space-y-3 border-t border-border/50 pt-4">
-                {exp.bullets.map((bullet, bi) => (
+                {exp.bullets.map(({ bullet, origIdx }) => (
                   <BulletCard
-                    key={bi}
+                    key={origIdx}
                     bullet={bullet}
                     experienceIndex={ei}
-                    bulletIndex={bi}
+                    bulletIndex={origIdx}
                     onConfirm={handleConfirm}
                   />
                 ))}

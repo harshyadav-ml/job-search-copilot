@@ -29,16 +29,21 @@ if [[ ! -x "$UVICORN_BIN" ]]; then
   fi
 fi
 
-# ── 1. Kill stale processes on target ports ────────────────────────────────────
+# ── 1. Kill stale listening processes on target ports (never kill browser client sockets) ──
 echo "🧹 Checking for stale processes on ports 3000, 8001, 8002, 8003..."
 for port in 3000 8001 8002 8003; do
-  pids=$(lsof -ti :$port 2>/dev/null || true)
+  pids=$(lsof -tiTCP:"$port" -sTCP:LISTEN 2>/dev/null || true)
   if [[ -n "$pids" ]]; then
     for pid in $pids; do
       kill -9 "$pid" 2>/dev/null || true
     done
   fi
 done
+
+# ── 1b. Ensure @copilot/contracts and @copilot/pdf dist are up to date ───────
+echo "📦 Building shared workspace packages (@copilot/contracts, @copilot/pdf)..."
+npm run --workspace=@copilot/contracts build
+npm run --workspace=@copilot/pdf build
 
 # ── 2. Auto-verify & install scraper packages (Naukri & Wellfound) ─────────────
 SCRAPERS_READY=true
@@ -60,7 +65,16 @@ cleanup() {
   echo "🛑 Shutting down all copilot services..."
   for pid in "${PIDS[@]}"; do
     if kill -0 "$pid" 2>/dev/null; then
+      pkill -TERM -P "$pid" 2>/dev/null || true
       kill "$pid" 2>/dev/null || true
+    fi
+  done
+  for port in 3000 8001 8002 8003; do
+    pids=$(lsof -tiTCP:"$port" -sTCP:LISTEN 2>/dev/null || true)
+    if [[ -n "$pids" ]]; then
+      for pid in $pids; do
+        kill "$pid" 2>/dev/null || true
+      done
     fi
   done
   wait 2>/dev/null || true

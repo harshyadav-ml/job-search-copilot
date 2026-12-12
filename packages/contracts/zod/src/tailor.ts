@@ -34,6 +34,8 @@ export const MatchScoreSchema = z.object({
   explanation: z.string().default(""),
 });
 
+export const BulletDecisionActionSchema = z.enum(["accept", "revert", "edit"]);
+
 export const ConfidenceLevelSchema = z.enum(["high", "medium", "low"]);
 
 export const RewrittenBulletSchema = z.object({
@@ -44,6 +46,8 @@ export const RewrittenBulletSchema = z.object({
   keywordsAddressed: z.array(z.string()).default([]),
   confidence: ConfidenceLevelSchema.default("medium"),
   riskFlag: z.string().default(""),
+  confirmed: z.boolean().optional(),
+  reviewAction: BulletDecisionActionSchema.optional(),
 });
 
 export const TailoredExperienceEntrySchema = z.object({
@@ -118,11 +122,11 @@ export const TailoringRunSchema = z.object({
   job_id: z.string().regex(JOB_ID_REGEX),
   profile_id: z.string().regex(PROFILE_ID_REGEX),
   status: TailoringRunStatusSchema,
-  steps: TailorStepsSchema.optional(),
-  jdProfile: JobDescriptionProfileSchema.optional(),
-  originalScore: MatchScoreSchema.optional(),
-  tailoredResume: TailoredResumeSchema.optional(),
-  tailoredScore: MatchScoreSchema.optional(),
+  steps: TailorStepsSchema.nullable().optional(),
+  jdProfile: JobDescriptionProfileSchema.nullable().optional(),
+  originalScore: MatchScoreSchema.nullable().optional(),
+  tailoredResume: TailoredResumeSchema.nullable().optional(),
+  tailoredScore: MatchScoreSchema.nullable().optional(),
   gaps: z.array(ResumeGapSchema).default([]),
   artifacts: TailorArtifactsSchema.default({
     tailored_pdf_url: null,
@@ -130,12 +134,10 @@ export const TailoringRunSchema = z.object({
   }),
 });
 
-export const BulletDecisionActionSchema = z.enum(["accept", "revert", "edit"]);
-
 export const BulletDecisionSchema = z.object({
   bullet_id: z.string().regex(BULLET_ID_REGEX),
   action: BulletDecisionActionSchema,
-  final_text: z.string().optional(),
+  final_text: z.string().nullable().optional(),
 });
 
 export const DecisionsRequestSchema = z.object({

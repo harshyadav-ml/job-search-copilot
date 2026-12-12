@@ -19,10 +19,10 @@ export const EventTypeSchema = z.enum([
 ]);
 
 export const AuditEventRefSchema = z.object({
-  run_id: z.string().optional(),
-  draft_id: z.string().optional(),
-  search_id: z.string().optional(),
-  task_id: z.string().optional(),
+  run_id: z.string().nullable().optional(),
+  draft_id: z.string().nullable().optional(),
+  search_id: z.string().nullable().optional(),
+  task_id: z.string().nullable().optional(),
 });
 
 export const AuditEventSchema = z.object({
@@ -32,7 +32,7 @@ export const AuditEventSchema = z.object({
   profile_id: z.string().regex(PROFILE_ID_REGEX).nullable().optional(),
   service: z.enum(["gateway", "discovery", "tailoring", "outreach"]),
   type: EventTypeSchema,
-  ref: AuditEventRefSchema.optional(),
+  ref: AuditEventRefSchema.nullable().optional(),
   actor: z.enum(["user", "system", "worker"]),
   payload: z.record(z.unknown()).default({}),
   error: ErrorDetailSchema.nullable().optional(),

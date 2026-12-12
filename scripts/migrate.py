@@ -98,10 +98,11 @@ def migrate_sqlite(database_path: str, schema_file: str) -> None:
 
 
 def main():
+    default_sqlite = os.path.join("db", "dev.db")
     parser = argparse.ArgumentParser(description="Run database migrations")
     parser.add_argument("--url", default=os.environ.get("DATABASE_URL"), help="Database connection URL")
     parser.add_argument("--sqlite", action="store_true", help="Force SQLite mode")
-    parser.add_argument("--sqlite-path", default="dev.db", help="Path to SQLite DB file")
+    parser.add_argument("--sqlite-path", default=default_sqlite, help="Path to SQLite DB file")
     args = parser.parse_args()
 
     migrations_dir = os.path.join(repo_root, "db", "migrations")
@@ -116,8 +117,8 @@ def main():
     elif db_url.startswith("postgres://") or db_url.startswith("postgresql://"):
         migrate_postgres(db_url, migrations_dir)
     else:
-        print("[migrate] No PostgreSQL DATABASE_URL detected. Falling back to SQLite dev.db.")
-        migrate_sqlite("dev.db", sqlite_schema)
+        print(f"[migrate] No PostgreSQL DATABASE_URL detected. Falling back to SQLite {default_sqlite}.")
+        migrate_sqlite(default_sqlite, sqlite_schema)
 
 
 if __name__ == "__main__":

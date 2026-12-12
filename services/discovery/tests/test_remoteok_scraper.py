@@ -339,3 +339,82 @@ class TestRemoteOKScraper:
         assert isinstance(jobs[0], Job)
         mock_fetch.assert_called_once()
         mock_filter.assert_called_once()
+
+    def test_matches_keywords_skips_non_engineering_noise_for_ml(self, scraper):
+        """Ensure 'AI Marketer' does not match technical ML search queries."""
+        ai_marketer = {
+            "position": "AI Marketer",
+            "tags": ["marketing", "content"],
+            "description": "Write AI marketing campaigns and social copy.",
+        }
+        ml_eng = {
+            "position": "Software Engineer Applied AI",
+            "tags": ["python", "ai"],
+            "description": "Build production ML services.",
+        }
+        assert scraper._matches_keywords(ai_marketer, ["machine learning intern"]) is False
+        assert scraper._matches_keywords(ml_eng, ["machine learning intern"]) is True
+
+    def test_data_analyst_tag_fallback_apac_location_and_structured_html(self, scraper):
+        """Verify analyst queries trigger ?tag=analyst, accept APAC roles for Bangalore, and preserve structured descriptions."""
+        assert "analyst" not in scraper._TAG_STOPWORDS
+        assert "analyst" in scraper._TAG_SYNONYMS.get("data", [])
+
+        malaysia_analyst = {
+            "position": "Data Analyst",
+            "location": "Kuala Lumpur, Malaysia",
+            "tags": ["data", "sql"],
+            "description": "Remote APAC analytics role.",
+        }
+        assert scraper._matches_keywords(malaysia_analyst, ["data analyst"]) is True
+        assert scraper._matches_location(malaysia_analyst, ["bangalore"]) is True
+        assert scraper._matches_location(malaysia_analyst, ["remote"]) is False
+
+        formatted = scraper._clean_html(
+            "<h3>Responsibilities</h3><p>Analyze funnel metrics.</p><ul><li>Write SQL queries</li><li>Build dashboards</li></ul>",
+            truncate=False,
+        )
+        assert "Responsibilities" in formatted
+        assert "- Write SQL queries" in formatted
+        assert "- Build dashboards" in formatted
+
+    def test_scrape_jobs_sets_last_error_on_api_exception(self, scraper):
+        with patch.object(scraper, "_fetch_jobs_from_api", side_effect=RuntimeError("429 Too Many Requests")):
+            res = scraper.scrape_jobs(["data analyst"], ["bangalore"])
+        assert res == []
+        assert scraper.last_error and "429 Too Many Requests" in scraper.last_error
+
+    def test_software_engineering_tag_fallback_and_aliases(self, scraper):
+        """Verify software engineering queries map to dev/backend/programming tags and match backend/full-stack roles while rejecting noise."""
+        assert "backend" in scraper._TAG_SYNONYMS.get("software", [])
+        assert "programming" in scraper._TAG_SYNONYMS.get("software", [])
+
+        backend_eng = {
+            "position": "Senior Backend Engineer",
+            "location": "",
+            "tags": ["golang", "backend", "api"],
+            "description": "Build scalable distributed APIs.",
+        }
+        sw_eng = {
+            "position": "Software Engineer AI Tooling",
+            "location": "Worldwide",
+            "tags": ["dev", "python"],
+            "description": "Build tooling for developers.",
+        }
+        support_noise = {
+            "position": "Technical Support Engineer",
+            "location": "Bengaluru",
+            "tags": ["customer support", "jira", "dev"],
+            "description": "Respond to customer tickets.",
+        }
+        video_noise = {
+            "position": "YouTube Video Editor Fresher",
+            "location": "Chennai",
+            "tags": ["dev", "react"],
+            "description": "Edit video content.",
+        }
+
+        assert scraper._matches_keywords(backend_eng, ["software engineering"]) is True
+        assert scraper._matches_keywords(sw_eng, ["software engineering"]) is True
+        assert scraper._matches_keywords(support_noise, ["software engineering"]) is False
+        assert scraper._matches_keywords(video_noise, ["software engineering"]) is False

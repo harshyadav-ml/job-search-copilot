@@ -6,13 +6,27 @@
  */
 
 import { NextRequest } from "next/server";
-import { GatewayOrchestrator } from "@/lib/orchestrator";
+import { GatewayOrchestrator, IllegalTransitionError } from "@/lib/orchestrator";
+import { ServiceClientError } from "@/lib/clients";
 import { getDetailedJobAsync, deleteJobPermanentlyAsync, EventsImmutableError } from "@/lib/storage/pipeline-db";
 import { jsonError, jsonOk } from "@/lib/api-response";
 import { getSafeJobUrl } from "@/lib/url-helper";
 import { checkRateLimit } from "@/lib/rate-limit";
 
 const orchestrator = new GatewayOrchestrator();
+
+function hasCompletedTailoringRun(run: Record<string, unknown> | undefined | null): boolean {
+  if (!run) return false;
+  const status = String(run.status || "").toLowerCase();
+  if (status !== "success" && status !== "partial") return false;
+  const resumeObj = (run.tailored_resume || run.tailoredResume) as
+    | { tailoredExperience?: unknown[]; tailoredSummary?: string }
+    | undefined;
+  if (!resumeObj) return false;
+  const hasExp = Array.isArray(resumeObj.tailoredExperience) && resumeObj.tailoredExperience.length > 0;
+  const hasSummary = typeof resumeObj.tailoredSummary === "string" && resumeObj.tailoredSummary.trim().length > 0;
+  return hasExp || hasSummary;
+}
 
 export async function GET(
   _req: NextRequest,
@@ -33,31 +47,105 @@ export async function GET(
       detailed.state = "shortlisted";
     }
 
-    // If tailoring run is not yet in local DB, fetch from tailoring service
-    if (detailed.run_id && (!detailed.run || detailed.state === "tailoring")) {
+    // Fetch live run when missing locally or while tailoring is active
+    const existingRun = (detailed.run as Record<string, unknown> | undefined) || undefined;
+    if (
+      detailed.run_id &&
+      (!existingRun || detailed.state === "tailoring" || (detailed.state === "tailor_failed" && !hasCompletedTailoringRun(existingRun)))
+    ) {
       try {
         const liveRun = await orchestrator.tailoring.getTailorRun(detailed.run_id);
         if (liveRun) {
           detailed = { ...detailed, run: liveRun as unknown as Record<string, unknown> };
-          if ((liveRun.status === "success" || liveRun.status === "partial") && detailed.state === "tailoring") {
-            await orchestrator.transition(jobId, "tailored", {
-              run_id: liveRun.run_id,
-            });
-            detailed.state = "tailored";
-          } else if (liveRun.status === "failed" && detailed.state === "tailoring") {
-            await orchestrator.transition(jobId, "tailor_failed", {
-              last_error: "Tailoring run failed",
-            });
+        }
+      } catch (pollErr) {
+        // Only fail on definitive missing run (HTTP 404); leave transient network/compile errors in 'tailoring'
+        const isMissingRun = pollErr instanceof ServiceClientError && pollErr.statusCode === 404;
+        if (isMissingRun && detailed.state === "tailoring" && !hasCompletedTailoringRun(existingRun)) {
+          const errMsg = pollErr.message || "Tailoring run not found";
+          try {
+            await orchestrator.transition(jobId, "tailor_failed", { last_error: errMsg });
             detailed.state = "tailor_failed";
+            detailed.last_error = errMsg;
+          } catch {
+            const latest = await getDetailedJobAsync(jobId).catch(() => null);
+            if (latest) detailed = { ...detailed, state: latest.state, last_error: latest.last_error };
           }
         }
-      } catch {
-        // Fallback gracefully to existing record
+      }
+    }
+
+    // Reconcile state cleanly against the resolved run without racing concurrent pollers
+    const resolvedRun = (detailed.run as Record<string, unknown> | undefined) || undefined;
+    if (resolvedRun) {
+      const runStatus = String(resolvedRun.status || "").toLowerCase();
+      if (runStatus === "success" || runStatus === "partial") {
+        if (detailed.state === "tailoring") {
+          try {
+            await orchestrator.transition(jobId, "tailored", {
+              run_id: (resolvedRun.run_id as string) || detailed.run_id || undefined,
+              last_error: "",
+            });
+            detailed.state = "tailored";
+            detailed.last_error = null;
+          } catch (transErr) {
+            if (transErr instanceof IllegalTransitionError) {
+              // Concurrent poller already transitioned state; adopt authoritative DB state
+              const latest = await getDetailedJobAsync(jobId).catch(() => null);
+              if (latest) {
+                detailed.state = latest.state;
+                detailed.last_error = latest.last_error;
+              } else {
+                detailed.state = "tailored";
+              }
+            }
+          }
+        } else if (detailed.state === "tailor_failed" && hasCompletedTailoringRun(resolvedRun)) {
+          // Recover from stale/raced tailor_failed when run output actually succeeded
+          try {
+            await orchestrator.transition(jobId, "tailoring", { last_error: "" });
+            await orchestrator.transition(jobId, "tailored", {
+              run_id: (resolvedRun.run_id as string) || detailed.run_id || undefined,
+              last_error: "",
+            });
+            detailed.state = "tailored";
+            detailed.last_error = null;
+          } catch {
+            const latest = await getDetailedJobAsync(jobId).catch(() => null);
+            if (latest && latest.state !== "tailor_failed") {
+              detailed.state = latest.state;
+              detailed.last_error = latest.last_error;
+            }
+          }
+        }
+      } else if (runStatus === "failed" && detailed.state === "tailoring") {
+        try {
+          await orchestrator.transition(jobId, "tailor_failed", {
+            last_error: "Tailoring run failed",
+          });
+          detailed.state = "tailor_failed";
+          detailed.last_error = "Tailoring run failed";
+        } catch {
+          const latest = await getDetailedJobAsync(jobId).catch(() => null);
+          if (latest) {
+            detailed.state = latest.state;
+            detailed.last_error = latest.last_error;
+          }
+        }
       }
     }
 
     if (detailed && detailed.job) {
-      detailed.job.url = getSafeJobUrl(detailed.job);
+      const enrichedJob = await orchestrator.ensureFullJobDescription(
+        detailed.job as unknown as import("@copilot/contracts").Job
+      );
+      detailed = {
+        ...detailed,
+        job: {
+          ...enrichedJob,
+          url: getSafeJobUrl(enrichedJob),
+        },
+      };
     }
 
     return jsonOk(detailed, 200);

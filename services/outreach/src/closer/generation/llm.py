@@ -120,8 +120,19 @@ def build_ledger_prompt(
         "9. Output format: Respond ONLY with a valid JSON object matching: {\"subject\": \"...\", \"body\": \"...\"}. No markdown formatting, no code fences."
     )
 
-    claims_text = "\n".join(f"- {c}" for c in approved_claims[:5]) if approved_claims else "- Proven engineering experience"
-    skills_text = ", ".join(approved_skills) if approved_skills else "Software Engineering"
+    job_haystack = f"{job_title} {jd_excerpt}".lower()
+    matched_skills = [s for s in approved_skills if s and s.lower() in job_haystack]
+    ranked_skills = matched_skills + [s for s in approved_skills if s not in matched_skills]
+
+    def _claim_score(claim_txt: str) -> int:
+        low = claim_txt.lower()
+        return sum(1 for s in ranked_skills[:10] if s.lower() in low) + sum(
+            1 for w in str(job_title).lower().split() if len(w) > 3 and w in low
+        )
+
+    ranked_claims = sorted(approved_claims, key=_claim_score, reverse=True)
+    claims_text = "\n".join(f"- {c}" for c in ranked_claims[:6]) if ranked_claims else "- Proven engineering experience"
+    skills_text = ", ".join(ranked_skills) if ranked_skills else "Software Engineering"
     forbidden_text = ", ".join(forbidden_terms) if forbidden_terms else "None"
 
     salutation_target = recip_name if recip_name and recip_name.strip() else "the hiring manager"

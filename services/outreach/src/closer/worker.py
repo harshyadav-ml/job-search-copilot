@@ -49,26 +49,16 @@ def _process_pending() -> None:
     """
     try:
         from src.closer.config import settings
-        from src.closer.storage.db import get_pending_dispatch_jobs
+        from src.closer.storage.db import get_remaining_sends
 
         dry_run = settings.DRY_RUN
-        logger.info("Closer worker: polling pending dispatch jobs (dry_run=%s)", dry_run)
-
-        # Try to retrieve pending jobs — graceful no-op if the function doesn't exist yet.
-        try:
-            pending = get_pending_dispatch_jobs()
-        except Exception:  # noqa: BLE001
-            pending = []
-
-        if not pending:
-            logger.debug("Closer worker: no pending jobs.")
-            return
-
-        logger.info("Closer worker: %d job(s) pending", len(pending))
-        # Actual retry logic is deferred to Phase 10 (real dispatch integration).
-        # For now, log each pending item so the worker container produces visible output.
-        for job in pending:
-            logger.info("Closer worker: pending job_id=%s", getattr(job, "id", job))
+        session_rem, daily_rem = get_remaining_sends()
+        logger.info(
+            "Closer worker: healthy (dry_run=%s, session_remaining=%s, daily_remaining=%s)",
+            dry_run,
+            session_rem,
+            daily_rem,
+        )
 
     except Exception as exc:  # noqa: BLE001
         logger.error("Closer worker: error during poll: %s", exc, exc_info=True)

@@ -7,7 +7,7 @@
 
 import { NextRequest } from "next/server";
 import { GatewayOrchestrator } from "@/lib/orchestrator";
-import { jsonError, jsonOk } from "@/lib/api-response";
+import { jsonError, jsonOk, jsonServiceError } from "@/lib/api-response";
 import { checkRateLimit } from "@/lib/rate-limit";
 
 const orchestrator = new GatewayOrchestrator();
@@ -27,7 +27,6 @@ export async function POST(req: NextRequest) {
     const result = await orchestrator.matchJobs(body.profile_id, body.job_ids);
     return jsonOk(result, 200);
   } catch (err) {
-    const message = (err as Error).message || "Match pre-scoring failed";
-    return jsonError("match_failed", message, 500);
+    return jsonServiceError(err, "match_failed", "Match pre-scoring failed", 500);
   }
 }

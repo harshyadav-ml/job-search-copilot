@@ -17,14 +17,14 @@ export const EVENT_ID_REGEX = /^[a-zA-Z0-9_-]+$/;
 export const EnvelopeSchema = z.object({
   schema_version: z.string().default("1.0"),
   request_id: z.string(),
-  idempotency_key: z.string().optional(),
+  idempotency_key: z.string().nullable().optional(),
 });
 
 export const ErrorDetailSchema = z.object({
   code: z.string(),
   message: z.string(),
   retryable: z.boolean().default(false),
-  details: z.record(z.unknown()).optional(),
+  details: z.record(z.unknown()).nullable().optional(),
 });
 
 export const ErrorEnvelopeSchema = z.object({

@@ -133,8 +133,10 @@ function makeNoOpProxy(): DbClient {
               if (method === "then") return undefined; // not a Promise
               return async () => {
                 console.warn(
-                  `[db] no-op: ${String(prop)}.${String(method)}() — SQLite unavailable`
+                  `[db] no-op: ${String(prop)}.${String(method)}() — DB unavailable`
                 );
+                if (method === "findMany" || method === "groupBy") return [];
+                if (method === "count") return 0;
                 return null;
               };
             },

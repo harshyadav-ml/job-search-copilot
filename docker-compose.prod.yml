@@ -41,9 +41,19 @@ services:
       - sh
       - -c
       - |
+        set -e
+        psql "$$DATABASE_URL_MIGRATOR" -v ON_ERROR_STOP=1 -c "CREATE TABLE IF NOT EXISTS schema_version (version INT PRIMARY KEY, name TEXT NOT NULL, applied_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP);"
         for f in $(ls /migrations/*.sql | sort); do
-          echo "Applying $$f …"
-          psql "$$DATABASE_URL_MIGRATOR" -f "$$f"
+          base=$(basename "$$f")
+          ver=$(echo "$$base" | cut -d_ -f1 | sed 's/^0*//')
+          already=$(psql "$$DATABASE_URL_MIGRATOR" -tAc "SELECT 1 FROM schema_version WHERE version = $${ver};")
+          if [ "$$already" = "1" ]; then
+            echo "Skipping already-applied $$base …"
+            continue
+          fi
+          echo "Applying $$base …"
+          psql "$$DATABASE_URL_MIGRATOR" -v ON_ERROR_STOP=1 -f "$$f"
+          psql "$$DATABASE_URL_MIGRATOR" -v ON_ERROR_STOP=1 -c "INSERT INTO schema_version (version, name) VALUES ($${ver}, '$$base') ON CONFLICT (version) DO NOTHING;"
         done
         echo "All migrations applied."
     restart: "no"

@@ -68,7 +68,7 @@ const TECH_AND_DOMAIN_SPECS: SkillSpec[] = [
   { label: "TypeScript", patterns: [wb("typescript"), wb("ts")], domain: "web" },
   { label: "JavaScript", patterns: [wb("javascript"), wb("es6")], domain: "web" },
   { label: "Java", patterns: [wb("java")], domain: "backend" },
-  { label: "Golang", patterns: [wb("golang"), wb("go")], domain: "backend" },
+  { label: "Golang", patterns: [wb("golang"), /(?:^|[^a-z0-9_+.#])Go(?:$|[^a-z0-9_+.#])/], domain: "backend" },
   { label: "Rust", patterns: [wb("rust")], domain: "backend" },
   { label: "C++", patterns: [/\bc\+\+\b/i, /\bc\/c\+\+/i], aliases: ["C/C++"], domain: "backend" },
   { label: "C#", patterns: [/\bc#\b/i, /\bcsharp\b/i], domain: "backend" },
@@ -252,9 +252,21 @@ function candidateHasSpec(
 ): boolean {
   const labelLower = spec.label.toLowerCase();
   if (candidateSkillsLower.has(labelLower)) return true;
+
+  const normalizeCompact = (v: string) => v.replace(/[.\-_\s]/g, "");
+  const labelCompact = normalizeCompact(labelLower);
+
   for (const s of Array.from(candidateSkillsLower)) {
-    if (s.includes(labelLower) || labelLower.includes(s)) {
-      if (s.length >= 2 && labelLower.length >= 2) return true;
+    if (s === labelLower || (labelCompact.length >= 3 && normalizeCompact(s) === labelCompact)) {
+      return true;
+    }
+    const tokens = s.split(/[^a-z0-9+#]+/).filter(Boolean);
+    if (tokens.includes(labelLower)) {
+      return true;
+    }
+    // Only allow partial substring matching on longer multi-char skill names (>= 5 chars)
+    if (s.length >= 5 && labelLower.length >= 5 && (s.includes(labelLower) || labelLower.includes(s))) {
+      return true;
     }
   }
   if (spec.aliases?.some((a) => candidateSkillsLower.has(a.toLowerCase()))) return true;

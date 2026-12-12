@@ -23,19 +23,61 @@ export interface PipelineJobRecord {
   updated_at?: string;
 }
 
+export interface BulletDecisionRecord {
+  bullet_id: string;
+  action: "accept" | "revert" | "edit";
+  final_text?: string | null;
+  decided_at?: string;
+}
+
 export interface DetailedPipelineJob extends PipelineJobRecord {
   job?: Job;
   run?: Record<string, unknown>;
   draft?: Record<string, unknown>;
   ledger?: Record<string, unknown> | null;
+  bullet_decisions?: BulletDecisionRecord[];
   events?: AuditEvent[];
 }
 
 let _db: Database.Database | null = null;
+let _isTestDb = false;
+const PG_COOLDOWN_MS = 60_000;
+let _pgCooldownUntil = 0;
 const globalForPg = globalThis as typeof globalThis & { __pipelinePgPool?: pg.Pool };
 
+export function tripPgCooldown(err: unknown): void {
+  const msg = ((err as Error)?.message || "").toLowerCase();
+  const code = String((err as { code?: unknown })?.code || "");
+  if (
+    msg.includes("certificate") ||
+    msg.includes("self-signed") ||
+    msg.includes("econnrefused") ||
+    msg.includes("enotfound") ||
+    msg.includes("etimedout") ||
+    msg.includes("timeout") ||
+    msg.includes("terminated") ||
+    msg.includes("ssl") ||
+    code === "DEPTH_ZERO_SELF_SIGNED_CERT" ||
+    code === "SELF_SIGNED_CERT_IN_CHAIN" ||
+    code === "ECONNREFUSED" ||
+    code === "ENOTFOUND" ||
+    code === "ETIMEDOUT"
+  ) {
+    _pgCooldownUntil = Date.now() + PG_COOLDOWN_MS;
+  }
+}
+
+export function resetPgCooldown(): void {
+  _pgCooldownUntil = 0;
+}
+
+export function isPgCooldownActive(): boolean {
+  return Date.now() < _pgCooldownUntil;
+}
+
 export function isPostgresConfigured(): boolean {
-  if (_db) return false; // If test DB was explicitly set via setTestDatabase, stay in SQLite test mode
+  if (_isTestDb) return false; // If test DB was explicitly set via setTestDatabase, stay in SQLite test mode
+  if (Date.now() < _pgCooldownUntil) return false; // Circuit-breaker cooldown after TLS/connect failure
   const envUrl = process.env.DATABASE_URL || "";
   return envUrl.startsWith("postgres://") || envUrl.startsWith("postgresql://");
 }
@@ -79,7 +121,7 @@ export function getPgPool(): pg.Pool {
   if (globalForPg.__pipelinePgPool) return globalForPg.__pipelinePgPool;
   const databaseUrl = process.env.DATABASE_URL || "";
   const ssl = resolvePgSslConfig(databaseUrl);
-  globalForPg.__pipelinePgPool = new pg.Pool({
+  const pool = new pg.Pool({
     connectionString: databaseUrl,
     ...(ssl ? { ssl } : {}),
     connectionTimeoutMillis: 15000,
@@ -90,9 +132,20 @@ export function getPgPool(): pg.Pool {
     keepAlive: true,
     keepAliveInitialDelayMillis: 10000,
   });
-  globalForPg.__pipelinePgPool.on("error", (err: Error) => {
+  pool.on("error", (err: Error) => {
+    tripPgCooldown(err);
     console.warn("[pipeline-db-pg] Unexpected idle PostgreSQL pool error:", err.message);
   });
+  const rawQuery = pool.query.bind(pool);
+  pool.query = (async (...args: unknown[]) => {
+    try {
+      return await rawQuery(...(args as [string]));
+    } catch (err) {
+      tripPgCooldown(err);
+      throw err;
+    }
+  }) as typeof pool.query;
+  globalForPg.__pipelinePgPool = pool;
   return globalForPg.__pipelinePgPool;
 }
 
@@ -172,6 +225,7 @@ export function getDatabase(): Database.Database {
 
 export function setTestDatabase(testDb: Database.Database): void {
   _db = testDb;
+  _isTestDb = true;
   ensureSchema(_db);
 }
 
@@ -198,8 +252,110 @@ function ensureSchema(db: Database.Database): void {
   if (schemaSql) {
     db.exec(schemaSql);
   } else {
-    // Fallback minimal schema
     db.exec(`
+      CREATE TABLE IF NOT EXISTS searches (
+        search_id TEXT PRIMARY KEY,
+        query TEXT NOT NULL,
+        parsed_query TEXT,
+        source_status TEXT,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE TABLE IF NOT EXISTS jobs (
+        job_id TEXT PRIMARY KEY,
+        search_id TEXT,
+        title TEXT NOT NULL,
+        company TEXT NOT NULL,
+        location TEXT NOT NULL,
+        description TEXT NOT NULL,
+        description_html_removed BOOLEAN NOT NULL DEFAULT 1,
+        salary TEXT NOT NULL DEFAULT 'Not specified',
+        url TEXT NOT NULL,
+        apply_url TEXT,
+        posted_date TEXT,
+        job_type TEXT NOT NULL DEFAULT 'unknown',
+        tags TEXT NOT NULL DEFAULT '[]',
+        source TEXT NOT NULL,
+        also_found_on TEXT NOT NULL DEFAULT '[]',
+        listing_contacts TEXT NOT NULL DEFAULT '[]',
+        scraped_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE TABLE IF NOT EXISTS candidate_profiles (
+        profile_id TEXT PRIMARY KEY,
+        candidate TEXT NOT NULL,
+        resume_raw TEXT NOT NULL,
+        resume_format TEXT NOT NULL DEFAULT 'text',
+        resume_profile TEXT,
+        target_roles TEXT NOT NULL DEFAULT '[]',
+        target_locations TEXT NOT NULL DEFAULT '[]',
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE TABLE IF NOT EXISTS tailoring_runs (
+        run_id TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL,
+        profile_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        idempotency_key TEXT UNIQUE,
+        steps TEXT,
+        jd_profile TEXT,
+        original_score TEXT,
+        tailored_resume TEXT,
+        tailored_score TEXT,
+        gaps TEXT,
+        artifacts TEXT,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE TABLE IF NOT EXISTS bullet_decisions (
+        run_id TEXT NOT NULL,
+        bullet_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        final_text TEXT,
+        decided_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        PRIMARY KEY (run_id, bullet_id)
+      );
+      CREATE TABLE IF NOT EXISTS evidence_ledgers (
+        run_id TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL,
+        ledger TEXT NOT NULL,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE TABLE IF NOT EXISTS outreach_drafts (
+        draft_id TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        recipient_email TEXT NOT NULL,
+        recipient_name TEXT,
+        recipient_origin TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        body TEXT NOT NULL,
+        word_count INTEGER NOT NULL DEFAULT 0,
+        generation_mode TEXT NOT NULL DEFAULT 'llm',
+        fallback_used BOOLEAN NOT NULL DEFAULT 0,
+        validation TEXT NOT NULL,
+        guards TEXT,
+        generation_count INTEGER NOT NULL DEFAULT 1,
+        created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE TABLE IF NOT EXISTS outreach_attempts (
+        attempt_id TEXT PRIMARY KEY,
+        draft_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        provider TEXT,
+        provider_message_id TEXT,
+        provider_draft_id TEXT,
+        dry_run BOOLEAN NOT NULL DEFAULT 1,
+        sender_alignment TEXT,
+        error TEXT,
+        idempotency_key TEXT,
+        timestamp TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
+      CREATE TABLE IF NOT EXISTS optouts (
+        email TEXT PRIMARY KEY,
+        reason TEXT,
+        added_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+      );
       CREATE TABLE IF NOT EXISTS pipeline_jobs (
         job_id TEXT PRIMARY KEY,
         profile_id TEXT,
@@ -282,22 +438,25 @@ export function upsertPipelineJob(data: Partial<PipelineJobRecord> & { job_id: s
     }
   }
 
-  // Ensure candidate profile exists if profile_id is provided
+  // Ensure candidate profile exists with valid JSON if profile_id is provided
   if (data.profile_id) {
     try {
       db.prepare(`
         INSERT OR IGNORE INTO candidate_profiles (profile_id, candidate, resume_raw)
         VALUES (?, ?, ?)
-      `).run(data.profile_id, "Candidate", "");
+      `).run(data.profile_id, JSON.stringify({ name: "Candidate" }), "");
     } catch {
       // Safe ignore
     }
   }
 
   if (existing) {
+    const normalizedLastError =
+      data.last_error === "" ? null : data.last_error !== undefined ? data.last_error : existing.last_error;
     const updated: PipelineJobRecord = {
       ...existing,
       ...data,
+      last_error: normalizedLastError,
       updated_at: now,
     };
     try {
@@ -550,6 +709,7 @@ export function getDetailedJob(jobId: string): DetailedPipelineJob | null {
   let run: Record<string, unknown> | undefined;
   let draft: Record<string, unknown> | undefined;
   let ledger: Record<string, unknown> | undefined;
+  let bulletDecisions: BulletDecisionRecord[] = [];
 
   if (pJob.run_id) {
     try {
@@ -578,6 +738,14 @@ export function getDetailedJob(jobId: string): DetailedPipelineJob | null {
     } catch {
       // Ignore
     }
+
+    try {
+      bulletDecisions = db
+        .prepare("SELECT bullet_id, action, final_text, decided_at FROM bullet_decisions WHERE run_id = ?")
+        .all(pJob.run_id) as BulletDecisionRecord[];
+    } catch {
+      // Ignore
+    }
   }
 
   if (pJob.draft_id) {
@@ -601,6 +769,7 @@ export function getDetailedJob(jobId: string): DetailedPipelineJob | null {
     run,
     draft,
     ledger,
+    bullet_decisions: bulletDecisions,
     events,
   };
 }
@@ -709,6 +878,10 @@ async function upsertPipelineJobPg(data: Partial<PipelineJobRecord> & { job_id: 
     }
   }
 
+  const hasLastError = data.last_error !== undefined;
+  const normalizedLastError =
+    data.last_error === "" || data.last_error === null ? null : safePgJsonb(data.last_error);
+
   const query = `
     INSERT INTO pipeline_jobs (job_id, profile_id, state, run_id, draft_id, match_score, last_error, updated_at)
     VALUES ($1, $2, COALESCE($3, 'discovered'), $4, $5, $6, $7, $8)
@@ -718,7 +891,7 @@ async function upsertPipelineJobPg(data: Partial<PipelineJobRecord> & { job_id: 
       run_id = COALESCE(EXCLUDED.run_id, pipeline_jobs.run_id),
       draft_id = COALESCE(EXCLUDED.draft_id, pipeline_jobs.draft_id),
       match_score = COALESCE(EXCLUDED.match_score, pipeline_jobs.match_score),
-      last_error = COALESCE(EXCLUDED.last_error, pipeline_jobs.last_error),
+      last_error = CASE WHEN $9 THEN EXCLUDED.last_error ELSE pipeline_jobs.last_error END,
       updated_at = EXCLUDED.updated_at
     RETURNING *;
   `;
@@ -730,8 +903,9 @@ async function upsertPipelineJobPg(data: Partial<PipelineJobRecord> & { job_id: 
     data.run_id ?? null,
     data.draft_id ?? null,
     data.match_score ?? null,
-    safePgJsonb(data.last_error),
+    normalizedLastError,
     now,
+    hasLastError,
   ];
 
   let res;
@@ -764,8 +938,9 @@ async function upsertPipelineJobPg(data: Partial<PipelineJobRecord> & { job_id: 
         safeRunId,
         safeDraftId,
         data.match_score ?? null,
-        safePgJsonb(data.last_error),
+        normalizedLastError,
         now,
+        hasLastError,
       ]);
     } else {
       throw err;
@@ -933,7 +1108,12 @@ export async function getPipelineJobAsync(jobId: string): Promise<PipelineJobRec
     if (local && localTs > pgTs) {
       return local;
     }
-    return pgRecord;
+    return {
+      ...pgRecord,
+      profile_id: pgRecord.profile_id || local?.profile_id || null,
+      run_id: pgRecord.run_id || local?.run_id || null,
+      draft_id: pgRecord.draft_id || local?.draft_id || null,
+    };
   } catch (err) {
     console.warn("[pipeline-db-pg] getPipelineJobAsync fallback to SQLite:", (err as Error).message);
     return local;
@@ -1183,6 +1363,13 @@ export async function ingestDiscoveredJobsAsync(
         now
       );
     } catch {}
+    if (profileId) {
+      try {
+        db.prepare(
+          "INSERT OR IGNORE INTO candidate_profiles (profile_id, candidate, resume_raw) VALUES (?, ?, ?)"
+        ).run(profileId, JSON.stringify({ name: "Candidate" }), "");
+      } catch {}
+    }
     const upsertJobStmt = db.prepare(`
       INSERT INTO jobs (
         job_id, search_id, title, company, location, description,
@@ -1193,18 +1380,18 @@ export async function ingestDiscoveredJobsAsync(
         search_id = COALESCE(excluded.search_id, jobs.search_id),
         scraped_at = COALESCE(excluded.scraped_at, jobs.scraped_at),
         title = excluded.title,
-        company = excluded.company,
-        location = excluded.location,
-        description = excluded.description,
-        salary = excluded.salary,
-        url = excluded.url,
-        apply_url = excluded.apply_url,
-        posted_date = excluded.posted_date,
-        job_type = excluded.job_type,
-        tags = excluded.tags,
+        company = CASE WHEN excluded.company NOT IN ('', 'N/A', 'Startup (Wellfound)') THEN excluded.company ELSE jobs.company END,
+        location = CASE WHEN excluded.location != '' THEN excluded.location ELSE jobs.location END,
+        description = CASE WHEN length(excluded.description) >= length(jobs.description) THEN excluded.description ELSE jobs.description END,
+        salary = CASE WHEN excluded.salary != 'Not specified' THEN excluded.salary ELSE jobs.salary END,
+        url = COALESCE(excluded.url, jobs.url),
+        apply_url = COALESCE(excluded.apply_url, jobs.apply_url),
+        posted_date = COALESCE(excluded.posted_date, jobs.posted_date),
+        job_type = CASE WHEN excluded.job_type != 'unknown' THEN excluded.job_type ELSE jobs.job_type END,
+        tags = CASE WHEN excluded.tags != '[]' THEN excluded.tags ELSE jobs.tags END,
         source = excluded.source,
-        also_found_on = excluded.also_found_on,
-        listing_contacts = excluded.listing_contacts
+        also_found_on = CASE WHEN excluded.also_found_on != '[]' THEN excluded.also_found_on ELSE jobs.also_found_on END,
+        listing_contacts = CASE WHEN excluded.listing_contacts != '[]' THEN excluded.listing_contacts ELSE jobs.listing_contacts END
     `);
     const checkPjStmt = db.prepare("SELECT job_id FROM pipeline_jobs WHERE job_id = ?");
     const insertPjStmt = db.prepare(
@@ -1287,18 +1474,18 @@ export async function ingestDiscoveredJobsAsync(
           search_id = COALESCE(EXCLUDED.search_id, jobs.search_id),
           scraped_at = COALESCE(EXCLUDED.scraped_at, jobs.scraped_at),
           title = EXCLUDED.title,
-          company = EXCLUDED.company,
-          location = EXCLUDED.location,
-          description = EXCLUDED.description,
-          salary = EXCLUDED.salary,
-          url = EXCLUDED.url,
-          apply_url = EXCLUDED.apply_url,
-          posted_date = EXCLUDED.posted_date,
-          job_type = EXCLUDED.job_type,
-          tags = EXCLUDED.tags,
+          company = CASE WHEN EXCLUDED.company NOT IN ('', 'N/A', 'Startup (Wellfound)') THEN EXCLUDED.company ELSE jobs.company END,
+          location = CASE WHEN EXCLUDED.location != '' THEN EXCLUDED.location ELSE jobs.location END,
+          description = CASE WHEN length(EXCLUDED.description) >= length(jobs.description) THEN EXCLUDED.description ELSE jobs.description END,
+          salary = CASE WHEN EXCLUDED.salary != 'Not specified' THEN EXCLUDED.salary ELSE jobs.salary END,
+          url = COALESCE(EXCLUDED.url, jobs.url),
+          apply_url = COALESCE(EXCLUDED.apply_url, jobs.apply_url),
+          posted_date = COALESCE(EXCLUDED.posted_date, jobs.posted_date),
+          job_type = CASE WHEN EXCLUDED.job_type != 'unknown' THEN EXCLUDED.job_type ELSE jobs.job_type END,
+          tags = CASE WHEN EXCLUDED.tags::text != '[]' THEN EXCLUDED.tags ELSE jobs.tags END,
           source = EXCLUDED.source,
-          also_found_on = EXCLUDED.also_found_on,
-          listing_contacts = EXCLUDED.listing_contacts;`,
+          also_found_on = CASE WHEN EXCLUDED.also_found_on::text != '[]' THEN EXCLUDED.also_found_on ELSE jobs.also_found_on END,
+          listing_contacts = CASE WHEN EXCLUDED.listing_contacts::text != '[]' THEN EXCLUDED.listing_contacts ELSE jobs.listing_contacts END;`,
         [
           jobIds, searchIds, titles, companies, locations, descriptions,
           htmlRemoved, salaries, urls, applyUrls, postedDates,
@@ -1482,6 +1669,65 @@ export async function deleteJobPermanentlyAsync(jobId: string): Promise<void> {
   }
 }
 
+export async function updateJobEnrichmentAsync(
+  jobId: string,
+  updates: {
+    description: string;
+    tags?: string[];
+    company?: string;
+    listing_contacts?: Array<{ kind: string; value: string; origin: string }>;
+  }
+): Promise<void> {
+  if (!jobId || !updates.description) return;
+  const existing = getJob(jobId) || (await getJobAsync(jobId).catch(() => null));
+  const mergedTags = Array.from(
+    new Set([
+      ...((existing?.tags as string[] | undefined) || []).map((t) => String(t).toLowerCase()),
+      ...(updates.tags || []).map((t) => String(t).toLowerCase()),
+    ].filter(Boolean))
+  );
+  const cleanCompany =
+    updates.company && (!existing?.company || existing.company === "Startup (Wellfound)" || existing.company === "N/A")
+      ? updates.company
+      : existing?.company;
+  const contacts =
+    updates.listing_contacts && updates.listing_contacts.length > 0
+      ? updates.listing_contacts
+      : existing?.listing_contacts || [];
+
+  try {
+    const db = getDatabase();
+    db.prepare(
+      `UPDATE jobs
+       SET description = ?, tags = ?, company = COALESCE(?, company), listing_contacts = ?
+       WHERE job_id = ?`
+    ).run(
+      updates.description,
+      JSON.stringify(mergedTags),
+      cleanCompany || null,
+      JSON.stringify(contacts),
+      jobId
+    );
+  } catch {}
+
+  if (isPostgresConfigured()) {
+    try {
+      const pool = getPgPool();
+      await pool.query(
+        `UPDATE jobs
+         SET description = $2,
+             tags = $3::jsonb,
+             company = COALESCE($4, company),
+             listing_contacts = $5::jsonb
+         WHERE job_id = $1;`,
+        [jobId, updates.description, JSON.stringify(mergedTags), cleanCompany || null, JSON.stringify(contacts)]
+      );
+    } catch (err) {
+      console.warn("[pipeline-db-pg] updateJobEnrichmentAsync error:", (err as Error).message);
+    }
+  }
+}
+
 export async function deleteEventsAsync(eventIds: string[]): Promise<void> {
   const cleanIds = Array.from(new Set(eventIds.filter(Boolean)));
   if (cleanIds.length === 0) return;
@@ -1557,7 +1803,7 @@ export async function getDetailedJobAsync(jobId: string): Promise<DetailedPipeli
   if (!pJob) return null;
 
   const pool = getPgPool();
-  const [job, events, run, ledger, draft] = await Promise.all([
+  const [job, events, run, ledger, draft, bulletDecisions] = await Promise.all([
     getJobAsync(jobId),
     getEventsAsync(jobId),
     pJob.run_id
@@ -1605,6 +1851,12 @@ export async function getDetailedJobAsync(jobId: string): Promise<DetailedPipeli
           })
           .catch(() => undefined)
       : Promise.resolve(undefined),
+    pJob.run_id
+      ? pool
+          .query("SELECT bullet_id, action, final_text, decided_at FROM bullet_decisions WHERE run_id = $1;", [pJob.run_id])
+          .then((bdRes) => bdRes.rows as BulletDecisionRecord[])
+          .catch(() => [] as BulletDecisionRecord[])
+      : Promise.resolve([] as BulletDecisionRecord[]),
   ]);
 
   // Merge SQLite run/ledger/draft if Postgres lacked them (e.g. local hybrid runs)
@@ -1614,12 +1866,15 @@ export async function getDetailedJobAsync(jobId: string): Promise<DetailedPipeli
     localDetailed?.ledger ||
     (await getEvidenceLedgerAsync(pJob.run_id, jobId).catch(() => null)) ||
     undefined;
+  const resolvedDecisions =
+    bulletDecisions.length > 0 ? bulletDecisions : localDetailed?.bullet_decisions || [];
   return {
     ...pJob,
     job: job || localDetailed?.job || undefined,
     run: run || localDetailed?.run,
     draft: draft || localDetailed?.draft,
     ledger: resolvedLedger,
+    bullet_decisions: resolvedDecisions,
     events: events.length > 0 ? events : localDetailed?.events || [],
   };
 }
@@ -1753,6 +2008,38 @@ export async function resetUnreviewedMatchScoresAsync(): Promise<void> {
   }
 }
 
+/**
+ * Clears stale pre-scores AND stale un-composed tailoring runs when the user uploads
+ * an updated resume, so previously tailored roles use the new resume instead of
+ * showing outdated bullets/summary from a prior resume.
+ */
+export async function resetStaleTailoringOnResumeChangeAsync(): Promise<void> {
+  await resetUnreviewedMatchScoresAsync();
+  try {
+    const db = getDatabase();
+    db.prepare(`
+      UPDATE pipeline_jobs
+      SET state = 'matched', match_score = NULL, run_id = NULL, draft_id = NULL, last_error = NULL, updated_at = CURRENT_TIMESTAMP
+      WHERE state IN ('tailor_failed', 'tailored', 'review_complete', 'composed', 'compose_blocked')
+    `).run();
+  } catch (err) {
+    console.warn("[pipeline-db-sqlite] resetStaleTailoringOnResumeChangeAsync error:", (err as Error).message);
+  }
+
+  if (isPostgresConfigured()) {
+    try {
+      const pool = getPgPool();
+      await pool.query(`
+        UPDATE pipeline_jobs
+        SET state = 'matched', match_score = NULL, run_id = NULL, draft_id = NULL, last_error = NULL, updated_at = CURRENT_TIMESTAMP
+        WHERE state IN ('tailor_failed', 'tailored', 'review_complete', 'composed', 'compose_blocked');
+      `);
+    } catch (err) {
+      console.warn("[pipeline-db-pg] resetStaleTailoringOnResumeChangeAsync error:", (err as Error).message);
+    }
+  }
+}
+
 export async function upsertEvidenceLedgerAsync(runId: string, jobId: string, ledger: unknown): Promise<void> {
   const ledgerJson = JSON.stringify(ledger);
   try {
@@ -1833,4 +2120,93 @@ export async function getEvidenceLedgerAsync(
   }
 
   return null;
+}
+
+export async function upsertBulletDecisionsAsync(
+  runId: string,
+  decisions: Array<{ bullet_id: string; action: "accept" | "revert" | "edit"; final_text?: string | null }>
+): Promise<void> {
+  if (!runId || decisions.length === 0) return;
+  try {
+    const db = getDatabase();
+    const stmt = db.prepare(`
+      INSERT INTO bullet_decisions (run_id, bullet_id, action, final_text, decided_at)
+      VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+      ON CONFLICT(run_id, bullet_id) DO UPDATE SET
+        action = excluded.action,
+        final_text = excluded.final_text,
+        decided_at = CURRENT_TIMESTAMP
+    `);
+    const tx = db.transaction(() => {
+      for (const d of decisions) {
+        stmt.run(runId, d.bullet_id, d.action, d.final_text ?? null);
+      }
+    });
+    tx();
+  } catch {
+    // Ignore if tailoring_runs FK isn't in SQLite yet
+  }
+
+  if (isPostgresConfigured()) {
+    try {
+      const pool = getPgPool();
+      for (const d of decisions) {
+        await pool.query(
+          `INSERT INTO bullet_decisions (run_id, bullet_id, action, final_text, decided_at)
+           VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)
+           ON CONFLICT (run_id, bullet_id) DO UPDATE SET
+             action = EXCLUDED.action,
+             final_text = EXCLUDED.final_text,
+             decided_at = CURRENT_TIMESTAMP;`,
+          [runId, d.bullet_id, d.action, d.final_text ?? null]
+        );
+      }
+    } catch {
+      // Non-fatal mirror
+    }
+  }
+}
+
+export async function getOutreachDraftsMapAsync(
+  draftIds: string[]
+): Promise<Map<string, { recipient_email: string; subject: string; word_count: number }>> {
+  const map = new Map<string, { recipient_email: string; subject: string; word_count: number }>();
+  const cleanIds = Array.from(new Set(draftIds.filter(Boolean)));
+  if (cleanIds.length === 0) return map;
+
+  try {
+    const db = getDatabase();
+    const placeholders = cleanIds.map(() => "?").join(",");
+    const rows = db
+      .prepare(`SELECT draft_id, recipient_email, subject, word_count FROM outreach_drafts WHERE draft_id IN (${placeholders})`)
+      .all(...cleanIds) as Array<{ draft_id: string; recipient_email: string; subject: string; word_count: number }>;
+    for (const r of rows) {
+      map.set(r.draft_id, {
+        recipient_email: r.recipient_email || "",
+        subject: r.subject || "",
+        word_count: r.word_count ?? 0,
+      });
+    }
+  } catch {}
+
+  if (isPostgresConfigured()) {
+    try {
+      const pool = getPgPool();
+      const res = await pool.query(
+        "SELECT draft_id, recipient_email, subject, word_count FROM outreach_drafts WHERE draft_id = ANY($1::text[]);",
+        [cleanIds]
+      );
+      for (const r of res.rows) {
+        if (!map.has(r.draft_id)) {
+          map.set(r.draft_id, {
+            recipient_email: r.recipient_email || "",
+            subject: r.subject || "",
+            word_count: Number(r.word_count ?? 0),
+          });
+        }
+      }
+    } catch {}
+  }
+
+  return map;
 }

@@ -62,6 +62,8 @@ class SearchOutcome:
     jobs: List[Dict[str, Any]]
     attribution: List[Dict[str, str]] = field(default_factory=list)
     export_csv: Optional[str] = None
+    progress_text: Optional[str] = None
+    error: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -72,6 +74,8 @@ class SearchOutcome:
             "jobs": self.jobs,
             "attribution": self.attribution,
             "export_csv": self.export_csv,
+            "progress_text": self.progress_text,
+            "error": self.error,
         }
 
     def to_pydantic(self) -> SearchResult:
@@ -143,6 +147,14 @@ class SearchOutcome:
                 except Exception as exc:
                     logger.warning("Skipping non-dict job during to_pydantic: %s", exc)
 
+        progress_text = self.progress_text
+        if progress_text is None:
+            if self.status == "completed":
+                role_label = "role" if len(job_models) == 1 else "roles"
+                progress_text = f"Completed: {len(job_models)} {role_label} found"
+            elif self.status == "failed":
+                progress_text = "Search failed across job sources"
+
         return SearchResult(
             search_id=self.search_id,
             status=Status2(self.status),
@@ -150,6 +162,8 @@ class SearchOutcome:
             jobs=job_models,
             attribution=attr_models,
             export_csv=self.export_csv,
+            progress_text=progress_text,
+            error=self.error,
         )
 
 
@@ -214,8 +228,9 @@ def run_search(
     logger.info("Starting run_search [%s] query: '%s', sources: %s", sid, query, requested_sources)
 
     parsed_query = parse_search_query(query)
+    parsed_locations = QueryParser().parse(query).locations
     role = parsed_query["role"]
-    locations = [parsed_query["location"]] if parsed_query["location"] else ["remote"]
+    locations = parsed_locations or ([parsed_query["location"]] if parsed_query["location"] else ["remote"])
 
     all_raw_jobs = []
     all_unique_jobs: List[Dict[str, Any]] = []  # Accumulates deduplicated jobs across sources
@@ -227,8 +242,13 @@ def run_search(
             return []
         raw_dicts = []
         for item in raw_jobs_batch:
-            if hasattr(item, "to_dict"):
-                raw_dicts.append(item.to_dict())
+            if hasattr(item, "to_canonical_dict"):
+                raw_dicts.append(item.to_canonical_dict())
+            elif hasattr(item, "to_dict"):
+                try:
+                    raw_dicts.append(item.to_dict(canonical=True))
+                except TypeError:
+                    raw_dicts.append(item.to_dict())
             elif isinstance(item, dict):
                 raw_dicts.append(item)
 
@@ -239,23 +259,31 @@ def run_search(
         # Deduplicate within batch AND against already-accumulated jobs
         combined = all_unique_jobs + normalized
         combined_unique = deduplicator.deduplicate_jobs(combined)
-        # Only the net-new jobs after dedup
-        existing_ids = {j.get("job_id") or j.get("url") for j in all_unique_jobs}
-        new_jobs = [j for j in combined_unique if (j.get("job_id") or j.get("url")) not in existing_ids]
+        # Preserve merged metadata (also_found_on, combined tags, upgraded quality) on all_unique_jobs
+        existing_by_key = {(j.get("job_id") or j.get("url")): j for j in all_unique_jobs}
+        new_jobs = [j for j in combined_unique if (j.get("job_id") or j.get("url")) not in existing_by_key]
+        updated_existing = [
+            j for j in combined_unique
+            if (j.get("job_id") or j.get("url")) in existing_by_key
+            and j != existing_by_key[j.get("job_id") or j.get("url")]
+        ]
+        all_unique_jobs[:] = combined_unique
 
-        for job in new_jobs:
-            job["search_id"] = sid
+        for job in combined_unique:
+            if not job.get("search_id"):
+                job["search_id"] = sid
 
-        # Persist batch immediately so the UI can see them while remaining scrapers run
+        # Persist net-new and merged/upgraded jobs immediately so UI sees them while other scrapers run
+        jobs_to_persist = new_jobs + updated_existing
         try:
             persist_search_and_jobs(
                 search_id=sid,
                 query=query,
                 parsed_query=parsed_query,
                 source_status=source_status,  # partial — only completed sources so far
-                jobs=new_jobs,
+                jobs=jobs_to_persist,
             )
-            logger.info("Persisted %d new jobs from source '%s' to DB", len(new_jobs), source_name)
+            logger.info("Persisted %d new (%d merged) jobs from source '%s' to DB", len(new_jobs), len(updated_existing), source_name)
         except Exception as persist_exc:
             logger.warning("Failed to persist batch from source '%s': %s", source_name, persist_exc)
 
@@ -267,17 +295,26 @@ def run_search(
         try:
             remoteok = RemoteOKScraper()
             jobs = remoteok.scrape_jobs(keywords=[role], locations=locations)
+            ro_err = getattr(remoteok, "last_error", None)
             capped_jobs = jobs[:limit] if limit > 0 else jobs
             with state_lock:
-                source_status["remoteok"] = {
-                    "status": "ok",
-                    "count": len(capped_jobs),
-                    "error": None,
-                }
-                new_from_remoteok = _persist_source_batch("remoteok", capped_jobs)
-                all_unique_jobs.extend(new_from_remoteok)
-                if on_progress:
-                    on_progress("remoteok", new_from_remoteok, source_status)
+                if not capped_jobs and ro_err:
+                    source_status["remoteok"] = {
+                        "status": "degraded",
+                        "count": 0,
+                        "error": ro_err,
+                    }
+                    if on_progress:
+                        on_progress("remoteok", [], source_status)
+                else:
+                    source_status["remoteok"] = {
+                        "status": "ok",
+                        "count": len(capped_jobs),
+                        "error": None,
+                    }
+                    new_from_remoteok = _persist_source_batch("remoteok", capped_jobs)
+                    if on_progress:
+                        on_progress("remoteok", new_from_remoteok, source_status)
         except Exception as exc:
             logger.warning("RemoteOK scraping failed: %s", exc)
             with state_lock:
@@ -294,16 +331,25 @@ def run_search(
             naukri = NaukriScraper()
             jobs = naukri.scrape_jobs(keywords=[role], locations=locations)
             capped_jobs = jobs[:limit] if limit > 0 else jobs
+            naukri_err = getattr(naukri, "last_error", None)
             with state_lock:
-                source_status["naukri"] = {
-                    "status": "ok",
-                    "count": len(capped_jobs),
-                    "error": None,
-                }
-                new_from_naukri = _persist_source_batch("naukri", capped_jobs)
-                all_unique_jobs.extend(new_from_naukri)
-                if on_progress:
-                    on_progress("naukri", new_from_naukri, source_status)
+                if not capped_jobs and naukri_err:
+                    source_status["naukri"] = {
+                        "status": "degraded",
+                        "count": 0,
+                        "error": naukri_err,
+                    }
+                    if on_progress:
+                        on_progress("naukri", [], source_status)
+                else:
+                    source_status["naukri"] = {
+                        "status": "ok",
+                        "count": len(capped_jobs),
+                        "error": None,
+                    }
+                    new_from_naukri = _persist_source_batch("naukri", capped_jobs)
+                    if on_progress:
+                        on_progress("naukri", new_from_naukri, source_status)
         except (NaukriDegradedError, RuntimeError) as exc:
             logger.warning("Naukri degraded: %s", exc)
             with state_lock:
@@ -329,17 +375,18 @@ def run_search(
         try:
             wellfound = WellfoundScraper()
             jobs = wellfound.scrape_jobs(keywords=[role], locations=locations)
-            if getattr(wellfound, "last_error", None) == "firecrawl_quota_exceeded":
+            wf_err = getattr(wellfound, "last_error", None)
+            capped_jobs = jobs[:limit] if limit > 0 else jobs
+            if not capped_jobs and wf_err:
                 with state_lock:
                     source_status["wellfound"] = {
                         "status": "degraded",
                         "count": 0,
-                        "error": "firecrawl_quota_exceeded",
+                        "error": wf_err,
                     }
                     if on_progress:
                         on_progress("wellfound", [], source_status)
             else:
-                capped_jobs = jobs[:limit] if limit > 0 else jobs
                 with state_lock:
                     source_status["wellfound"] = {
                         "status": "ok",
@@ -347,7 +394,6 @@ def run_search(
                         "error": None,
                     }
                     new_from_wellfound = _persist_source_batch("wellfound", capped_jobs)
-                    all_unique_jobs.extend(new_from_wellfound)
                     if on_progress:
                         on_progress("wellfound", new_from_wellfound, source_status)
         except FirecrawlQuotaExceeded as exc:
@@ -391,14 +437,17 @@ def run_search(
     # all_unique_jobs already deduplicated and persisted per-source above
     unique_jobs = all_unique_jobs
 
-    # Mandatory attribution (RemoteOK terms)
-    attribution = [
-        {
-            "source": "remoteok",
-            "text": "Jobs via Remote OK",
-            "url": "https://remoteok.com",
-        }
-    ]
+    attribution = (
+        [
+            {
+                "source": "remoteok",
+                "text": "Jobs via Remote OK",
+                "url": "https://remoteok.com",
+            }
+        ]
+        if "remoteok" in requested_sources or any(j.get("source") == "remoteok" for j in unique_jobs)
+        else []
+    )
 
     # Write CSV export
     export_csv = None
@@ -464,14 +513,33 @@ def run_search(
 
     threading.Thread(target=_emit_events_bg, daemon=True).start()
 
+    all_failed = bool(source_status) and all(
+        st.get("status") == "failed" for st in source_status.values()
+    )
+    final_status = "failed" if (all_failed and len(unique_jobs) == 0) else "completed"
+    error_msg: Optional[str] = None
+    if final_status == "failed":
+        failed_details = [
+            f"{src}: {st['error']}"
+            for src, st in source_status.items()
+            if st.get("error")
+        ]
+        error_msg = "; ".join(failed_details) or "All job sources failed to return results"
+
     outcome = SearchOutcome(
         search_id=sid,
-        status="completed",
+        status=final_status,
         parsed_query=parsed_query,
         source_status=source_status,
         jobs=unique_jobs,
         attribution=attribution,
         export_csv=export_csv,
+        progress_text=(
+            f"Completed: {len(unique_jobs)} {'role' if len(unique_jobs) == 1 else 'roles'} found"
+            if final_status == "completed"
+            else "Search failed across job sources"
+        ),
+        error=error_msg,
     )
 
     logger.info("run_search [%s] completed with %d jobs", sid, len(unique_jobs))

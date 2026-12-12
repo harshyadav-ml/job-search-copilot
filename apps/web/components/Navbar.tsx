@@ -9,8 +9,17 @@ import { usePipeline } from "@/context/PipelineContext";
 
 export function Navbar() {
   const pathname = usePathname();
-  const { isSearching, searchPhase, lastSearchFoundCount, activeSearchJobIds, isDryRun, toggleDryRun, outreachLimits } = usePipeline();
+  const {
+    isSearching,
+    searchPhase,
+    lastSearchFoundCount,
+    activeSearchJobIds,
+    isDryRun,
+    toggleDryRun,
+    outreachLimits,
+  } = usePipeline();
   const liveCount = lastSearchFoundCount > 0 ? lastSearchFoundCount : activeSearchJobIds.length;
+  const liveServerBlocked = !isDryRun && outreachLimits.outreachOnline && !outreachLimits.allowLiveDispatch;
 
   if (pathname === "/unlock") {
     return null;
@@ -90,16 +99,21 @@ export function Navbar() {
             title={
               isDryRun
                 ? "Dry Run active: emails are simulated safely. Click to switch to Live Send."
+                : liveServerBlocked
+                ? "Server ALLOW_LIVE_DISPATCH is false — dispatches will simulate safely."
                 : "Live Send active: approved emails will be sent via Gmail. Click to switch to Dry Run."
             }
             className="inline-flex h-8 items-center gap-2 rounded-full border border-gray-200/90 bg-white pl-2.5 pr-1.5 text-xs font-sans text-gray-800 hover:border-gray-300 transition-colors cursor-pointer shadow-2xs"
           >
+            {liveServerBlocked && (
+              <span className="h-1.5 w-1.5 rounded-full bg-amber-500 shrink-0" title="Server ALLOW_LIVE_DISPATCH=false" />
+            )}
             <span className="font-medium whitespace-nowrap">
               {isDryRun ? "Dry Run" : "Live Send"}
             </span>
             <span
               className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
-                isDryRun ? "bg-amber-500/85" : "bg-emerald-500"
+                isDryRun ? "bg-amber-500/85" : liveServerBlocked ? "bg-amber-500" : "bg-emerald-500"
               }`}
             >
               <span
@@ -110,23 +124,33 @@ export function Navbar() {
             </span>
           </button>
 
-          <div
-            title="Outreach send limits — Daily: max 10 real emails per 24h. Session: max 5 real emails per run/session to protect Gmail reputation."
-            className="hidden sm:flex h-8 items-center gap-2 text-xs font-sans text-gray-600 bg-gray-50/90 border border-gray-200/80 px-3 rounded-full"
-          >
-            <span>
-              Daily <strong className="font-semibold text-gray-900">{outreachLimits.dailyRemaining}</strong>
-            </span>
-            <span className="text-gray-300">/</span>
-            <span>
-              Session <strong className="font-semibold text-gray-900">{outreachLimits.sessionRemaining}</strong>
-            </span>
-          </div>
+          {outreachLimits.outreachOnline ? (
+            <div
+              title={`Outreach send limits — Daily: max ${outreachLimits.maxDailySends} real emails per 24h. Session: max ${outreachLimits.maxSessionSends} real emails per session.`}
+              className="hidden sm:flex h-8 items-center gap-2 text-xs font-sans text-gray-600 bg-gray-50/90 border border-gray-200/80 px-3 rounded-full"
+            >
+              <span>
+                Daily <strong className="font-semibold text-gray-900">{outreachLimits.dailyRemaining}</strong>
+              </span>
+              <span className="text-gray-300">/</span>
+              <span>
+                Session <strong className="font-semibold text-gray-900">{outreachLimits.sessionRemaining}</strong>
+              </span>
+            </div>
+          ) : (
+            <div
+              title="Outreach microservice is currently offline — start services/outreach or docker compose to send/draft emails."
+              className="hidden sm:flex h-8 items-center gap-1.5 text-xs font-sans text-gray-500 bg-gray-50/90 border border-gray-200/80 px-3 rounded-full"
+            >
+              <span className="h-1.5 w-1.5 rounded-full bg-gray-400 shrink-0" />
+              <span>Outreach offline</span>
+            </div>
+          )}
         </div>
       </div>
 
       {/* Compact Mobile Nav Bar */}
-      <nav className="flex md:hidden items-center gap-1 overflow-x-auto border-t border-gray-100 px-3 py-2">
+      <nav aria-label="Mobile navigation" className="flex md:hidden items-center gap-1 overflow-x-auto border-t border-gray-100 px-3 py-2">
         {navItems.map((item) => {
           const Icon = item.icon;
           const isActive = pathname === item.href || (item.href !== "/" && pathname?.startsWith(item.href));
@@ -140,6 +164,12 @@ export function Navbar() {
             >
               <Icon className="h-3 w-3 shrink-0" />
               <span>{item.label}</span>
+              {item.href === "/shortlist" && isSearching && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold leading-none">
+                  <span className="h-1.5 w-1.5 rounded-full bg-[#25D366] animate-pulse shrink-0" />
+                  {liveCount > 0 ? liveCount : null}
+                </span>
+              )}
               {item.href === "/shortlist" && !isSearching && searchPhase === "completed" && liveCount > 0 && (
                 <span className="inline-flex items-center rounded-full bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-semibold leading-none">
                   {liveCount}

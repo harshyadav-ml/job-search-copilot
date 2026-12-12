@@ -98,20 +98,18 @@ def get_supabase_url(override_url: Optional[str] = None) -> str:
 
 
 def apply_migrations(pg_url: str) -> None:
-    """Runs db/migrations/001_init.sql against Supabase."""
+    """Runs all ordered db/migrations/*.sql files against Supabase idempotently."""
+    import glob
     import psycopg
 
-    migration_file = os.path.join(repo_root, "db", "migrations", "001_init.sql")
-    if not os.path.exists(migration_file):
-        raise FileNotFoundError(f"Migration file not found at: {migration_file}")
+    migrations_dir = os.path.join(repo_root, "db", "migrations")
+    migration_files = sorted(glob.glob(os.path.join(migrations_dir, "*.sql")))
+    if not migration_files:
+        raise FileNotFoundError(f"No migration files found in: {migrations_dir}")
 
     print("\n📦 [1/3] Applying schema migrations to Supabase...")
-    with open(migration_file, "r", encoding="utf-8") as f:
-        sql = f.read()
-
     with psycopg.connect(pg_url, autocommit=True) as conn:
         with conn.cursor() as cur:
-            # Ensure schema_version table exists
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS schema_version (
                     version INT PRIMARY KEY,
@@ -119,13 +117,27 @@ def apply_migrations(pg_url: str) -> None:
                     applied_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
             """)
-            # Apply migration
-            cur.execute(sql)
-            cur.execute("""
-                INSERT INTO schema_version (version, name)
-                VALUES (1, '001_init.sql')
-                ON CONFLICT (version) DO NOTHING;
-            """)
+            cur.execute("SELECT version FROM schema_version;")
+            applied_versions = {row[0] for row in cur.fetchall()}
+
+            for filepath in migration_files:
+                filename = os.path.basename(filepath)
+                try:
+                    version = int(filename.split("_")[0])
+                except ValueError:
+                    continue
+                if version in applied_versions:
+                    print(f"   • {filename} already applied.")
+                    continue
+                with open(filepath, "r", encoding="utf-8") as f:
+                    sql = f.read()
+                cur.execute(sql)
+                cur.execute("""
+                    INSERT INTO schema_version (version, name)
+                    VALUES (%s, %s)
+                    ON CONFLICT (version) DO NOTHING;
+                """, (version, filename))
+                print(f"   ✓ Applied {filename}")
     print("✅ Schema migrations applied successfully.")
 
 
@@ -296,7 +308,138 @@ def sync_sqlite_data(pg_url: str) -> Dict[str, int]:
             except Exception as e:
                 print(f"⚠️ Tailoring runs sync warning: {e}")
 
-            # 5. Events
+            # 5. Bullet Decisions
+            try:
+                rows = sconn.execute("SELECT * FROM bullet_decisions").fetchall()
+                for r in rows:
+                    pcur.execute("""
+                        INSERT INTO bullet_decisions (run_id, bullet_id, action, final_text, decided_at)
+                        VALUES (%s, %s, %s, %s, %s)
+                        ON CONFLICT (run_id, bullet_id) DO UPDATE SET
+                            action = EXCLUDED.action,
+                            final_text = EXCLUDED.final_text,
+                            decided_at = EXCLUDED.decided_at;
+                    """, (
+                        r["run_id"],
+                        r["bullet_id"],
+                        r["action"],
+                        r["final_text"],
+                        r["decided_at"] if "decided_at" in r.keys() else "NOW()",
+                    ))
+                counts["bullet_decisions"] = len(rows)
+            except Exception as e:
+                print(f"⚠️ Bullet decisions sync warning: {e}")
+
+            # 6. Evidence Ledgers
+            try:
+                rows = sconn.execute("SELECT * FROM evidence_ledgers").fetchall()
+                for r in rows:
+                    pcur.execute("""
+                        INSERT INTO evidence_ledgers (run_id, job_id, ledger, created_at)
+                        VALUES (%s, %s, %s, %s)
+                        ON CONFLICT (run_id) DO UPDATE SET
+                            ledger = EXCLUDED.ledger;
+                    """, (
+                        r["run_id"],
+                        r["job_id"],
+                        safe_json(r["ledger"]),
+                        r["created_at"] if "created_at" in r.keys() else "NOW()",
+                    ))
+                counts["evidence_ledgers"] = len(rows)
+            except Exception as e:
+                print(f"⚠️ Evidence ledgers sync warning: {e}")
+
+            # 7. Outreach Drafts (must precede outreach_attempts & pipeline_jobs)
+            try:
+                rows = sconn.execute("SELECT * FROM outreach_drafts").fetchall()
+                for r in rows:
+                    pcur.execute("""
+                        INSERT INTO outreach_drafts (
+                            draft_id, job_id, run_id, recipient_email, recipient_name,
+                            recipient_origin, subject, body, word_count, generation_mode,
+                            fallback_used, validation, guards, generation_count,
+                            created_at, updated_at
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (draft_id) DO UPDATE SET
+                            subject = EXCLUDED.subject,
+                            body = EXCLUDED.body,
+                            word_count = EXCLUDED.word_count,
+                            validation = EXCLUDED.validation,
+                            guards = EXCLUDED.guards,
+                            generation_count = EXCLUDED.generation_count,
+                            updated_at = EXCLUDED.updated_at;
+                    """, (
+                        r["draft_id"],
+                        r["job_id"],
+                        r["run_id"],
+                        r["recipient_email"],
+                        r["recipient_name"],
+                        r["recipient_origin"],
+                        r["subject"],
+                        r["body"],
+                        r["word_count"],
+                        r["generation_mode"],
+                        bool(r["fallback_used"]),
+                        safe_json(r["validation"]),
+                        safe_json(r["guards"]) if r["guards"] else None,
+                        r["generation_count"] if "generation_count" in r.keys() else 1,
+                        r["created_at"] if "created_at" in r.keys() else "NOW()",
+                        r["updated_at"] if "updated_at" in r.keys() else "NOW()",
+                    ))
+                counts["outreach_drafts"] = len(rows)
+            except Exception as e:
+                print(f"⚠️ Outreach drafts sync warning: {e}")
+
+            # 8. Outreach Attempts
+            try:
+                rows = sconn.execute("SELECT * FROM outreach_attempts").fetchall()
+                for r in rows:
+                    pcur.execute("""
+                        INSERT INTO outreach_attempts (
+                            attempt_id, draft_id, status, provider, provider_message_id,
+                            provider_draft_id, dry_run, sender_alignment, error,
+                            idempotency_key, timestamp
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        ON CONFLICT (attempt_id) DO UPDATE SET
+                            status = EXCLUDED.status,
+                            provider_message_id = EXCLUDED.provider_message_id,
+                            provider_draft_id = EXCLUDED.provider_draft_id,
+                            error = EXCLUDED.error;
+                    """, (
+                        r["attempt_id"],
+                        r["draft_id"],
+                        r["status"],
+                        r["provider"],
+                        r["provider_message_id"],
+                        r["provider_draft_id"],
+                        bool(r["dry_run"]),
+                        safe_json(r["sender_alignment"]) if r["sender_alignment"] else None,
+                        safe_json(r["error"]) if r["error"] else None,
+                        r["idempotency_key"],
+                        r["timestamp"] if "timestamp" in r.keys() else "NOW()",
+                    ))
+                counts["outreach_attempts"] = len(rows)
+            except Exception as e:
+                print(f"⚠️ Outreach attempts sync warning: {e}")
+
+            # 9. Opt-outs
+            try:
+                rows = sconn.execute("SELECT * FROM optouts").fetchall()
+                for r in rows:
+                    pcur.execute("""
+                        INSERT INTO optouts (email, reason, added_at)
+                        VALUES (%s, %s, %s)
+                        ON CONFLICT (email) DO UPDATE SET reason = EXCLUDED.reason;
+                    """, (
+                        r["email"],
+                        r["reason"],
+                        r["added_at"] if "added_at" in r.keys() else "NOW()",
+                    ))
+                counts["optouts"] = len(rows)
+            except Exception as e:
+                print(f"⚠️ Optouts sync warning: {e}")
+
+            # 10. Events
             try:
                 pcur.execute("SELECT job_id FROM jobs")
                 valid_job_ids = {row[0] for row in pcur.fetchall()}
@@ -335,7 +478,7 @@ def sync_sqlite_data(pg_url: str) -> Dict[str, int]:
             except Exception as e:
                 print(f"⚠️ Events sync warning: {e}")
 
-            # 6. Pipeline Jobs
+            # 11. Pipeline Jobs
             try:
                 rows = sconn.execute("SELECT * FROM pipeline_jobs").fetchall()
                 for r in rows:

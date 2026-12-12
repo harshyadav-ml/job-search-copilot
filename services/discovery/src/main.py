@@ -11,8 +11,12 @@ import logging
 import sys
 from pathlib import Path
 
-# Add parent directory to path for imports
-sys.path.insert(0, str(Path(__file__).parent.parent))
+# Add service dir & monorepo root to path for direct execution imports
+_service_dir = Path(__file__).resolve().parent.parent
+_monorepo_root = _service_dir.parent.parent
+for _p in (_monorepo_root, _service_dir):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 from src.config import settings, setup_logging, get_logger
 from src.pipeline import run_search

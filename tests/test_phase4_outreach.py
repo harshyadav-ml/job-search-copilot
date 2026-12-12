@@ -912,3 +912,117 @@ def test_outreach_status_exposes_allow_live_dispatch(monkeypatch):
     assert res_true.status_code == 200
     assert res_true.json()["allow_live_dispatch"] is True
 
+
+def test_drafted_does_not_block_send_and_zero_cap_killswitch(sample_compose_request, monkeypatch):
+    """Saved drafts must not trigger 30-day duplicate block; MAX_SENDS_PER_DAY=0 must enforce 0 remaining."""
+    from src.closer.storage.db import has_recent_attempt, record_attempt, save_draft
+
+    email = "draft_then_send@example.com"
+    save_draft(
+        draft_id="drf_draft_then_send",
+        job_id="job_0123456789abcdef",
+        run_id="run_dts_1",
+        recipient_email=email,
+        recipient_name="Founder",
+        recipient_origin="listing_text",
+        subject="Intro",
+        body="Body",
+        word_count=10,
+        generation_mode="template",
+        validation={"passed": True, "checks": {}},
+    )
+    record_attempt(
+        attempt_id="att_draft_only",
+        draft_id="drf_draft_then_send",
+        status="drafted",
+        dry_run=False,
+    )
+    assert has_recent_attempt(email) is False
+
+    monkeypatch.setattr(settings, "MAX_SENDS_PER_DAY", 0)
+    monkeypatch.setattr(settings, "MAX_SENDS_PER_SESSION", 0)
+    session_rem, daily_rem = get_remaining_sends()
+    assert session_rem == 0
+    assert daily_rem == 0
+
+
+def test_sqlite_auto_migrates_legacy_attempts_pending_and_returns_structured_500(tmp_path, monkeypatch):
+    """Legacy SQLite outreach_attempts without 'pending' auto-migrates cleanly, and unexpected errors return JSON ErrorEnvelope."""
+    import sqlite3
+    from fastapi.testclient import TestClient
+    from src.closer.api import app
+    from src.closer.storage import db as storage_db
+
+    legacy_db = tmp_path / "legacy_outreach.db"
+    raw = sqlite3.connect(legacy_db)
+    raw.executescript("""
+        CREATE TABLE outreach_drafts (
+            draft_id TEXT PRIMARY KEY,
+            job_id TEXT NOT NULL,
+            run_id TEXT NOT NULL,
+            recipient_email TEXT NOT NULL,
+            recipient_name TEXT,
+            recipient_origin TEXT NOT NULL,
+            subject TEXT NOT NULL,
+            body TEXT NOT NULL,
+            word_count INTEGER NOT NULL DEFAULT 0,
+            generation_mode TEXT NOT NULL DEFAULT 'llm',
+            fallback_used BOOLEAN NOT NULL DEFAULT 0,
+            validation TEXT NOT NULL,
+            guards TEXT,
+            generation_count INTEGER NOT NULL DEFAULT 1,
+            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE outreach_attempts (
+            attempt_id TEXT PRIMARY KEY,
+            draft_id TEXT NOT NULL REFERENCES outreach_drafts(draft_id) ON DELETE CASCADE,
+            status TEXT NOT NULL CHECK (status IN ('dry_run', 'drafted', 'sent', 'skipped', 'failed', 'opted_out', 'skipped_duplicate', 'skipped_limit')),
+            provider TEXT,
+            provider_message_id TEXT,
+            provider_draft_id TEXT,
+            dry_run BOOLEAN NOT NULL DEFAULT 1,
+            sender_alignment TEXT,
+            error TEXT,
+            idempotency_key TEXT,
+            timestamp TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        INSERT INTO outreach_drafts (draft_id, job_id, run_id, recipient_email, recipient_origin, subject, body, validation)
+        VALUES ('drf_legacy_1', 'job_leg_1', 'run_leg_1', 'founder@acme.test', 'user_provided', 'Subj', 'Body', '{"passed":true}');
+    """)
+    raw.commit()
+    raw.close()
+
+    monkeypatch.setenv("SQLITE_DB_PATH", str(legacy_db))
+    monkeypatch.setenv("DATABASE_URL", "postgresql://user:pass@localhost:5432/nonexistent_db")
+    storage_db._MIGRATED_SQLITE_PATHS.clear()
+
+    # Auto-migration enables 'pending' claim without raising CHECK sqlite3.IntegrityError
+    sconn = storage_db._get_sqlite_connection(str(legacy_db))
+    sconn.close()
+    outcome, _ = storage_db._claim_pending_sqlite(
+        db_url=str(legacy_db),
+        attempt_id="att_pending_leg_1",
+        draft_id="drf_legacy_1",
+        provider="smtp",
+        dry_run=False,
+        alignment_json=None,
+        idempotency_key="leg_key_1",
+        ts="2026-12-12T00:00:00+00:00",
+    )
+    assert outcome == "claimed"
+
+    # Unhandled backend errors emit structured JSON ErrorEnvelope instead of bare plain text
+    client = TestClient(app, raise_server_exceptions=False)
+    monkeypatch.setattr("src.closer.api.get_draft", lambda _id: (_ for _ in ()).throw(RuntimeError("boom diag")))
+    res = client.post(
+        "/v1/emails/drf_legacy_1/dispatch",
+        headers=TEST_AUTH_HEADERS,
+        json={"action": "send", "final_subject": "S", "final_body": "B", "user_approved": True, "dry_run": False},
+    )
+    assert res.status_code == 500
+    body = res.json()
+    assert body["error"]["code"] == "internal_error"
+    assert "boom diag" in body["error"]["message"]
+
+

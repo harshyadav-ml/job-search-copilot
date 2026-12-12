@@ -1,0 +1,39 @@
+{
+  "name": "@copilot/pdf",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Shared Source Sans 3 ATS Tailored Resume and Comparison PDF renderer",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./components": {
+      "types": "./dist/components.d.ts",
+      "import": "./dist/components.js",
+      "default": "./dist/components.js"
+    },
+    "./checks": {
+      "types": "./dist/checks.d.ts",
+      "import": "./dist/checks.js",
+      "default": "./dist/checks.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc",
+    "fonts:embed": "node scripts/embed-fonts.mjs"
+  },
+  "dependencies": {
+    "@react-pdf/renderer": "^4.9.0",
+    "fontkit": "^2.0.4",
+    "react": "^18"
+  },
+  "devDependencies": {
+    "@types/node": "^20",
+    "@types/react": "^18",
+    "typescript": "^5"
+  }
+}
