@@ -90,9 +90,7 @@ export async function verifySignedSessionToken(token: string, secret: string): P
 
   const key = await importHmacKey(secret, ["verify"]);
   const payload = `copilot_session:${expStr}`;
-  const sigBuffer = new ArrayBuffer(sigBytes.byteLength);
-  new Uint8Array(sigBuffer).set(sigBytes);
-  return crypto.subtle.verify("HMAC", key, sigBuffer, encoder.encode(payload));
+  return crypto.subtle.verify("HMAC", key, sigBytes as BufferSource, encoder.encode(payload));
 }
 
 export async function authorizeWebRequest(

@@ -10,7 +10,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { authorizeWebRequest } from "@/lib/web-auth";
 
-const EXEMPT_PREFIXES = ["/_next/", "/favicon.ico"];
+const EXEMPT_PREFIXES = ["/_next/", "/favicon.ico", "/images/"];
 const EXEMPT_EXACT = new Set(["/api/health", "/api/auth/session", "/unlock"]);
 
 export async function middleware(request: NextRequest) {
@@ -67,5 +67,5 @@ export async function middleware(request: NextRequest) {
 }
 
 export const config = {
-  matcher: ["/((?!_next/static|_next/image|favicon.ico).*)"],
+  matcher: ["/((?!_next/static|_next/image|favicon.ico|images/).*)"],
 };

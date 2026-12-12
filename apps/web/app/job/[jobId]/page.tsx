@@ -1044,8 +1044,8 @@ export default function JobWorkspacePage() {
           setDispatchStatus({
             text:
               data.status === "skipped_duplicate"
-                ? "Skipped: recipient already contacted within the last 30 days."
-                : "Skipped: session or daily send limit reached.",
+                ? "Skipped: this recipient was already contacted within the last 30 days. Enter a different recipient email above and click Recompose, or click Skip to move on."
+                : "Skipped: session or daily send limit reached. Save as a Gmail draft for later, or click Skip to move on.",
             tone: "info",
           });
         } else {
@@ -1993,7 +1993,11 @@ export default function JobWorkspacePage() {
                         {dispatchStatus.tone === "error" ? (
                           <AlertTriangle className="h-4 w-4 shrink-0 text-red-600" />
                         ) : dispatchStatus.tone === "info" ? (
-                          <Loader2 className="h-4 w-4 shrink-0 text-amber-600 animate-spin" />
+                          isDispatching !== null ? (
+                            <Loader2 className="h-4 w-4 shrink-0 text-amber-600 animate-spin" />
+                          ) : (
+                            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" />
+                          )
                         ) : (
                           <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" />
                         )}
