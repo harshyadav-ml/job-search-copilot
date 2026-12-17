@@ -129,6 +129,18 @@ export function cachePdf(
   }
 }
 
+export function clearCachedPdf(runId: string): void {
+  for (const fname of Array.from(ALLOWED_EXPORT_FILENAMES)) {
+    _PDF_BUFFER_CACHE.delete(`${runId}:${fname}`);
+    const safePath = resolveSafeExportPath(runId, fname);
+    if (safePath && fs.existsSync(safePath.filePath)) {
+      try {
+        fs.unlinkSync(safePath.filePath);
+      } catch {}
+    }
+  }
+}
+
 export async function generateServerPdfs(
   runId: string,
   run: TailoringRun
@@ -139,8 +151,12 @@ export async function generateServerPdfs(
     renderComparisonPdfBuffer(pdfRun),
   ]);
 
-  const candidateName = pdfRun?.resumeProfile?.contact?.name;
-  const targetRole = pdfRun?.jdProfile?.jobTitle || pdfRun?.resumeProfile?.headline;
+  const candidateName = pdfRun?.resumeProfile?.contact?.name || pdfRun?.resume_profile?.contact?.name;
+  const targetRole =
+    pdfRun?.jdProfile?.jobTitle ||
+    pdfRun?.jd_profile?.jobTitle ||
+    pdfRun?.resumeProfile?.headline ||
+    pdfRun?.resume_profile?.headline;
   const tailoredName = buildExportFilename(candidateName, targetRole, "tailored");
   const comparisonName = buildExportFilename(candidateName, targetRole, "comparison");
 

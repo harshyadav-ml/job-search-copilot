@@ -158,7 +158,7 @@ def persist_search_and_jobs(
         try:
             import psycopg
 
-            with psycopg.connect(db_url, connect_timeout=3) as conn:
+            with psycopg.connect(db_url, connect_timeout=10) as conn:
                 with conn.cursor() as cur:
                     # Upsert search
                     cur.execute(
@@ -276,7 +276,7 @@ def get_search_by_id(search_id: str) -> Optional[Dict[str, Any]]:
         try:
             import psycopg
 
-            with psycopg.connect(db_url, connect_timeout=5) as conn:
+            with psycopg.connect(db_url, connect_timeout=10) as conn:
                 with conn.cursor() as cur:
                     cur.execute(search_sql_pg, (search_id,))
                     srow = cur.fetchone()
@@ -344,7 +344,7 @@ def get_job_by_id(job_id: str) -> Optional[Dict[str, Any]]:
             try:
                 import psycopg
 
-                with psycopg.connect(db_url, connect_timeout=5) as conn:
+                with psycopg.connect(db_url, connect_timeout=10) as conn:
                     with conn.cursor() as cur:
                         cur.execute(
                             """

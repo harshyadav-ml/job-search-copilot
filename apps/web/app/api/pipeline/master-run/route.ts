@@ -16,8 +16,14 @@ export async function POST(req: NextRequest) {
     return jsonError("rate_limit_exceeded", "Too many master run requests. Please slow down.", 429);
   }
 
+  let body: { query?: string; profile_id?: string; threshold?: number; max_auto_tailor?: number; concurrency?: number };
   try {
-    const body = await req.json();
+    body = await req.json();
+  } catch {
+    return jsonError("invalid_json", "Invalid JSON request body", 400);
+  }
+
+  try {
     const query = body?.query || "machine learning engineer";
     const profileId = body?.profile_id || "prof_default";
 

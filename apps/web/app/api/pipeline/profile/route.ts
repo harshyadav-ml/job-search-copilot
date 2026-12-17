@@ -128,12 +128,17 @@ export async function POST(req: NextRequest) {
         resumeText = formText;
       }
     } else {
-      const body = await req.json();
-      resumeText = body.resume_text || body.resume_raw || "";
-      targetRoles = Array.isArray(body.target_roles) ? body.target_roles : [];
-      profileId = body.profile_id || "prof_default";
-      providedName = body.name;
-      providedEmail = body.email;
+      let body: Record<string, unknown>;
+      try {
+        body = await req.json();
+      } catch {
+        return jsonError("invalid_json", "Invalid JSON request body", 400);
+      }
+      resumeText = (body.resume_text || body.resume_raw || "") as string;
+      targetRoles = Array.isArray(body.target_roles) ? body.target_roles.map(String) : [];
+      profileId = (body.profile_id as string) || "prof_default";
+      providedName = body.name as string | undefined;
+      providedEmail = body.email as string | undefined;
     }
 
     resumeText = normalizeResumeText(resumeText);

@@ -225,18 +225,19 @@ export async function GET(
 
       const originalScoreObj = run?.originalScore || run?.original_score;
       const tailoredScoreObj = run?.tailoredScore || run?.tailored_score;
+      const jdProfileObj = run?.jdProfile || run?.jd_profile;
 
       const unifiedRun: PdfTailoringRun = {
         id: run?.id || detailed.run_id || jobId,
         createdAt: run?.createdAt || new Date().toISOString(),
         resumeProfile: mergedProfile,
         jdProfile: {
-          jobTitle: run?.jdProfile?.jobTitle || job.title,
-          company: run?.jdProfile?.company || job.company,
-          requiredSkills: run?.jdProfile?.requiredSkills || [],
-          preferredSkills: run?.jdProfile?.preferredSkills || [],
-          tools: run?.jdProfile?.tools || [],
-          keywords: run?.jdProfile?.keywords || [],
+          jobTitle: jdProfileObj?.jobTitle || job.title,
+          company: jdProfileObj?.company || job.company,
+          requiredSkills: jdProfileObj?.requiredSkills || [],
+          preferredSkills: jdProfileObj?.preferredSkills || [],
+          tools: jdProfileObj?.tools || [],
+          keywords: jdProfileObj?.keywords || [],
         },
         originalScore: {
           overallScore: originalScoreObj?.overallScore ?? detailed.match_score ?? 0,

@@ -22,9 +22,20 @@ export async function POST(
     return jsonError("rate_limit_exceeded", "Too many requests. Please slow down.", 429);
   }
 
+  let body: {
+    recipient?: Parameters<typeof orchestrator.composeEmail>[1];
+    sender?: Parameters<typeof orchestrator.composeEmail>[2];
+    personalization_note?: string;
+    options?: Parameters<typeof orchestrator.composeEmail>[4];
+  };
+  try {
+    body = await req.json();
+  } catch {
+    return jsonError("invalid_json", "Invalid JSON request body", 400);
+  }
+
   try {
     const jobId = params.id;
-    const body = await req.json();
 
     if (!body || !body.recipient || !body.sender) {
       return jsonError("schema_invalid", "Missing 'recipient' or 'sender' in compose request", 400);

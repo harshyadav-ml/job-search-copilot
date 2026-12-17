@@ -418,7 +418,7 @@ export function normalizeExperienceAndProjects(
 } {
   const rp = run.resumeProfile || run.resume_profile;
   const tr = run.tailoredResume || run.tailored_resume;
-  const jd = run.jdProfile;
+  const jd = run.jdProfile || run.jd_profile;
 
   const origExperiences = Array.isArray(rp?.experience) ? rp!.experience! : [];
   const origProjects = Array.isArray(rp?.projects) ? rp!.projects! : [];
@@ -932,7 +932,7 @@ export function extractKeywordBreakdown(run: PdfTailoringRun): {
 } {
   const rp = run.resumeProfile || run.resume_profile;
   const tr = run.tailoredResume || run.tailored_resume;
-  const jd = run.jdProfile;
+  const jd = run.jdProfile || run.jd_profile;
   const scoreTailored = run.tailoredScore || run.tailored_score;
 
   const candidates = [

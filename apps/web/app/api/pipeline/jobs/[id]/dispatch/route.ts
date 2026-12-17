@@ -22,9 +22,22 @@ export async function POST(
     return jsonError("rate_limit_exceeded", "Too many requests. Please slow down.", 429);
   }
 
+  let body: {
+    action?: "send" | "draft" | "skip";
+    user_approved?: boolean;
+    final_subject?: string;
+    final_body?: string;
+    user_action?: string;
+    dry_run?: boolean;
+  };
+  try {
+    body = await req.json();
+  } catch {
+    return jsonError("invalid_json", "Invalid JSON request body", 400);
+  }
+
   try {
     const jobId = params.id;
-    const body = await req.json();
 
     const action = body.action || "draft";
     if (!["send", "draft", "skip"].includes(action)) {

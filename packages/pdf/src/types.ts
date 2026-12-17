@@ -115,6 +115,7 @@ export interface PdfTailoringRun {
   resumeProfile?: PdfResumeProfile;
   resume_profile?: PdfResumeProfile;
   jdProfile?: PdfJobDescriptionProfile;
+  jd_profile?: PdfJobDescriptionProfile;
   originalScore?: PdfMatchScore;
   original_score?: PdfMatchScore;
   tailoredResume?: PdfTailoredResume;

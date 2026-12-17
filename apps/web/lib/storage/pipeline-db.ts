@@ -54,7 +54,9 @@ export function tripPgCooldown(err: unknown): void {
     msg.includes("econnrefused") ||
     msg.includes("enotfound") ||
     msg.includes("etimedout") ||
-    msg.includes("timeout") ||
+    msg.includes("connection timeout") ||
+    msg.includes("timeout expired") ||
+    msg.includes("connection terminated") ||
     msg.includes("terminated") ||
     msg.includes("ssl") ||
     code === "DEPTH_ZERO_SELF_SIGNED_CERT" ||
@@ -83,7 +85,7 @@ export function isPostgresConfigured(): boolean {
 }
 
 function resolvePgCaCert(): string | undefined {
-  const caCert = process.env.DB_CA_CERT?.trim();
+  const caCert = process.env.DB_CA_CERT?.trim().replace(/^["']|["']$/g, "").trim();
   if (caCert) {
     if (caCert.includes("-----BEGIN")) {
       return caCert.replace(/\\n/g, "\n");
@@ -91,12 +93,44 @@ function resolvePgCaCert(): string | undefined {
     if (fs.existsSync(caCert)) {
       return fs.readFileSync(caCert, "utf8");
     }
+    const repoRelative = path.resolve(findMonorepoRoot(process.cwd()), caCert);
+    if (fs.existsSync(repoRelative)) {
+      return fs.readFileSync(repoRelative, "utf8");
+    }
   }
-  const rootCertPath = process.env.PGSSLROOTCERT?.trim();
-  if (rootCertPath && fs.existsSync(rootCertPath)) {
-    return fs.readFileSync(rootCertPath, "utf8");
+  const rootCertPath = process.env.PGSSLROOTCERT?.trim().replace(/^["']|["']$/g, "").trim();
+  if (rootCertPath) {
+    if (fs.existsSync(rootCertPath)) {
+      return fs.readFileSync(rootCertPath, "utf8");
+    }
+    const repoRelativeRoot = path.resolve(findMonorepoRoot(process.cwd()), rootCertPath);
+    if (fs.existsSync(repoRelativeRoot)) {
+      return fs.readFileSync(repoRelativeRoot, "utf8");
+    }
   }
   return undefined;
+}
+
+/**
+ * Removes `sslmode` from a Postgres connectionString when an explicit `ssl`
+ * object is supplied to pg.Pool, preventing pg-connection-string from overriding
+ * `{ rejectUnauthorized: true, ca }` with `{}`.
+ */
+export function preparePgConnectionString(databaseUrl: string, stripSslMode = true): string {
+  if (!stripSslMode || !databaseUrl) return databaseUrl;
+  try {
+    const parsed = new URL(databaseUrl);
+    let modified = false;
+    for (const key of Array.from(parsed.searchParams.keys())) {
+      if (key.toLowerCase() === "sslmode") {
+        parsed.searchParams.delete(key);
+        modified = true;
+      }
+    }
+    return modified ? parsed.toString() : databaseUrl;
+  } catch {
+    return databaseUrl.replace(/([?&])sslmode=[^&]*&?/gi, "$1").replace(/[?&]$/, "");
+  }
 }
 
 export function resolvePgSslConfig(
@@ -121,8 +155,9 @@ export function getPgPool(): pg.Pool {
   if (globalForPg.__pipelinePgPool) return globalForPg.__pipelinePgPool;
   const databaseUrl = process.env.DATABASE_URL || "";
   const ssl = resolvePgSslConfig(databaseUrl);
+  const connectionString = preparePgConnectionString(databaseUrl, Boolean(ssl));
   const pool = new pg.Pool({
-    connectionString: databaseUrl,
+    connectionString,
     ...(ssl ? { ssl } : {}),
     connectionTimeoutMillis: 15000,
     query_timeout: 15000,

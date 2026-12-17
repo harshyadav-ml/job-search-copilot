@@ -248,6 +248,7 @@ def create_gmail_draft(
     dry_run: Optional[bool] = None,
     sender_name: Optional[str] = None,
     sender_email: Optional[str] = None,
+    interactive: bool = True,
 ) -> dict:
     """Create a draft in Gmail via the Gmail API (Criterion 5G.1).
 
@@ -272,7 +273,7 @@ def create_gmail_draft(
         return {"status": "dry_run", "draft_id": None, "error_message": ""}
 
     # 3. Obtain service
-    srv = service or get_gmail_service()
+    srv = service or get_gmail_service(interactive=interactive)
     if not srv:
         print("  [WARNING] Gmail API service unavailable. Falling back to local draft notice.")
         return {
@@ -302,7 +303,15 @@ def create_gmail_draft(
         if status_code == 429 or status_code == "429":
             print("  [WARNING] Gmail API quota exceeded (HTTP 429). Falling back to SMTP (Criterion 5G.4).")
             from src.closer.delivery.smtp import create_draft as smtp_create_draft
-            return smtp_create_draft(to, subject, body, dry_run=is_dry, force_smtp=True)
+            return smtp_create_draft(
+                to,
+                subject,
+                body,
+                dry_run=is_dry,
+                force_smtp=True,
+                sender_name=sender_name,
+                sender_email=sender_email,
+            )
         print(f"  [ERROR] Gmail API draft failed: {exc}")
         return {"status": "failed", "draft_id": None, "error_message": str(exc)}
     except Exception as exc:
@@ -310,7 +319,15 @@ def create_gmail_draft(
         if "429" in err_str:
             print("  [WARNING] Gmail API quota exceeded (HTTP 429). Falling back to SMTP.")
             from src.closer.delivery.smtp import create_draft as smtp_create_draft
-            return smtp_create_draft(to, subject, body, dry_run=is_dry, force_smtp=True)
+            return smtp_create_draft(
+                to,
+                subject,
+                body,
+                dry_run=is_dry,
+                force_smtp=True,
+                sender_name=sender_name,
+                sender_email=sender_email,
+            )
         print(f"  [ERROR] Gmail API draft exception: {exc}")
         return {"status": "failed", "draft_id": None, "error_message": err_str}
 
@@ -323,6 +340,7 @@ def send_gmail_message(
     dry_run: Optional[bool] = None,
     sender_name: Optional[str] = None,
     sender_email: Optional[str] = None,
+    interactive: bool = True,
 ) -> dict:
     """Send an email via the Gmail API (Criterion 5G.1).
 
@@ -348,7 +366,7 @@ def send_gmail_message(
     delay = random.uniform(2.0, 5.0) if not os.getenv("PYTEST_CURRENT_TEST") else 0.01
     time.sleep(delay)
 
-    srv = service or get_gmail_service()
+    srv = service or get_gmail_service(interactive=interactive)
     if not srv:
         print("  [ERROR] Gmail API service unavailable.")
         return {"status": "failed", "message_id": None, "error_message": "Gmail API service unavailable"}

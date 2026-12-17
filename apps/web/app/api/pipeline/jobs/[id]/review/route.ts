@@ -21,16 +21,26 @@ export async function POST(
     return jsonError("rate_limit_exceeded", "Too many requests. Please slow down.", 429);
   }
 
+  let body: { decisions?: unknown; acknowledged_risk_flags?: unknown };
+  try {
+    body = await req.json();
+  } catch {
+    return jsonError("invalid_json", "Invalid JSON request body", 400);
+  }
+
   try {
     const jobId = params.id;
-    const body = await req.json();
 
     if (!body || !Array.isArray(body.decisions)) {
       return jsonError("schema_invalid", "Missing 'decisions' array in request body", 400);
     }
 
     const acknowledgedFlags = Array.isArray(body.acknowledged_risk_flags) ? body.acknowledged_risk_flags : [];
-    const response = await orchestrator.submitReview(jobId, body.decisions, acknowledgedFlags);
+    const response = await orchestrator.submitReview(
+      jobId,
+      body.decisions as Parameters<typeof orchestrator.submitReview>[1],
+      acknowledgedFlags
+    );
 
     return jsonOk(response, 200);
   } catch (err) {

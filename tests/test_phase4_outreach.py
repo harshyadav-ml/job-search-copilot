@@ -1026,3 +1026,9 @@ def test_sqlite_auto_migrates_legacy_attempts_pending_and_returns_structured_500
     assert "boom diag" in body["error"]["message"]
 
 
+def test_outreach_worker_imports_and_processes_pending():
+    """Verify services/outreach/src/closer/worker.py imports cleanly with fixed guards import."""
+    import src.closer.worker as worker_mod
+    worker_mod._process_pending()
+
+

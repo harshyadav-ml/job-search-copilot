@@ -18,8 +18,14 @@ export async function POST(req: NextRequest) {
     return jsonError("rate_limit_exceeded", "Too many match requests. Please slow down.", 429);
   }
 
+  let body: { profile_id?: string; job_ids?: string[] };
   try {
-    const body = await req.json();
+    body = await req.json();
+  } catch {
+    return jsonError("invalid_json", "Invalid JSON request body", 400);
+  }
+
+  try {
     if (!body || !body.profile_id || !Array.isArray(body.job_ids)) {
       return jsonError("schema_invalid", "Missing 'profile_id' or 'job_ids' array", 400);
     }

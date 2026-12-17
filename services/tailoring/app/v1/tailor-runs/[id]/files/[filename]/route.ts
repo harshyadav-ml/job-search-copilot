@@ -11,10 +11,11 @@ import {
   ALLOWED_EXPORT_FILENAMES,
   RUN_ID_REGEX,
   buildExportFilename,
+  generateServerPdfs,
   getCachedPdf,
   sanitizeContentDispositionFilename,
 } from "@/lib/pdf-server";
-import { getCandidateProfile, getTailorRun } from "@/lib/orchestrator";
+import { getCandidateProfile, getTailorRun, getTailorRunForPdf } from "@/lib/orchestrator";
 import { requireServiceAuth } from "@/lib/auth";
 import { errorEnvelope, getRequestId } from "@/lib/response";
 
@@ -41,7 +42,26 @@ export async function GET(
     );
   }
 
-  const cached = getCachedPdf(runId, filename);
+  let cached = getCachedPdf(runId, filename);
+  if (!cached) {
+    try {
+      const run = await getTailorRunForPdf(runId);
+      const hasRenderableRun = Boolean(
+        run &&
+          (run.tailoredResume ||
+            (run as { resumeProfile?: unknown }).resumeProfile)
+      );
+      if (run && hasRenderableRun) {
+        await generateServerPdfs(
+          runId,
+          run as unknown as Parameters<typeof generateServerPdfs>[1]
+        );
+        cached = getCachedPdf(runId, filename);
+      }
+    } catch (regenErr) {
+      console.warn(`[GET /v1/tailor-runs/${runId}/files/${filename}] Regeneration failed:`, regenErr);
+    }
+  }
   if (!cached) {
     return errorEnvelope(
       "file_not_found",

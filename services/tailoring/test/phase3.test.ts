@@ -1335,4 +1335,39 @@ test("resolveExportBaseDir falls back to writable var/exports when FILE_STORAGE_
   }
 });
 
+test("GET /v1/tailor-runs/[id]/files/[filename] regenerates PDF from tailoring_runs when cache is cleared", async () => {
+  const profile = await createCandidateProfile({
+    candidate: { name: "Harsh Yadav", email: "harsh@example.com" },
+    resume_raw: SAMPLE_RESUME,
+  });
+  const runReq = new NextRequest("http://localhost/v1/tailor-runs", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...TEST_AUTH_HEADERS },
+    body: JSON.stringify({
+      schema_version: "1.0",
+      profile_id: profile.profile_id,
+      job: SAMPLE_JOB,
+    }),
+  });
+  const runRes = await handlePostTailorRuns(runReq);
+  assert.equal(runRes.status, 202);
+  const { run_id } = await runRes.json();
+  await waitForRunCompletion(run_id);
+
+  const { clearCachedPdf, getCachedPdf: checkCached } = await import("../lib/pdf-server.js");
+  clearCachedPdf(run_id);
+  assert.equal(checkCached(run_id, "tailored-resume.pdf"), null);
+
+  const regenReq = new NextRequest(`http://localhost/v1/tailor-runs/${run_id}/files/tailored-resume.pdf`, {
+    headers: TEST_AUTH_HEADERS,
+  });
+  const regenRes = await handleGetFile(regenReq, {
+    params: { id: run_id, filename: "tailored-resume.pdf" },
+  });
+  assert.equal(regenRes.status, 200);
+  assert.equal(regenRes.headers.get("content-type"), "application/pdf");
+  const buf = Buffer.from(await regenRes.arrayBuffer());
+  assert.ok(buf.slice(0, 4).toString("utf8") === "%PDF", "Regenerated file must be valid PDF bytes");
+});
+
 

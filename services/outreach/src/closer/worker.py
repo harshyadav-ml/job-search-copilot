@@ -49,7 +49,7 @@ def _process_pending() -> None:
     """
     try:
         from src.closer.config import settings
-        from src.closer.storage.db import get_remaining_sends
+        from src.closer.guards import get_remaining_sends
 
         dry_run = settings.DRY_RUN
         session_rem, daily_rem = get_remaining_sends()

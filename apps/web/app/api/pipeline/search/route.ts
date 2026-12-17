@@ -18,8 +18,19 @@ export async function POST(req: NextRequest) {
     return jsonError("rate_limit_exceeded", "Too many search requests. Please slow down.", 429);
   }
 
+  let body: {
+    query?: string;
+    sources?: string[];
+    limit_per_source?: number;
+    max_age_days?: number;
+  };
   try {
-    const body = await req.json();
+    body = await req.json();
+  } catch {
+    return jsonError("invalid_json", "Invalid JSON request body", 400);
+  }
+
+  try {
     if (!body || !body.query) {
       return jsonError("schema_invalid", "Missing required field 'query'", 400);
     }

@@ -18,6 +18,7 @@ import {
   type AuditEventRef,
   type ErrorDetail,
 } from "@copilot/contracts";
+import { preparePgConnectionString, resolvePgSslConfig } from "./db";
 
 const SENSITIVE_KEY_PATTERN = /(resume|jd_text|jd_raw|raw_resume|job_description|^description$|^resume_raw$|^jd$)/i;
 
@@ -185,29 +186,10 @@ async function persistEventToDatabase(event: AuditEvent): Promise<void> {
       if (!_pgPool) {
         const pgModule = await import("pg");
         const Pool = pgModule.default?.Pool ?? pgModule.Pool;
-        const caCertEnv = process.env.DB_CA_CERT?.trim();
-        let ca: string | undefined;
-        if (caCertEnv) {
-          ca = caCertEnv.includes("-----BEGIN")
-            ? caCertEnv.replace(/\\n/g, "\n")
-            : fs.existsSync(caCertEnv)
-              ? fs.readFileSync(caCertEnv, "utf8")
-              : undefined;
-        } else {
-          const rootCertPath = process.env.PGSSLROOTCERT?.trim();
-          if (rootCertPath && fs.existsSync(rootCertPath)) {
-            ca = fs.readFileSync(rootCertPath, "utf8");
-          }
-        }
-        const isLocalHost = /@(localhost|127\.0\.0\.1|postgres)(:|\/|$)/i.test(dbUrl);
-        const requestsSsl = /sslmode=(require|verify-ca|verify-full|prefer)/i.test(dbUrl);
-        const ssl = ca
-          ? { rejectUnauthorized: true, ca }
-          : /sslmode=disable/i.test(dbUrl) || (isLocalHost && !requestsSsl)
-            ? undefined
-            : { rejectUnauthorized: true };
+        const ssl = resolvePgSslConfig(dbUrl);
+        const connectionString = preparePgConnectionString(dbUrl, Boolean(ssl));
         _pgPool = new Pool({
-          connectionString: dbUrl,
+          connectionString,
           ...(ssl ? { ssl } : {}),
           connectionTimeoutMillis: 15000,
           query_timeout: 15000,

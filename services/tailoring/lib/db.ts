@@ -14,17 +14,37 @@
  */
 
 import fs from "fs";
+import path from "path";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type DbClient = any;
 
+const PG_RETRY_COOLDOWN_MS = 30_000;
+
 // Cache the client across HMR reloads in dev to avoid multiple file-handle opens
 const globalForPrisma = globalThis as typeof globalThis & {
   prisma?: DbClient;
+  __tailoringPgRetryAfter?: number;
 };
 
+function findMonorepoRoot(startDir: string): string {
+  let current = path.resolve(startDir);
+  for (let i = 0; i < 5; i++) {
+    if (
+      fs.existsSync(path.join(current, "db", "schema_sqlite.sql")) ||
+      fs.existsSync(path.join(current, "db", "migrations"))
+    ) {
+      return current;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    current = parent;
+  }
+  return path.resolve(startDir);
+}
+
 function resolvePgCaCert(): string | undefined {
-  const caCert = process.env.DB_CA_CERT?.trim();
+  const caCert = process.env.DB_CA_CERT?.trim().replace(/^["']|["']$/g, "").trim();
   if (caCert) {
     if (caCert.includes("-----BEGIN")) {
       return caCert.replace(/\\n/g, "\n");
@@ -32,15 +52,46 @@ function resolvePgCaCert(): string | undefined {
     if (fs.existsSync(caCert)) {
       return fs.readFileSync(caCert, "utf8");
     }
+    const repoRelative = path.resolve(findMonorepoRoot(process.cwd()), caCert);
+    if (fs.existsSync(repoRelative)) {
+      return fs.readFileSync(repoRelative, "utf8");
+    }
   }
-  const rootCertPath = process.env.PGSSLROOTCERT?.trim();
-  if (rootCertPath && fs.existsSync(rootCertPath)) {
-    return fs.readFileSync(rootCertPath, "utf8");
+  const rootCertPath = process.env.PGSSLROOTCERT?.trim().replace(/^["']|["']$/g, "").trim();
+  if (rootCertPath) {
+    if (fs.existsSync(rootCertPath)) {
+      return fs.readFileSync(rootCertPath, "utf8");
+    }
+    const repoRelativeRoot = path.resolve(findMonorepoRoot(process.cwd()), rootCertPath);
+    if (fs.existsSync(repoRelativeRoot)) {
+      return fs.readFileSync(repoRelativeRoot, "utf8");
+    }
   }
   return undefined;
 }
 
-function resolvePgSslConfig(
+/**
+ * Strips `sslmode` from a Postgres connectionString when an explicit `ssl`
+ * object is supplied so pg-connection-string cannot overwrite `ca`/`rejectUnauthorized`.
+ */
+export function preparePgConnectionString(databaseUrl: string, stripSslMode = true): string {
+  if (!stripSslMode || !databaseUrl) return databaseUrl;
+  try {
+    const parsed = new URL(databaseUrl);
+    let modified = false;
+    for (const key of Array.from(parsed.searchParams.keys())) {
+      if (key.toLowerCase() === "sslmode") {
+        parsed.searchParams.delete(key);
+        modified = true;
+      }
+    }
+    return modified ? parsed.toString() : databaseUrl;
+  } catch {
+    return databaseUrl.replace(/([?&])sslmode=[^&]*&?/gi, "$1").replace(/[?&]$/, "");
+  }
+}
+
+export function resolvePgSslConfig(
   databaseUrl: string
 ): { rejectUnauthorized: boolean; ca?: string } | undefined {
   const ca = resolvePgCaCert();
@@ -58,7 +109,7 @@ function resolvePgSslConfig(
   return { rejectUnauthorized: true };
 }
 
-async function createClientAsync(): Promise<DbClient> {
+async function createClientAsync(): Promise<{ client: DbClient; cacheable: boolean }> {
   try {
     // Dynamic import — webpack skips bundling this because the generated
     // client path is listed in `serverExternalPackages` in next.config.mjs.
@@ -71,8 +122,9 @@ async function createClientAsync(): Promise<DbClient> {
         const pgModule = await import("pg");
         const Pool = pgModule.default?.Pool ?? pgModule.Pool;
         const ssl = resolvePgSslConfig(databaseUrl);
+        const connectionString = preparePgConnectionString(databaseUrl, Boolean(ssl));
         const pool = new Pool({
-          connectionString: databaseUrl,
+          connectionString,
           ...(ssl ? { ssl } : {}),
           connectionTimeoutMillis: 15000,
           query_timeout: 15000,
@@ -91,17 +143,21 @@ async function createClientAsync(): Promise<DbClient> {
         client.release();
 
         const adapter = new PrismaPg(pool);
-        return new PrismaClient({
-          adapter,
-          log:
-            process.env.NODE_ENV === "development" ? ["error", "warn"] : ["error"],
-        });
+        return {
+          client: new PrismaClient({
+            adapter,
+            log:
+              process.env.NODE_ENV === "development" ? ["error", "warn"] : ["error"],
+          }),
+          cacheable: true,
+        };
       } catch (connErr: unknown) {
         const errMsg = connErr instanceof Error ? connErr.message : String(connErr);
         console.warn(
           `[db] PostgreSQL at ${databaseUrl} is unreachable (${errMsg}). Falling back to safe in-memory/cache mode.`
         );
-        return makeNoOpProxy();
+        globalForPrisma.__tailoringPgRetryAfter = Date.now() + PG_RETRY_COOLDOWN_MS;
+        return { client: makeNoOpProxy(), cacheable: false };
       }
     } else {
       // In SQLite / file mode, Prisma 7 Client configured with provider="postgresql"
@@ -109,7 +165,7 @@ async function createClientAsync(): Promise<DbClient> {
       console.warn(
         `[db] SQLite/file databaseUrl (${databaseUrl}) supplied, but Prisma schema is configured for PostgreSQL; using fallback mode.`
       );
-      return makeNoOpProxy();
+      return { client: makeNoOpProxy(), cacheable: true };
     }
   } catch (err) {
     // Return a no-op proxy so the app builds and runs without crashing if DB unavailable.
@@ -117,7 +173,7 @@ async function createClientAsync(): Promise<DbClient> {
       "[db] Database unavailable — history disabled. Cause:",
       (err as Error).message
     );
-    return makeNoOpProxy();
+    return { client: makeNoOpProxy(), cacheable: true };
   }
 }
 
@@ -147,31 +203,39 @@ function makeNoOpProxy(): DbClient {
   );
 }
 
-// Initialise lazily and cache in globalThis (survives HMR reloads in dev)
+// Initialise lazily and cache only real/non-transient clients in globalThis
 let _initPromise: Promise<DbClient> | null = null;
+
+function shouldRetryPgConnect(): boolean {
+  return Date.now() >= (globalForPrisma.__tailoringPgRetryAfter || 0);
+}
+
+function startClientInit(): Promise<DbClient> {
+  _initPromise = createClientAsync().then(({ client, cacheable }) => {
+    if (cacheable) {
+      globalForPrisma.prisma = client;
+    } else {
+      _initPromise = null;
+    }
+    return client;
+  });
+  return _initPromise;
+}
 
 function getDb(): DbClient {
   if (!globalForPrisma.prisma) {
-    if (!_initPromise) {
-      _initPromise = createClientAsync().then((client) => {
-        globalForPrisma.prisma = client;
-        return client;
-      });
+    if (!_initPromise && shouldRetryPgConnect()) {
+      startClientInit();
     }
-    // While the async init is in flight, return the no-op proxy so that
-    // any synchronous code path (rare) does not throw.
-    // In practice all callers are async and will await the real client.
+    // While the async init is in flight (or during PG retry cooldown), return the no-op proxy.
     return makeNoOpProxy();
   }
   return globalForPrisma.prisma;
 }
 
 // Warm up the client at module load time so it is ready before the first request
-if (!globalForPrisma.prisma && !_initPromise) {
-  _initPromise = createClientAsync().then((client) => {
-    globalForPrisma.prisma = client;
-    return client;
-  });
+if (!globalForPrisma.prisma && !_initPromise && shouldRetryPgConnect()) {
+  startClientInit();
 }
 
 // Export as `db` — callers use db.tailoringRunRecord.create(...) etc.
@@ -188,13 +252,9 @@ export const db: DbClient = new Proxy(
 
 export async function getPrisma(): Promise<DbClient> {
   if (globalForPrisma.prisma) return globalForPrisma.prisma;
-  if (!_initPromise) {
-    _initPromise = createClientAsync().then((client) => {
-      globalForPrisma.prisma = client;
-      return client;
-    });
-  }
-  return _initPromise;
+  if (_initPromise) return _initPromise;
+  if (!shouldRetryPgConnect()) return makeNoOpProxy();
+  return startClientInit();
 }
 
 export { getDb };

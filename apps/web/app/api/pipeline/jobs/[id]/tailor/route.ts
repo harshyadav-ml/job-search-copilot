@@ -43,9 +43,10 @@ export async function POST(
       return jsonError(err.code, err.message, err.statusCode || 502);
     }
     const error = err as { code?: string; statusCode?: number; message?: string };
-    const status = error.statusCode || 500;
-    const code = error.code || "tailor_failed";
-    return jsonError(code, error.message || "Failed to start tailoring run", status);
+    const message = error.message || "Failed to start tailoring run";
+    const status = error.statusCode || (/not found/i.test(message) ? 404 : 500);
+    const code = error.code || (status === 404 ? "not_found" : "tailor_failed");
+    return jsonError(code, message, status);
   }
 }
 
@@ -59,6 +60,7 @@ export async function GET(
     return jsonOk(progress, 200);
   } catch (err) {
     const message = (err as Error).message || "Failed to check tailoring progress";
-    return jsonError("server_error", message, 500);
+    const status = /not found|no active tailoring run/i.test(message) ? 404 : 500;
+    return jsonError(status === 404 ? "not_found" : "server_error", message, status);
   }
 }

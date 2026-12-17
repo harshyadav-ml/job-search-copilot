@@ -2002,6 +2002,92 @@ export async function getTailorRun(runId: string): Promise<TailoringRun | null> 
   return cached ? hydrateRunResumeProfile(cached) : null;
 }
 
+export type StoredBulletDecision = {
+  bullet_id: string;
+  action: "accept" | "revert" | "edit";
+  final_text?: string | null;
+};
+
+function applyDecisionsToTailoredExperience(
+  experience: TailoredExperienceEntry[],
+  decisions: StoredBulletDecision[]
+): TailoredExperienceEntry[] {
+  if (!Array.isArray(experience) || experience.length === 0 || decisions.length === 0) {
+    return experience;
+  }
+  const decisionMap = new Map(decisions.map((d) => [d.bullet_id, d]));
+  return experience.map((exp) => ({
+    ...exp,
+    bullets: exp.bullets.map((b) => {
+      const dec = decisionMap.get(b.bullet_id);
+      if (!dec) return b;
+      if (dec.action === "revert") {
+        return { ...b, tailored: b.original, confirmed: false, reviewAction: "revert" as const };
+      }
+      if (dec.action === "edit" && dec.final_text) {
+        return { ...b, tailored: dec.final_text, confirmed: true, reviewAction: "edit" as const };
+      }
+      return { ...b, confirmed: true, reviewAction: "accept" as const };
+    }),
+  }));
+}
+
+export async function getBulletDecisionsForRun(runId: string): Promise<StoredBulletDecision[]> {
+  try {
+    const prisma = await getPrisma();
+    if (prisma?.bulletDecision?.findMany) {
+      const rows = await prisma.bulletDecision.findMany({ where: { runId } });
+      if (Array.isArray(rows) && rows.length > 0) {
+        return rows.map((r: { bulletId: string; action: string; finalText?: string | null }) => ({
+          bullet_id: r.bulletId,
+          action: (r.action as StoredBulletDecision["action"]) || "accept",
+          final_text: r.finalText ?? null,
+        }));
+      }
+    }
+  } catch {
+    // Fall through to SQLite
+  }
+
+  let sdb: InstanceType<typeof Database> | null = null;
+  try {
+    const dbPath = getSqliteDbPath();
+    if (!fs.existsSync(dbPath)) return [];
+    sdb = new Database(dbPath, { readonly: true });
+    const rows = sdb
+      .prepare("SELECT bullet_id, action, final_text FROM bullet_decisions WHERE run_id = ?")
+      .all(runId) as Array<{ bullet_id: string; action: string; final_text?: string | null }>;
+    return rows.map((r) => ({
+      bullet_id: r.bullet_id,
+      action: (r.action as StoredBulletDecision["action"]) || "accept",
+      final_text: r.final_text ?? null,
+    }));
+  } catch {
+    return [];
+  } finally {
+    try { sdb?.close(); } catch { }
+  }
+}
+
+export async function getTailorRunForPdf(runId: string): Promise<TailoringRun | null> {
+  const run = await getTailorRun(runId);
+  if (!run) return null;
+  const decisions = await getBulletDecisionsForRun(runId);
+  if (decisions.length > 0 && run.tailoredResume?.tailoredExperience) {
+    return {
+      ...run,
+      tailoredResume: {
+        ...run.tailoredResume,
+        tailoredExperience: applyDecisionsToTailoredExperience(
+          run.tailoredResume.tailoredExperience,
+          decisions
+        ),
+      },
+    };
+  }
+  return run;
+}
+
 // ── Step 3.4 & 3.5: Server-Side Review Gate ──────────────────────────────────
 
 export class ReviewGateError extends Error {
@@ -2160,19 +2246,14 @@ export async function processDecisions(
 
   // 5. Generate server-side PDFs (Step 3.6)
   // Apply decisions to run before PDF rendering so reverted bullets render as original
-  const finalizedExperience = (run.tailoredResume?.tailoredExperience || []).map((exp) => ({
-    ...exp,
-    bullets: exp.bullets.map((b) => {
-      const dec = decisionsByBulletId.get(b.bullet_id);
-      if (dec?.action === "revert") {
-        return { ...b, tailored: b.original, confirmed: false, reviewAction: "revert" as const };
-      }
-      if (dec?.action === "edit" && dec.final_text) {
-        return { ...b, tailored: dec.final_text, confirmed: true, reviewAction: "edit" as const };
-      }
-      return { ...b, confirmed: true, reviewAction: "accept" as const };
-    }),
-  }));
+  const finalizedExperience = applyDecisionsToTailoredExperience(
+    run.tailoredResume?.tailoredExperience || [],
+    request.decisions.map((d) => ({
+      bullet_id: d.bullet_id,
+      action: d.action,
+      final_text: d.final_text ?? null,
+    }))
+  );
 
   const resolvedResumeProfile: ResumeProfile =
     (run as TailoringRunWithProfile).resumeProfile ||

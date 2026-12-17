@@ -335,7 +335,36 @@ export class GatewayOrchestrator {
       return { results: [], failed: [] };
     }
 
-    const matchOutcome = await this.tailoring.match(profileId, jobsToScore);
+    let matchOutcome: MatchResult;
+    try {
+      matchOutcome = await this.tailoring.match(profileId, jobsToScore);
+    } catch (err) {
+      const isProfileMissing =
+        err instanceof ServiceClientError &&
+        (err.statusCode === 404 || err.code === "profile_not_found");
+      if (!isProfileMissing) throw err;
+
+      const storedProfile =
+        (await getCandidateProfileAsync(profileId)) ||
+        (await getCandidateProfileAsync("prof_default"));
+      if (!storedProfile || !storedProfile.resume_raw || storedProfile.resume_raw.trim().length < 20) {
+        throw err;
+      }
+      const cand = storedProfile.candidate || {};
+      await this.tailoring.createProfile({
+        profile_id: profileId,
+        candidate: {
+          name: cand.name || "Candidate",
+          email: cand.email || "candidate@example.com",
+          portfolio_url: cand.portfolio_url || null,
+          linkedin_url: cand.linkedin_url || null,
+        },
+        resume_raw: storedProfile.resume_raw,
+        resume_format: "text",
+        target_roles: storedProfile.target_roles || [],
+      });
+      matchOutcome = await this.tailoring.match(profileId, jobsToScore);
+    }
 
     for (const item of matchOutcome.results) {
       const pJob = (await getPipelineJobAsync(item.job_id).catch(() => null)) || getPipelineJob(item.job_id);
@@ -767,7 +796,7 @@ export class GatewayOrchestrator {
         }
       } else {
         const blockReason = draft.validation.passed ? "optout_blocked" : "validation_failed";
-        if (detailed.state === "drafted") {
+        if (detailed.state === "drafted" || detailed.state === "compose_blocked") {
           await upsertPipelineJobAsync({
             job_id: jobId,
             state: "compose_blocked",
@@ -801,7 +830,12 @@ export class GatewayOrchestrator {
 
       return draft;
     } catch (err) {
-      if (err instanceof ServiceClientError && err.statusCode === 403 && detailed.state !== "drafted") {
+      if (
+        err instanceof ServiceClientError &&
+        err.statusCode === 403 &&
+        detailed.state !== "drafted" &&
+        detailed.state !== "compose_blocked"
+      ) {
         await this.transition(jobId, "compose_blocked", {
           last_error: "recipient_opted_out",
         });
@@ -826,8 +860,8 @@ export class GatewayOrchestrator {
     }
   ) {
     const detailed = (await getDetailedJobAsync(jobId).catch(() => null)) || getDetailedJob(jobId);
-    if (!detailed || !detailed.draft_id) {
-      throw new Error(`Job '${jobId}' has no composed draft`);
+    if (!detailed) {
+      throw new Error(`Job '${jobId}' not found in pipeline`);
     }
 
     if (action === "skip") {
@@ -835,6 +869,18 @@ export class GatewayOrchestrator {
         user_action: "skip_click",
       });
     }
+
+    if (!detailed.draft_id) {
+      throw new Error(`Job '${jobId}' has no composed draft`);
+    }
+
+    const isDryRun = params.dry_run !== undefined ? params.dry_run : true;
+    const contentDigest = crypto
+      .createHash("sha1")
+      .update(`${params.final_subject || ""}\n${params.final_body || ""}`)
+      .digest("hex")
+      .slice(0, 8);
+    const idempKey = `${detailed.draft_id}:dispatch:${action}:${isDryRun ? "dry" : "live"}:${contentDigest}`;
 
     const draft = detailed.draft as { validation?: { passed: boolean }; guards?: { optout: string } } | undefined;
     const validationPassed = draft?.validation?.passed !== false;
@@ -878,13 +924,6 @@ export class GatewayOrchestrator {
       return result;
     }
 
-    const isDryRun = params.dry_run !== undefined ? params.dry_run : true;
-    const contentDigest = crypto
-      .createHash("sha1")
-      .update(`${params.final_subject || ""}\n${params.final_body || ""}`)
-      .digest("hex")
-      .slice(0, 8);
-    const idempKey = `${detailed.draft_id}:dispatch:${action}:${isDryRun ? "dry" : "live"}:${contentDigest}`;
     const approvalEvidence: TransitionEvidence = {
       validation: { passed: validationPassed },
       guards: { optout: optoutClear ? "clear" : "blocked" },

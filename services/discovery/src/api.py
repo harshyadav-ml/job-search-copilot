@@ -17,17 +17,15 @@ import asyncio
 import concurrent.futures
 import hmac
 import json
-import logging
 import os
 import secrets
 import sys
 import threading
 import time
 from collections import OrderedDict
-from pathlib import Path
 from typing import Any, Dict, Optional
 
-from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request, Response, status
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -51,7 +49,6 @@ from packages.contracts.pydantic.models import (
     SearchResponse,
     SearchResult,
     Status,
-    Status2,
 )
 # Use relative imports so this module works both when run as a top-level uvicorn
 # entrypoint (src.api) and when imported as services.discovery.src.api in tests.
@@ -332,7 +329,6 @@ def _execute_search_in_thread(
 )
 async def create_search(
     request: SearchRequest,
-    background_tasks: BackgroundTasks,
     auth_token: str = Depends(verify_auth),
 ):
     """

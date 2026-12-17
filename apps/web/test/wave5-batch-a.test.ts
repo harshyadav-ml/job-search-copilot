@@ -610,3 +610,227 @@ test("GET /api/pipeline/jobs/[id] and checkTailorProgress ignore transient poll 
     globalThis.fetch = prevFetch;
   }
 });
+
+test("preparePgConnectionString strips sslmode so pg.Client retains explicit strict SSL CA config", async () => {
+  const { preparePgConnectionString, resolvePgSslConfig } = await import("../lib/storage/pipeline-db.js");
+  const { default: pg } = await import("pg");
+  const prevCa = process.env.DB_CA_CERT;
+  try {
+    process.env.DB_CA_CERT = "-----BEGIN CERTIFICATE-----\\nTESTCA\\n-----END CERTIFICATE-----";
+    const rawUrl = "postgresql://user:pass@aws-1-ap-northeast-1.pooler.supabase.com:5432/postgres?sslmode=require";
+    const ssl = resolvePgSslConfig(rawUrl);
+    assert.ok(ssl?.ca?.includes("TESTCA"));
+    const prepared = preparePgConnectionString(rawUrl, Boolean(ssl));
+    assert.equal(prepared.includes("sslmode"), false);
+    const client = new pg.Client({ connectionString: prepared, ssl });
+    assert.equal((client as unknown as { ssl: { rejectUnauthorized?: boolean; ca?: string } }).ssl.rejectUnauthorized, true);
+    assert.ok((client as unknown as { ssl: { ca?: string } }).ssl.ca?.includes("TESTCA"));
+  } finally {
+    if (prevCa === undefined) delete process.env.DB_CA_CERT;
+    else process.env.DB_CA_CERT = prevCa;
+  }
+});
+
+test("PDF route preserves snake_case jd_profile keywords when regenerating from tailoring_runs", async () => {
+  const db = setupDb();
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS tailoring_runs (
+      run_id TEXT PRIMARY KEY,
+      job_id TEXT NOT NULL,
+      profile_id TEXT NOT NULL,
+      status TEXT NOT NULL,
+      steps TEXT, jd_profile TEXT, original_score TEXT, tailored_resume TEXT, tailored_score TEXT, gaps TEXT, artifacts TEXT,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE IF NOT EXISTS bullet_decisions (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL, bullet_id TEXT NOT NULL, action TEXT NOT NULL, final_text TEXT, decided_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS candidate_profiles (profile_id TEXT PRIMARY KEY, candidate TEXT NOT NULL, resume_raw TEXT NOT NULL, resume_format TEXT DEFAULT 'text', resume_profile TEXT, target_roles TEXT DEFAULT '[]', target_locations TEXT DEFAULT '[]', updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS evidence_ledgers (run_id TEXT PRIMARY KEY, job_id TEXT NOT NULL, ledger TEXT NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+  `);
+  setTestDatabase(db);
+
+  upsertJob({
+    job_id: "job_pdf_jd_snake1",
+    title: "ML Intern",
+    company: "Acme AI",
+    location: "Remote",
+    description: "Need Scikit-learn and PostgreSQL experience.",
+    description_html_removed: true,
+    salary: "Not specified",
+    url: "https://example.com/job/pdf-snake",
+    job_type: "internship",
+    source: "naukri",
+    also_found_on: [],
+    scraped_at: new Date().toISOString(),
+    listing_contacts: [],
+    tags: ["scikit-learn"],
+  });
+  db.prepare(
+    `INSERT INTO candidate_profiles (profile_id, candidate, resume_raw, resume_profile) VALUES (?, ?, ?, ?)`
+  ).run(
+    "prof_default",
+    JSON.stringify({ name: "Harsh Yadav", email: "harsh@example.com" }),
+    "Harsh Yadav\nharsh@example.com\nSkills: Python, Scikit-learn\nProjects:\nClassifier - Built ML model.",
+    JSON.stringify({
+      contact: { name: "Harsh Yadav", email: "harsh@example.com" },
+      summary: "ML candidate",
+      skills: ["Python", "Scikit-learn"],
+      projects: [{ name: "Classifier", dates: "Jan 2026 - Feb 2026", bullets: ["Built ML model."] }],
+      education: [{ institution: "BTU", degree: "B.Tech", field: "IT", graduationDate: "Jun 2027" }],
+    })
+  );
+  db.prepare(
+    `INSERT INTO tailoring_runs (run_id, job_id, profile_id, status, jd_profile, original_score, tailored_resume, tailored_score, gaps) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    "run_pdf_snake_1",
+    "job_pdf_jd_snake1",
+    "prof_default",
+    "success",
+    JSON.stringify({
+      jobTitle: "ML Research Intern",
+      company: "Acme AI",
+      requiredSkills: ["Scikit-learn", "PostgreSQL"],
+      preferredSkills: [],
+      tools: ["Docker"],
+      keywords: ["UniqueJdTokenXyz"],
+    }),
+    JSON.stringify({ overallScore: 62, criticalMissingRequirements: ["PostgreSQL"] }),
+    JSON.stringify({
+      tailoredSummary: "ML candidate focused on Scikit-learn.",
+      tailoredSkills: ["Scikit-learn", "Python"],
+      tailoredExperience: [
+        {
+          company: "Classifier",
+          title: "Project",
+          bullets: [{ bullet_id: "b_1", original: "Built ML model.", tailored: "Built Scikit-learn ML model.", confirmed: true }],
+        },
+      ],
+    }),
+    JSON.stringify({ overallScore: 76, criticalMissingRequirements: [] }),
+    JSON.stringify([])
+  );
+  upsertPipelineJob({
+    job_id: "job_pdf_jd_snake1",
+    profile_id: "prof_default",
+    state: "tailored",
+    run_id: "run_pdf_snake_1",
+    match_score: 62,
+  });
+
+  const { GET: handlePdfGet } = await import("../app/api/pipeline/jobs/[id]/pdf/route.js");
+  const { createRequire } = await import("node:module");
+  const req = createRequire(import.meta.url);
+  const pdfParse = req("pdf-parse") as (buf: Buffer) => Promise<{ text: string }>;
+  const res = await handlePdfGet(
+    new NextRequest("http://localhost:3000/api/pipeline/jobs/job_pdf_jd_snake1/pdf?type=comparison"),
+    { params: { id: "job_pdf_jd_snake1" } }
+  );
+  assert.equal(res.status, 200);
+  const buf = Buffer.from(await res.arrayBuffer());
+  const parsed = await pdfParse(buf);
+  assert.ok(parsed.text.includes("UniqueJdTokenXyz"), "Comparison PDF must retain jd_profile keywords");
+  assert.ok(parsed.text.includes("ML Research Intern"), "Comparison PDF must retain jd_profile jobTitle");
+});
+
+test("Orchestrator handles matchJobs 404 profile sync, compose_blocked re-compose, and skip without draft", async () => {
+  const db = setupDb();
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS candidate_profiles (profile_id TEXT PRIMARY KEY, candidate TEXT NOT NULL, resume_raw TEXT NOT NULL, resume_format TEXT DEFAULT 'text', resume_profile TEXT, target_roles TEXT DEFAULT '[]', target_locations TEXT DEFAULT '[]', updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+    CREATE TABLE IF NOT EXISTS evidence_ledgers (run_id TEXT PRIMARY KEY, job_id TEXT NOT NULL, ledger TEXT NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+  `);
+  setTestDatabase(db);
+
+  upsertJob({
+    job_id: "job_orch_fix_1",
+    title: "Backend Engineer",
+    company: "BetaCo",
+    location: "Remote",
+    description: "Python and SQL engineering role.",
+    description_html_removed: true,
+    salary: "Not specified",
+    url: "https://example.com/job/orch-fix",
+    job_type: "full-time",
+    source: "naukri",
+    also_found_on: [],
+    scraped_at: new Date().toISOString(),
+    listing_contacts: [],
+    tags: ["python"],
+  });
+  db.prepare(
+    `INSERT INTO candidate_profiles (profile_id, candidate, resume_raw, target_roles) VALUES (?, ?, ?, ?)`
+  ).run(
+    "prof_default",
+    JSON.stringify({ name: "Harsh", email: "harsh@example.com" }),
+    "Experienced Python and SQL software engineer with FastAPI projects and REST APIs.",
+    JSON.stringify(["backend engineer"])
+  );
+
+  // 1. matchJobs syncs profile and retries once after 404 profile_not_found
+  let matchCalls = 0;
+  let profileSynced = false;
+  const mockTailoring = {
+    createProfile: async () => {
+      profileSynced = true;
+      return { profile_id: "prof_default" };
+    },
+    match: async () => {
+      matchCalls++;
+      if (matchCalls === 1) {
+        throw new ServiceClientError("Profile not found", "profile_not_found", 404, "req_m1", false);
+      }
+      return {
+        results: [{ job_id: "job_orch_fix_1", match_score: 82, score_range: [72, 92], top_matches: ["Python"], top_gaps: [], explanation: "Strong match" }],
+        failed: [],
+      };
+    },
+  } as unknown as TailoringClient;
+
+  upsertPipelineJob({ job_id: "job_orch_fix_1", state: "discovered", profile_id: "prof_default" });
+  const orch = new GatewayOrchestrator({ tailoring: mockTailoring });
+  const matchRes = await orch.matchJobs("prof_default", ["job_orch_fix_1"]);
+  assert.equal(profileSynced, true);
+  assert.equal(matchCalls, 2);
+  assert.equal(matchRes.results[0].match_score, 82);
+
+  // 2. composeEmail re-composing while already compose_blocked does not throw IllegalTransitionError
+  db.prepare(`INSERT INTO evidence_ledgers (run_id, job_id, ledger) VALUES (?, ?, ?)`).run(
+    "run_x",
+    "job_orch_fix_1",
+    JSON.stringify({
+      candidate_name: "Harsh",
+      approved_claims: [],
+      approved_skills: ["Python", "SQL"],
+      forbidden_claims: [],
+      match_summary: { tailored_score: 82, top_matches: ["Python"], top_gaps: [] },
+    })
+  );
+  upsertPipelineJob({ job_id: "job_orch_fix_1", state: "compose_blocked", run_id: "run_x", profile_id: "prof_default" });
+  const mockOutreach = {
+    compose: async () => ({
+      draft_id: "drf_retry_blocked",
+      job_id: "job_orch_fix_1",
+      subject: "Backend Engineer",
+      body: "Draft body",
+      word_count: 2,
+      generation_mode: "template",
+      fallback_used: true,
+      validation: { passed: false, checks: {}, unsupported_claims: [{ text: "x", reason: "y" }] },
+      guards: { optout: "clear", duplicate: "clear", session_sends_remaining: 5, daily_sends_remaining: 10, dry_run: true },
+    }),
+  } as unknown as OutreachClient;
+  const orch2 = new GatewayOrchestrator({ outreach: mockOutreach });
+  const blockedDraft = await orch2.composeEmail(
+    "job_orch_fix_1",
+    { email: "recruiter@betaco.com", origin: "user_provided" },
+    { name: "Harsh", email: "harsh@example.com" }
+  );
+  assert.equal(blockedDraft.draft_id, "drf_retry_blocked");
+  assert.equal((await getPipelineJobAsync("job_orch_fix_1"))?.state, "compose_blocked");
+
+  // 3. dispatchEmail action='skip' works even without draft_id
+  upsertPipelineJob({ job_id: "job_orch_fix_1", state: "shortlisted", draft_id: null });
+  const skipped = await orch2.dispatchEmail("job_orch_fix_1", "skip", {
+    user_approved: false,
+    user_action: "skip_click",
+  });
+  assert.equal((skipped as { state?: string }).state, "skipped");
+});

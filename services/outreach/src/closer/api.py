@@ -10,20 +10,14 @@ Implements Phase 4 of Unified Job Search & Outreach Pipeline:
 """
 from __future__ import annotations
 
-import csv
+import asyncio
 import hmac
-import io
-import json
 import logging
 import os
-import random
 import secrets
 import smtplib
-import time
-import asyncio
 import sys
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, Dict, List, Optional
 from dotenv import load_dotenv
 
@@ -41,7 +35,6 @@ from pydantic import BaseModel, EmailStr
 
 from packages.contracts.pydantic.models import (
     AuditEventRef,
-    ComposeJob,
     ComposeRequest,
     DispatchAction,
     DispatchRequest,
@@ -50,13 +43,11 @@ from packages.contracts.pydantic.models import (
     Draft,
     Duplicate,
     ErrorDetail,
-    ErrorEnvelope,
     GenerationMode,
     GuardsStatus,
     Mode,
     Optout,
     Provider,
-    RecipientOrigin,
     SenderAlignment,
     Validation,
 )
@@ -69,10 +60,8 @@ from src.closer.generation import (
 )
 from src.closer.guards import (
     check_duplicate,
-    check_optout,
     get_remaining_sends,
     record_session_send,
-    sleep_jitter,
     verify_sender_alignment,
 )
 from src.closer.delivery.gmail import create_gmail_draft, get_gmail_service, send_gmail_message
@@ -359,7 +348,18 @@ def get_email_draft(draft_id: str, _token: str = Depends(verify_auth)) -> Draft:
         )
 
     val = Validation.model_validate(row["validation"])
-    guards = GuardsStatus.model_validate(row["guards"])
+    raw_guards = row.get("guards")
+    if isinstance(raw_guards, dict) and {"optout", "duplicate", "session_sends_remaining", "daily_sends_remaining"}.issubset(raw_guards.keys()):
+        guards = GuardsStatus.model_validate(raw_guards)
+    else:
+        session_rem, daily_rem = get_remaining_sends()
+        guards = GuardsStatus(
+            optout=Optout.opted_out if is_email_opted_out(row["recipient_email"]) else Optout.clear,
+            duplicate=check_duplicate(row["recipient_email"], window_days=30),
+            session_sends_remaining=session_rem,
+            daily_sends_remaining=daily_rem,
+            dry_run=settings.DRY_RUN,
+        )
     gen_mode = GenerationMode(row["generation_mode"])
 
     return Draft(
@@ -625,18 +625,22 @@ async def dispatch_email(draft_id: str, req: DispatchRequest, _token: str = Depe
                         to=recipient_email,
                         subject=req.final_subject,
                         body=req.final_body,
+                        service=gmail_srv,
                         dry_run=is_dry_run,
                         sender_name=sender_name,
                         sender_email=sender_email,
+                        interactive=False,
                     )
                 else:
                     send_res = create_gmail_draft(
                         to=recipient_email,
                         subject=req.final_subject,
                         body=req.final_body,
+                        service=gmail_srv,
                         dry_run=is_dry_run,
                         sender_name=sender_name,
                         sender_email=sender_email,
+                        interactive=False,
                     )
             except EnvironmentError as gmail_env_err:
                 send_res = {

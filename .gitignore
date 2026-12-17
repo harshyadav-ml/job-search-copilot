@@ -2,6 +2,9 @@
 .env
 .env.*
 !.env.example
+*.crt
+*.pem
+*.key
 token.json
 credentials.json
 

@@ -210,7 +210,12 @@ def _get_connection():
         try:
             cached = getattr(_PG_LOCAL, "conn", None)
             cached_url = getattr(_PG_LOCAL, "db_url", None)
-            if cached is not None and cached_url == db_url and not getattr(cached, "closed", True):
+            if (
+                cached is not None
+                and cached_url == db_url
+                and not getattr(cached, "closed", True)
+                and not getattr(cached, "broken", False)
+            ):
                 try:
                     # Recover or discard aborted/stale connections before returning to callers
                     tx_status = getattr(getattr(cached, "info", None), "transaction_status", None)
@@ -226,7 +231,7 @@ def _get_connection():
             raw_conn = psycopg.connect(
                 db_url,
                 row_factory=dict_row,
-                connect_timeout=4,
+                connect_timeout=10,
                 options="-c statement_timeout=10000",
             )
             _PG_LOCAL.conn = raw_conn
@@ -447,6 +452,10 @@ def _ensure_pg_parent_records(
                 )
     except Exception as exc:
         logger.warning(f"Could not ensure parent records in Postgres for {job_id}/{run_id}: {exc}")
+        try:
+            conn.rollback()
+        except Exception:
+            pass
 
 
 def get_latest_run_id_for_job(job_id: str) -> Optional[str]:
@@ -714,6 +723,7 @@ def get_attempt_by_idempotency_key(idempotency_key: str) -> Optional[Dict[str, A
     if not idempotency_key:
         return None
     db_url = os.environ.get("DATABASE_URL", "")
+    checked_pg = False
     try:
         with _get_connection() as conn:
             cur = _execute(
@@ -724,9 +734,9 @@ def get_attempt_by_idempotency_key(idempotency_key: str) -> Optional[Dict[str, A
             row = cur.fetchone()
             if row:
                 return _row_to_attempt(row)
-            if _is_postgres(conn):
-                return _query_sqlite_attempt_by_idempotency_key(db_url, idempotency_key)
-            return None
+            checked_pg = _is_postgres(conn)
+            if not checked_pg:
+                return None
     except Exception as exc:
         if _is_pg_url(db_url):
             _mark_pg_unreachable(exc)
@@ -737,6 +747,13 @@ def get_attempt_by_idempotency_key(idempotency_key: str) -> Optional[Dict[str, A
                 raise RuntimeError("Database unavailable during idempotency check") from sexc
         logger.error(f"Error checking idempotency key {idempotency_key}: {exc}")
         raise RuntimeError("Database unavailable during idempotency check") from exc
+
+    if checked_pg:
+        try:
+            return _query_sqlite_attempt_by_idempotency_key(db_url, idempotency_key)
+        except Exception:
+            return None
+    return None
 
 
 def _attempt_dict(
@@ -1217,15 +1234,15 @@ def has_recent_attempt(recipient_email: str, days: int = 30) -> bool:
         LIMIT 1;
     """
     db_url = os.environ.get("DATABASE_URL", "")
+    checked_pg = False
     try:
         with _get_connection() as conn:
             cur = _execute(conn, sql, (norm_email, cutoff))
             if cur.fetchone() is not None:
                 return True
-            if _is_postgres(conn):
-                with _get_sqlite_connection(db_url) as sconn:
-                    return sconn.execute(sql, (norm_email, cutoff)).fetchone() is not None
-            return False
+            checked_pg = _is_postgres(conn)
+            if not checked_pg:
+                return False
     except Exception as exc:
         if _is_pg_url(db_url):
             _mark_pg_unreachable(exc)
@@ -1237,6 +1254,15 @@ def has_recent_attempt(recipient_email: str, days: int = 30) -> bool:
                 return True  # Fail closed
         logger.error(f"Error checking recent attempt for {recipient_email}: {exc}")
         return True  # Fail closed
+
+    if checked_pg:
+        try:
+            with _get_sqlite_connection(db_url) as sconn:
+                return sconn.execute(sql, (norm_email, cutoff)).fetchone() is not None
+        except Exception as sexc:
+            logger.error(f"SQLite check failed for recent attempt {recipient_email}: {sexc}")
+            return True  # Fail closed
+    return False
 
 
 def count_sent_today() -> int:

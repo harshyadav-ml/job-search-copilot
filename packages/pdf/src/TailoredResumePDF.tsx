@@ -43,7 +43,7 @@ export function prepareTailoredResumeViewModel(
 ) {
   const rp = run?.resumeProfile || run?.resume_profile;
   const tr = run?.tailoredResume || run?.tailored_resume;
-  const jd = run?.jdProfile;
+  const jd = run?.jdProfile || run?.jd_profile;
   const contact = rp?.contact || { name: "Candidate", email: "" };
 
   const fullName = cleanPdfText(contact.name) || "Candidate";
