@@ -43,29 +43,41 @@ function findMonorepoRoot(startDir: string): string {
   return path.resolve(startDir);
 }
 
+const _warnedCertPaths = new Set<string>();
+
+function readCertFileSafe(filePath: string): string | undefined {
+  try {
+    if (fs.existsSync(filePath)) {
+      return fs.readFileSync(filePath, "utf8");
+    }
+  } catch (err) {
+    if (!_warnedCertPaths.has(filePath)) {
+      _warnedCertPaths.add(filePath);
+      console.warn(`[db] Unable to read CA cert at "${filePath}": ${(err as Error).message}`);
+    }
+  }
+  return undefined;
+}
+
 function resolvePgCaCert(): string | undefined {
   const caCert = process.env.DB_CA_CERT?.trim().replace(/^["']|["']$/g, "").trim();
   if (caCert) {
     if (caCert.includes("-----BEGIN")) {
       return caCert.replace(/\\n/g, "\n");
     }
-    if (fs.existsSync(caCert)) {
-      return fs.readFileSync(caCert, "utf8");
-    }
+    const directCa = readCertFileSafe(caCert);
+    if (directCa) return directCa;
     const repoRelative = path.resolve(findMonorepoRoot(process.cwd()), caCert);
-    if (fs.existsSync(repoRelative)) {
-      return fs.readFileSync(repoRelative, "utf8");
-    }
+    const relativeCa = readCertFileSafe(repoRelative);
+    if (relativeCa) return relativeCa;
   }
   const rootCertPath = process.env.PGSSLROOTCERT?.trim().replace(/^["']|["']$/g, "").trim();
   if (rootCertPath) {
-    if (fs.existsSync(rootCertPath)) {
-      return fs.readFileSync(rootCertPath, "utf8");
-    }
+    const directRoot = readCertFileSafe(rootCertPath);
+    if (directRoot) return directRoot;
     const repoRelativeRoot = path.resolve(findMonorepoRoot(process.cwd()), rootCertPath);
-    if (fs.existsSync(repoRelativeRoot)) {
-      return fs.readFileSync(repoRelativeRoot, "utf8");
-    }
+    const relativeRoot = readCertFileSafe(repoRelativeRoot);
+    if (relativeRoot) return relativeRoot;
   }
   return undefined;
 }

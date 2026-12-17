@@ -17,6 +17,7 @@ export function Navbar() {
     isDryRun,
     toggleDryRun,
     outreachLimits,
+    refreshOutreachStatus,
   } = usePipeline();
   const liveCount = lastSearchFoundCount > 0 ? lastSearchFoundCount : activeSearchJobIds.length;
   const liveServerBlocked = !isDryRun && outreachLimits.outreachOnline && !outreachLimits.allowLiveDispatch;
@@ -101,6 +102,8 @@ export function Navbar() {
                 ? "Dry Run active: emails are simulated safely. Click to switch to Live Send."
                 : liveServerBlocked
                 ? "Server ALLOW_LIVE_DISPATCH is false — dispatches will simulate safely."
+                : !outreachLimits.outreachOnline
+                ? "Live Send selected — waiting for Outreach service to finish starting."
                 : "Live Send active: approved emails will be sent via Gmail. Click to switch to Dry Run."
             }
             className="inline-flex h-8 items-center gap-2 rounded-full border border-gray-200/90 bg-white pl-2.5 pr-1.5 text-xs font-sans text-gray-800 hover:border-gray-300 transition-colors cursor-pointer shadow-2xs"
@@ -138,13 +141,15 @@ export function Navbar() {
               </span>
             </div>
           ) : (
-            <div
-              title="Outreach microservice is currently offline — start services/outreach or docker compose to send/draft emails."
-              className="hidden sm:flex h-8 items-center gap-1.5 text-xs font-sans text-gray-500 bg-gray-50/90 border border-gray-200/80 px-3 rounded-full"
+            <button
+              type="button"
+              onClick={() => void refreshOutreachStatus()}
+              title="Outreach microservice is currently offline — click to retry connection."
+              className="hidden sm:flex h-8 items-center gap-1.5 text-xs font-sans text-gray-500 bg-gray-50/90 border border-gray-200/80 px-3 rounded-full hover:border-gray-300 hover:text-gray-700 transition-colors cursor-pointer"
             >
               <span className="h-1.5 w-1.5 rounded-full bg-gray-400 shrink-0" />
               <span>Outreach offline</span>
-            </div>
+            </button>
           )}
         </div>
       </div>

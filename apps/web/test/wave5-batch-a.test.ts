@@ -14,6 +14,7 @@ import { NextRequest } from "next/server";
 import { POST as handleSessionPost } from "../app/api/auth/session/route.js";
 import { POST as handleTailorPost } from "../app/api/pipeline/jobs/[id]/tailor/route.js";
 import { GET as handleJobDetailGet } from "../app/api/pipeline/jobs/[id]/route.js";
+import { GET as handleStatusGet } from "../app/api/pipeline/status/route.js";
 import {
   setTestDatabase,
   upsertJob,
@@ -833,4 +834,76 @@ test("Orchestrator handles matchJobs 404 profile sync, compose_blocked re-compos
     user_action: "skip_click",
   });
   assert.equal((skipped as { state?: string }).state, "skipped");
+});
+
+test("Status route falls back from localhost to 127.0.0.1 and exposes allow_live_dispatch", async () => {
+  const prevOutreachUrl = process.env.OUTREACH_URL;
+  const prevServiceToken = process.env.SERVICE_TOKEN;
+  const prevFetch = globalThis.fetch;
+  const seenUrls: string[] = [];
+
+  try {
+    process.env.OUTREACH_URL = "http://localhost:8003";
+    process.env.SERVICE_TOKEN = "test_status_token";
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input);
+      seenUrls.push(url);
+      if (url.startsWith("http://localhost:8003")) {
+        throw new Error("connect ECONNREFUSED ::1:8003");
+      }
+      return new Response(
+        JSON.stringify({
+          dry_run: true,
+          allow_live_dispatch: true,
+          daily_sends_remaining: 9,
+          session_sends_remaining: 4,
+          max_daily_sends: 10,
+          max_session_sends: 5,
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    }) as typeof fetch;
+
+    const res = await handleStatusGet();
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.outreach_online, true);
+    assert.equal(body.allow_live_dispatch, true);
+    assert.equal(body.daily_sends_remaining, 9);
+    assert.equal(body.session_sends_remaining, 4);
+    assert.deepEqual(seenUrls, [
+      "http://localhost:8003/v1/status",
+      "http://127.0.0.1:8003/v1/status",
+    ]);
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevOutreachUrl === undefined) delete process.env.OUTREACH_URL;
+    else process.env.OUTREACH_URL = prevOutreachUrl;
+    if (prevServiceToken === undefined) delete process.env.SERVICE_TOKEN;
+    else process.env.SERVICE_TOKEN = prevServiceToken;
+  }
+});
+
+test("resolvePgSslConfig does not throw synchronously when DB_CA_CERT is unreadable", async () => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const { resolvePgSslConfig } = await import("../lib/storage/pipeline-db.js");
+
+  const tmpCert = path.join(os.tmpdir(), `unreadable-ca-${Date.now()}.crt`);
+  const prevCa = process.env.DB_CA_CERT;
+  fs.writeFileSync(tmpCert, "-----BEGIN CERTIFICATE-----\nFAKE\n-----END CERTIFICATE-----\n");
+  try {
+    fs.chmodSync(tmpCert, 0o000);
+    process.env.DB_CA_CERT = tmpCert;
+    const ssl = resolvePgSslConfig("postgresql://user:pass@aws-1-ap-south-1.pooler.supabase.com:5432/postgres?sslmode=require");
+    assert.equal(ssl?.rejectUnauthorized, true);
+  } finally {
+    if (prevCa === undefined) delete process.env.DB_CA_CERT;
+    else process.env.DB_CA_CERT = prevCa;
+    try {
+      fs.chmodSync(tmpCert, 0o644);
+      fs.unlinkSync(tmpCert);
+    } catch {}
+  }
 });

@@ -1706,6 +1706,29 @@ export default function JobWorkspacePage() {
                 </div>
               )}
 
+              {!isDryRun && !outreachLimits.outreachOnline && (
+                <div
+                  role="status"
+                  className="rounded-xl border border-amber-200 bg-amber-50/90 px-4 py-3 flex items-center justify-between gap-3 text-xs text-amber-900"
+                >
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
+                    <span>
+                      <strong>Outreach service is offline or still starting:</strong> Wait a few seconds or click Retry before dispatching Live Send.
+                    </span>
+                  </div>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => void refreshOutreachStatus()}
+                    className="h-7 px-3 text-xs rounded-full bg-white shrink-0"
+                  >
+                    Retry
+                  </Button>
+                </div>
+              )}
+
               {/* Structured Sender & Recipient Metadata Card */}
               <div className="rounded-2xl border border-gray-200/80 bg-gray-50/55 p-4 sm:p-5 space-y-4">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">

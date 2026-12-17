@@ -176,6 +176,7 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
   const pollErrorCountRef = useRef(0);
   const isStartingSearchRef = useRef(false);
   const didRehydrateRef = useRef(false);
+  const isRefreshingStatusRef = useRef(false);
 
   const stopPolling = useCallback(() => {
     if (pollIntervalRef.current) {
@@ -210,25 +211,9 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
     } catch {}
   }, []);
 
-  const setIsDryRun = useCallback((value: boolean) => {
-    setIsDryRunState(value);
-    try {
-      window.localStorage.setItem("closer_dry_run", value ? "true" : "false");
-    } catch {}
-  }, []);
-
-  const toggleDryRun = useCallback(() => {
-    setIsDryRunState((prev) => {
-      const next = !prev;
-      try {
-        window.localStorage.setItem("closer_dry_run", next ? "true" : "false");
-      } catch {}
-      return next;
-    });
-  }, []);
-
   const refreshOutreachStatus = useCallback(async () => {
-    if (pathname === "/unlock") return;
+    if (pathname === "/unlock" || isRefreshingStatusRef.current) return;
+    isRefreshingStatusRef.current = true;
     try {
       const res = await fetch("/api/pipeline/status", { cache: "no-store" });
       if (res.status === 401) {
@@ -259,8 +244,40 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
           allowLiveDispatch: isOnline ? Boolean(data.allow_live_dispatch) : false,
         }));
       }
-    } catch {}
+    } catch {
+      // Transient status error; polling effect retries automatically
+    } finally {
+      isRefreshingStatusRef.current = false;
+    }
   }, [handleUnauthorized, pathname]);
+
+  const setIsDryRun = useCallback(
+    (value: boolean) => {
+      setIsDryRunState(value);
+      try {
+        window.localStorage.setItem("closer_dry_run", value ? "true" : "false");
+      } catch {}
+      if (!value) {
+        void refreshOutreachStatus();
+      }
+    },
+    [refreshOutreachStatus]
+  );
+
+  const toggleDryRun = useCallback(() => {
+    let switchedToLive = false;
+    setIsDryRunState((prev) => {
+      const next = !prev;
+      switchedToLive = !next;
+      try {
+        window.localStorage.setItem("closer_dry_run", next ? "true" : "false");
+      } catch {}
+      return next;
+    });
+    if (switchedToLive) {
+      void refreshOutreachStatus();
+    }
+  }, [refreshOutreachStatus]);
 
   // ── Helpers ───────────────────────────────────────────────────────────────
 
@@ -513,6 +530,32 @@ export function PipelineProvider({ children }: { children: React.ReactNode }) {
         .catch(() => {});
     }
   }, [pathname, refreshJobs, refreshOutreachStatus, stopPolling, pollSearch]);
+
+  // ── Keep Outreach online state & live limits synced after service boot/reload ──
+
+  useEffect(() => {
+    if (pathname === "/unlock") return;
+
+    const retryMs = outreachLimits.outreachOnline ? 30_000 : 3_000;
+    const statusTimer = setInterval(() => {
+      void refreshOutreachStatus();
+    }, retryMs);
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === "visible") {
+        void refreshOutreachStatus();
+      }
+    };
+
+    window.addEventListener("focus", handleVisibilityOrFocus);
+    document.addEventListener("visibilitychange", handleVisibilityOrFocus);
+
+    return () => {
+      clearInterval(statusTimer);
+      window.removeEventListener("focus", handleVisibilityOrFocus);
+      document.removeEventListener("visibilitychange", handleVisibilityOrFocus);
+    };
+  }, [pathname, outreachLimits.outreachOnline, refreshOutreachStatus]);
 
   // ── Cleanup on unmount (page navigation outside the app won't trigger this) ──
 

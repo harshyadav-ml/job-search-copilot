@@ -84,29 +84,41 @@ export function isPostgresConfigured(): boolean {
   return envUrl.startsWith("postgres://") || envUrl.startsWith("postgresql://");
 }
 
+const _warnedCertPaths = new Set<string>();
+
+function readCertFileSafe(filePath: string, logPrefix = "[pipeline-db-pg]"): string | undefined {
+  try {
+    if (fs.existsSync(filePath)) {
+      return fs.readFileSync(filePath, "utf8");
+    }
+  } catch (err) {
+    if (!_warnedCertPaths.has(filePath)) {
+      _warnedCertPaths.add(filePath);
+      console.warn(`${logPrefix} Unable to read CA cert at "${filePath}": ${(err as Error).message}`);
+    }
+  }
+  return undefined;
+}
+
 function resolvePgCaCert(): string | undefined {
   const caCert = process.env.DB_CA_CERT?.trim().replace(/^["']|["']$/g, "").trim();
   if (caCert) {
     if (caCert.includes("-----BEGIN")) {
       return caCert.replace(/\\n/g, "\n");
     }
-    if (fs.existsSync(caCert)) {
-      return fs.readFileSync(caCert, "utf8");
-    }
+    const directCa = readCertFileSafe(caCert);
+    if (directCa) return directCa;
     const repoRelative = path.resolve(findMonorepoRoot(process.cwd()), caCert);
-    if (fs.existsSync(repoRelative)) {
-      return fs.readFileSync(repoRelative, "utf8");
-    }
+    const relativeCa = readCertFileSafe(repoRelative);
+    if (relativeCa) return relativeCa;
   }
   const rootCertPath = process.env.PGSSLROOTCERT?.trim().replace(/^["']|["']$/g, "").trim();
   if (rootCertPath) {
-    if (fs.existsSync(rootCertPath)) {
-      return fs.readFileSync(rootCertPath, "utf8");
-    }
+    const directRoot = readCertFileSafe(rootCertPath);
+    if (directRoot) return directRoot;
     const repoRelativeRoot = path.resolve(findMonorepoRoot(process.cwd()), rootCertPath);
-    if (fs.existsSync(repoRelativeRoot)) {
-      return fs.readFileSync(repoRelativeRoot, "utf8");
-    }
+    const relativeRoot = readCertFileSafe(repoRelativeRoot);
+    if (relativeRoot) return relativeRoot;
   }
   return undefined;
 }
@@ -1837,81 +1849,87 @@ export async function getDetailedJobAsync(jobId: string): Promise<DetailedPipeli
   const pJob = await getPipelineJobAsync(jobId);
   if (!pJob) return null;
 
-  const pool = getPgPool();
-  const [job, events, run, ledger, draft, bulletDecisions] = await Promise.all([
-    getJobAsync(jobId),
-    getEventsAsync(jobId),
-    pJob.run_id
-      ? pool
-          .query("SELECT * FROM tailoring_runs WHERE run_id = $1 LIMIT 1;", [pJob.run_id])
-          .then((runRes) => {
-            const runRow = runRes.rows[0];
-            if (!runRow) return undefined;
-            return {
-              ...runRow,
-              steps: typeof runRow.steps === "string" ? JSON.parse(runRow.steps) : runRow.steps,
-              jd_profile: typeof runRow.jd_profile === "string" ? JSON.parse(runRow.jd_profile) : runRow.jd_profile,
-              original_score: typeof runRow.original_score === "string" ? JSON.parse(runRow.original_score) : runRow.original_score,
-              tailored_resume: typeof runRow.tailored_resume === "string" ? JSON.parse(runRow.tailored_resume) : runRow.tailored_resume,
-              tailored_score: typeof runRow.tailored_score === "string" ? JSON.parse(runRow.tailored_score) : runRow.tailored_score,
-              gaps: typeof runRow.gaps === "string" ? JSON.parse(runRow.gaps) : runRow.gaps,
-              artifacts: typeof runRow.artifacts === "string" ? JSON.parse(runRow.artifacts) : runRow.artifacts,
-            } as Record<string, unknown>;
-          })
-          .catch(() => undefined)
-      : Promise.resolve(undefined),
-    pJob.run_id
-      ? pool
-          .query("SELECT ledger FROM evidence_ledgers WHERE run_id = $1 LIMIT 1;", [pJob.run_id])
-          .then((ledgerRes) => {
-            const ledgerRow = ledgerRes.rows[0];
-            if (!ledgerRow) return undefined;
-            return (
-              typeof ledgerRow.ledger === "string" ? JSON.parse(ledgerRow.ledger) : ledgerRow.ledger
-            ) as Record<string, unknown>;
-          })
-          .catch(() => undefined)
-      : Promise.resolve(undefined),
-    pJob.draft_id
-      ? pool
-          .query("SELECT * FROM outreach_drafts WHERE draft_id = $1 LIMIT 1;", [pJob.draft_id])
-          .then((draftRes) => {
-            const draftRow = draftRes.rows[0];
-            if (!draftRow) return undefined;
-            return {
-              ...draftRow,
-              validation: typeof draftRow.validation === "string" ? JSON.parse(draftRow.validation) : draftRow.validation,
-              guards: typeof draftRow.guards === "string" ? JSON.parse(draftRow.guards) : draftRow.guards,
-            } as Record<string, unknown>;
-          })
-          .catch(() => undefined)
-      : Promise.resolve(undefined),
-    pJob.run_id
-      ? pool
-          .query("SELECT bullet_id, action, final_text, decided_at FROM bullet_decisions WHERE run_id = $1;", [pJob.run_id])
-          .then((bdRes) => bdRes.rows as BulletDecisionRecord[])
-          .catch(() => [] as BulletDecisionRecord[])
-      : Promise.resolve([] as BulletDecisionRecord[]),
-  ]);
-
-  // Merge SQLite run/ledger/draft if Postgres lacked them (e.g. local hybrid runs)
   const localDetailed = getDetailedJob(jobId);
-  const resolvedLedger =
-    ledger ||
-    localDetailed?.ledger ||
-    (await getEvidenceLedgerAsync(pJob.run_id, jobId).catch(() => null)) ||
-    undefined;
-  const resolvedDecisions =
-    bulletDecisions.length > 0 ? bulletDecisions : localDetailed?.bullet_decisions || [];
-  return {
-    ...pJob,
-    job: job || localDetailed?.job || undefined,
-    run: run || localDetailed?.run,
-    draft: draft || localDetailed?.draft,
-    ledger: resolvedLedger,
-    bullet_decisions: resolvedDecisions,
-    events: events.length > 0 ? events : localDetailed?.events || [],
-  };
+  try {
+    const pool = getPgPool();
+    const [job, events, run, ledger, draft, bulletDecisions] = await Promise.all([
+      getJobAsync(jobId),
+      getEventsAsync(jobId),
+      pJob.run_id
+        ? pool
+            .query("SELECT * FROM tailoring_runs WHERE run_id = $1 LIMIT 1;", [pJob.run_id])
+            .then((runRes) => {
+              const runRow = runRes.rows[0];
+              if (!runRow) return undefined;
+              return {
+                ...runRow,
+                steps: typeof runRow.steps === "string" ? JSON.parse(runRow.steps) : runRow.steps,
+                jd_profile: typeof runRow.jd_profile === "string" ? JSON.parse(runRow.jd_profile) : runRow.jd_profile,
+                original_score: typeof runRow.original_score === "string" ? JSON.parse(runRow.original_score) : runRow.original_score,
+                tailored_resume: typeof runRow.tailored_resume === "string" ? JSON.parse(runRow.tailored_resume) : runRow.tailored_resume,
+                tailored_score: typeof runRow.tailored_score === "string" ? JSON.parse(runRow.tailored_score) : runRow.tailored_score,
+                gaps: typeof runRow.gaps === "string" ? JSON.parse(runRow.gaps) : runRow.gaps,
+                artifacts: typeof runRow.artifacts === "string" ? JSON.parse(runRow.artifacts) : runRow.artifacts,
+              } as Record<string, unknown>;
+            })
+            .catch(() => undefined)
+        : Promise.resolve(undefined),
+      pJob.run_id
+        ? pool
+            .query("SELECT ledger FROM evidence_ledgers WHERE run_id = $1 LIMIT 1;", [pJob.run_id])
+            .then((ledgerRes) => {
+              const ledgerRow = ledgerRes.rows[0];
+              if (!ledgerRow) return undefined;
+              return (
+                typeof ledgerRow.ledger === "string" ? JSON.parse(ledgerRow.ledger) : ledgerRow.ledger
+              ) as Record<string, unknown>;
+            })
+            .catch(() => undefined)
+        : Promise.resolve(undefined),
+      pJob.draft_id
+        ? pool
+            .query("SELECT * FROM outreach_drafts WHERE draft_id = $1 LIMIT 1;", [pJob.draft_id])
+            .then((draftRes) => {
+              const draftRow = draftRes.rows[0];
+              if (!draftRow) return undefined;
+              return {
+                ...draftRow,
+                validation: typeof draftRow.validation === "string" ? JSON.parse(draftRow.validation) : draftRow.validation,
+                guards: typeof draftRow.guards === "string" ? JSON.parse(draftRow.guards) : draftRow.guards,
+              } as Record<string, unknown>;
+            })
+            .catch(() => undefined)
+        : Promise.resolve(undefined),
+      pJob.run_id
+        ? pool
+            .query("SELECT bullet_id, action, final_text, decided_at FROM bullet_decisions WHERE run_id = $1;", [pJob.run_id])
+            .then((bdRes) => bdRes.rows as BulletDecisionRecord[])
+            .catch(() => [] as BulletDecisionRecord[])
+        : Promise.resolve([] as BulletDecisionRecord[]),
+    ]);
+
+    // Merge SQLite run/ledger/draft if Postgres lacked them (e.g. local hybrid runs)
+    const resolvedLedger =
+      ledger ||
+      localDetailed?.ledger ||
+      (await getEvidenceLedgerAsync(pJob.run_id, jobId).catch(() => null)) ||
+      undefined;
+    const resolvedDecisions =
+      bulletDecisions.length > 0 ? bulletDecisions : localDetailed?.bullet_decisions || [];
+    return {
+      ...pJob,
+      job: job || localDetailed?.job || undefined,
+      run: run || localDetailed?.run,
+      draft: draft || localDetailed?.draft,
+      ledger: resolvedLedger,
+      bullet_decisions: resolvedDecisions,
+      events: events.length > 0 ? events : localDetailed?.events || [],
+    };
+  } catch (err) {
+    tripPgCooldown(err);
+    console.warn("[pipeline-db-pg] getDetailedJobAsync fallback to SQLite:", (err as Error).message);
+    return localDetailed || { ...pJob };
+  }
 }
 
 export interface StoredCandidateProfile {

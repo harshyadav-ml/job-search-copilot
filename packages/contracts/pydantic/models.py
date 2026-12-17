@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any, Literal
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import (
     BaseModel,
@@ -23,9 +23,9 @@ class Envelope(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    schema_version: str | None = '1.0'
+    schema_version: Optional[str] = '1.0'
     request_id: str
-    idempotency_key: str | None = None
+    idempotency_key: Optional[str] = None
 
 
 class ErrorDetail(BaseModel):
@@ -34,15 +34,15 @@ class ErrorDetail(BaseModel):
     )
     code: str
     message: str
-    retryable: bool | None = False
-    details: dict[str, Any] | None = None
+    retryable: Optional[bool] = False
+    details: Optional[Dict[str, Any]] = None
 
 
 class ErrorEnvelope(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    schema_version: str | None = '1.0'
+    schema_version: Optional[str] = '1.0'
     request_id: str
     error: ErrorDetail
 
@@ -65,7 +65,7 @@ class ListingContact(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    kind: Kind | None = 'email'
+    kind: Optional[Kind] = 'email'
     value: str
     origin: Literal['listing_text']
 
@@ -75,34 +75,34 @@ class Job(BaseModel):
         extra='forbid',
     )
     job_id: constr(pattern=r'^job_[a-f0-9]{16}$')
-    search_id: str | None = None
+    search_id: Optional[str] = None
     title: str
     company: str
     location: str
     description: str
-    description_html_removed: bool | None = True
-    salary: str | None = 'Not specified'
+    description_html_removed: Optional[bool] = True
+    salary: Optional[str] = 'Not specified'
     url: str
-    apply_url: str | None = None
-    posted_date: str | None = None
-    job_type: JobType | None = 'unknown'
-    tags: list[str] | None = []
+    apply_url: Optional[str] = None
+    posted_date: Optional[str] = None
+    job_type: Optional[JobType] = 'unknown'
+    tags: Optional[List[str]] = []
     source: str
-    also_found_on: list[str] | None = []
+    also_found_on: Optional[List[str]] = []
     scraped_at: str
-    listing_contacts: list[ListingContact] | None = Field([], validate_default=True)
+    listing_contacts: Optional[List[ListingContact]] = Field(default_factory=list)
 
 
 class SearchRequest(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    schema_version: str | None = '1.0'
+    schema_version: Optional[str] = '1.0'
     request_id: str
     query: str
-    sources: list[str] | None = ['naukri', 'remoteok', 'wellfound']
-    limit_per_source: PositiveInt | None = 25
-    max_age_days: PositiveInt | None = 14
+    sources: Optional[List[str]] = ['naukri', 'remoteok', 'wellfound']
+    limit_per_source: Optional[PositiveInt] = 25
+    max_age_days: Optional[PositiveInt] = 14
 
 
 class ParsedQuery(BaseModel):
@@ -110,9 +110,9 @@ class ParsedQuery(BaseModel):
         extra='forbid',
     )
     role: str
-    role_aliases: list[str] | None = []
+    role_aliases: Optional[List[str]] = []
     location: str
-    urls: dict[str, str]
+    urls: Dict[str, str]
 
 
 class Status(Enum):
@@ -143,7 +143,7 @@ class SourceStatusDetail(BaseModel):
     )
     status: Status1
     count: conint(ge=0)
-    error: str | None = None
+    error: Optional[str] = None
 
 
 class Attribution(BaseModel):
@@ -168,12 +168,12 @@ class SearchResult(BaseModel):
     )
     search_id: str
     status: Status2
-    source_status: dict[str, SourceStatusDetail]
-    jobs: list[Job]
-    attribution: list[Attribution] | None = Field([], validate_default=True)
-    export_csv: str | None = None
-    progress_text: str | None = None
-    error: str | None = None
+    source_status: Dict[str, SourceStatusDetail]
+    jobs: List[Job]
+    attribution: Optional[List[Attribution]] = Field(default_factory=list)
+    export_csv: Optional[str] = None
+    progress_text: Optional[str] = None
+    error: Optional[str] = None
 
 
 class Candidate(BaseModel):
@@ -182,31 +182,31 @@ class Candidate(BaseModel):
     )
     name: str
     email: EmailStr
-    portfolio_url: str | None = None
-    linkedin_url: str | None = None
+    portfolio_url: Optional[str] = None
+    linkedin_url: Optional[str] = None
 
 
 class ContactInfo(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    name: str | None = ''
-    email: str | None = ''
-    phone: str | None = ''
-    location: str | None = ''
-    linkedin: str | None = ''
-    github: str | None = ''
+    name: Optional[str] = ''
+    email: Optional[str] = ''
+    phone: Optional[str] = ''
+    location: Optional[str] = ''
+    linkedin: Optional[str] = ''
+    github: Optional[str] = ''
 
 
 class ExperienceEntry(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    company: str | None = ''
-    title: str | None = ''
-    startDate: str | None = ''
-    endDate: str | None = ''
-    bullets: list[str] | None = []
+    company: Optional[str] = ''
+    title: Optional[str] = ''
+    startDate: Optional[str] = ''
+    endDate: Optional[str] = ''
+    bullets: Optional[List[str]] = []
 
 
 class ProjectEntry(BaseModel):
@@ -215,10 +215,10 @@ class ProjectEntry(BaseModel):
     )
     name: str
     description: str
-    dates: str | None = None
-    url: str | None = None
-    bullets: list[str] | None = []
-    technologies: list[str] | None = []
+    dates: Optional[str] = None
+    url: Optional[str] = None
+    bullets: Optional[List[str]] = []
+    technologies: Optional[List[str]] = []
 
 
 class EducationEntry(BaseModel):
@@ -229,10 +229,10 @@ class EducationEntry(BaseModel):
     degree: str
     field: str
     graduationDate: str
-    location: str | None = None
-    gpa: str | None = ''
-    details: str | None = None
-    url: str | None = None
+    location: Optional[str] = None
+    gpa: Optional[str] = ''
+    details: Optional[str] = None
+    url: Optional[str] = None
 
 
 class SkillCategory(BaseModel):
@@ -240,7 +240,7 @@ class SkillCategory(BaseModel):
         extra='forbid',
     )
     category: str
-    skills: list[str] | None = []
+    skills: Optional[List[str]] = []
 
 
 class ResumeProfile(BaseModel):
@@ -248,16 +248,16 @@ class ResumeProfile(BaseModel):
         extra='forbid',
     )
     contact: ContactInfo
-    headline: str | None = None
-    summary: str | None = ''
-    skills: list[str] | None = []
-    skillCategories: list[SkillCategory] | None = None
-    experience: list[ExperienceEntry] | None = Field([], validate_default=True)
-    projects: list[ProjectEntry] | None = Field([], validate_default=True)
-    education: list[EducationEntry] | None = Field([], validate_default=True)
-    certifications: list[str] | None = []
-    achievements: list[str] | None = None
-    positionsOfResponsibility: list[str] | None = None
+    headline: Optional[str] = None
+    summary: Optional[str] = ''
+    skills: Optional[List[str]] = []
+    skillCategories: Optional[List[SkillCategory]] = None
+    experience: Optional[List[ExperienceEntry]] = Field(default_factory=list)
+    projects: Optional[List[ProjectEntry]] = Field(default_factory=list)
+    education: Optional[List[EducationEntry]] = Field(default_factory=list)
+    certifications: Optional[List[str]] = []
+    achievements: Optional[List[str]] = None
+    positionsOfResponsibility: Optional[List[str]] = None
 
 
 class ResumeFormat(Enum):
@@ -273,10 +273,10 @@ class CandidateProfile(BaseModel):
     profile_id: constr(pattern=r'^prof_[a-zA-Z0-9_-]+$')
     candidate: Candidate
     resume_raw: str
-    resume_format: ResumeFormat | None = 'text'
-    resume_profile: ResumeProfile | None = None
-    target_roles: list[str] | None = []
-    target_locations: list[str] | None = []
+    resume_format: Optional[ResumeFormat] = 'text'
+    resume_profile: Optional[ResumeProfile] = None
+    target_roles: Optional[List[str]] = []
+    target_locations: Optional[List[str]] = []
 
 
 class MatchJobInput(BaseModel):
@@ -299,9 +299,9 @@ class MatchItem(BaseModel):
     )
     job_id: constr(pattern=r'^job_[a-f0-9]{16}$')
     match_score: confloat(ge=0.0, le=100.0)
-    score_range: list[ScoreRangeItem] = Field(..., max_length=2, min_length=2)
-    top_matches: list[str] | None = []
-    top_gaps: list[str] | None = []
+    score_range: List[ScoreRangeItem] = Field(..., max_length=2, min_length=2)
+    top_matches: Optional[List[str]] = []
+    top_gaps: Optional[List[str]] = []
     explanation: str
 
 
@@ -317,17 +317,17 @@ class MatchRequest(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    schema_version: str | None = '1.0'
+    schema_version: Optional[str] = '1.0'
     profile_id: constr(pattern=r'^prof_[a-zA-Z0-9_-]+$')
-    jobs: list[MatchJobInput]
+    jobs: List[MatchJobInput]
 
 
 class MatchResult(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    results: list[MatchItem]
-    failed: list[MatchFailedItem] | None = Field([], validate_default=True)
+    results: List[MatchItem]
+    failed: Optional[List[MatchFailedItem]] = Field(default_factory=list)
 
 
 class SeniorityLevel(Enum):
@@ -343,17 +343,17 @@ class JobDescriptionProfile(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    jobTitle: str | None = ''
-    company: str | None = ''
-    requiredSkills: list[str] | None = []
-    preferredSkills: list[str] | None = []
-    responsibilities: list[str] | None = []
-    qualifications: list[str] | None = []
-    tools: list[str] | None = []
-    keywords: list[str] | None = []
-    seniorityLevel: SeniorityLevel | None = 'mid'
-    domainSignals: list[str] | None = []
-    softSkills: list[str] | None = []
+    jobTitle: Optional[str] = ''
+    company: Optional[str] = ''
+    requiredSkills: Optional[List[str]] = []
+    preferredSkills: Optional[List[str]] = []
+    responsibilities: Optional[List[str]] = []
+    qualifications: Optional[List[str]] = []
+    tools: Optional[List[str]] = []
+    keywords: Optional[List[str]] = []
+    seniorityLevel: Optional[SeniorityLevel] = 'mid'
+    domainSignals: Optional[List[str]] = []
+    softSkills: Optional[List[str]] = []
 
 
 class MatchScore(BaseModel):
@@ -365,8 +365,8 @@ class MatchScore(BaseModel):
     responsibilityAlignmentScore: confloat(ge=0.0, le=100.0)
     keywordScore: confloat(ge=0.0, le=100.0)
     seniorityScore: confloat(ge=0.0, le=100.0)
-    criticalMissingRequirements: list[str] | None = []
-    explanation: str | None = ''
+    criticalMissingRequirements: Optional[List[str]] = []
+    explanation: Optional[str] = ''
 
 
 class ConfidenceLevel(Enum):
@@ -388,7 +388,7 @@ class ResumeGap(BaseModel):
     name: str
     importance: GapImportance
     jdEvidence: str
-    resumeEvidence: str | None = ''
+    resumeEvidence: Optional[str] = ''
     suggestedAction: str
     canSafelyAdd: bool
 
@@ -397,20 +397,20 @@ class TailorArtifacts(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    tailored_pdf_url: str | None = None
-    comparison_pdf_url: str | None = None
+    tailored_pdf_url: Optional[str] = None
+    comparison_pdf_url: Optional[str] = None
 
 
 class TailorSteps(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    parse_resume: str | None = 'cached'
-    parse_jd: str | None = 'ok'
-    score_original: str | None = 'ok'
-    rewrite_bullets: str | None = 'ok'
-    gap_analysis: str | None = 'ok'
-    score_tailored: str | None = 'ok'
+    parse_resume: Optional[str] = 'cached'
+    parse_jd: Optional[str] = 'ok'
+    score_original: Optional[str] = 'ok'
+    rewrite_bullets: Optional[str] = 'ok'
+    gap_analysis: Optional[str] = 'ok'
+    score_tailored: Optional[str] = 'ok'
 
 
 class TailoringRunStatus(Enum):
@@ -435,8 +435,8 @@ class TailorRunRequest(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    schema_version: str | None = '1.0'
-    idempotency_key: str | None = None
+    schema_version: Optional[str] = '1.0'
+    idempotency_key: Optional[str] = None
     profile_id: constr(pattern=r'^prof_[a-zA-Z0-9_-]+$')
     job: Job1
 
@@ -467,17 +467,17 @@ class BulletDecision(BaseModel):
     )
     bullet_id: constr(pattern=r'^b_[0-9]{4,}$')
     action: BulletDecisionAction
-    final_text: str | None = None
+    final_text: Optional[str] = None
 
 
 class DecisionsRequest(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    schema_version: str | None = '1.0'
-    decisions: list[BulletDecision]
-    acknowledged_risk_flags: list[str] | None = []
-    acknowledged_at: str | None = None
+    schema_version: Optional[str] = '1.0'
+    decisions: List[BulletDecision]
+    acknowledged_risk_flags: Optional[List[str]] = []
+    acknowledged_at: Optional[str] = None
 
 
 class ClaimOrigin(Enum):
@@ -493,7 +493,7 @@ class ApprovedClaim(BaseModel):
     claim_id: constr(pattern=r'^c_[0-9]+$')
     text: str
     source: str
-    skills: list[str] | None = []
+    skills: Optional[List[str]] = []
     origin: ClaimOrigin
 
 
@@ -510,19 +510,19 @@ class MatchSummary(BaseModel):
         extra='forbid',
     )
     tailored_score: confloat(ge=0.0, le=100.0)
-    top_matches: list[str] | None = []
-    top_gaps: list[str] | None = []
+    top_matches: Optional[List[str]] = []
+    top_gaps: Optional[List[str]] = []
 
 
 class EvidenceLedger(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    ledger_version: str | None = '1.0'
+    ledger_version: Optional[str] = '1.0'
     candidate_name: str
-    approved_claims: list[ApprovedClaim]
-    approved_skills: list[str]
-    forbidden_claims: list[ForbiddenClaim]
+    approved_claims: List[ApprovedClaim]
+    approved_skills: List[str]
+    forbidden_claims: List[ForbiddenClaim]
     match_summary: MatchSummary
 
 
@@ -553,7 +553,7 @@ class Recipient(BaseModel):
         extra='forbid',
     )
     email: EmailStr
-    name: str | None = None
+    name: Optional[str] = None
     origin: RecipientOrigin
 
 
@@ -563,7 +563,7 @@ class Sender(BaseModel):
     )
     name: str
     email: EmailStr
-    portfolio_url: str | None = None
+    portfolio_url: Optional[str] = None
 
 
 class Mode(Enum):
@@ -575,9 +575,9 @@ class ComposeOptions(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    mode: Mode | None = 'llm'
-    include_portfolio_url: bool | None = False
-    max_words: PositiveInt | None = 150
+    mode: Optional[Mode] = 'llm'
+    include_portfolio_url: Optional[bool] = False
+    max_words: Optional[PositiveInt] = 150
 
 
 class ComposeJob(BaseModel):
@@ -595,14 +595,16 @@ class ComposeRequest(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    schema_version: str | None = '1.0'
-    idempotency_key: str | None = None
+    schema_version: Optional[str] = '1.0'
+    idempotency_key: Optional[str] = None
     job: ComposeJob
     recipient: Recipient
     sender: Sender
     evidence_ledger: EvidenceLedger
-    personalization_note: str | None = None
-    options: ComposeOptions | None = Field({}, validate_default=True)
+    personalization_note: Optional[str] = None
+    options: Optional[ComposeOptions] = Field(
+        default_factory=lambda: ComposeOptions.model_validate({})
+    )
 
 
 class ValidationCheckStatus(Enum):
@@ -637,7 +639,7 @@ class Validation(BaseModel):
     )
     passed: bool
     checks: ValidationChecks
-    unsupported_claims: list[UnsupportedClaim] | None = Field([], validate_default=True)
+    unsupported_claims: Optional[List[UnsupportedClaim]] = Field(default_factory=list)
 
 
 class Optout(Enum):
@@ -658,7 +660,7 @@ class GuardsStatus(BaseModel):
     duplicate: Duplicate
     session_sends_remaining: conint(ge=0)
     daily_sends_remaining: conint(ge=0)
-    dry_run: bool | None = True
+    dry_run: Optional[bool] = True
 
 
 class GenerationMode(Enum):
@@ -676,7 +678,7 @@ class Draft(BaseModel):
     body: str
     word_count: conint(ge=0)
     generation_mode: GenerationMode
-    fallback_used: bool | None = False
+    fallback_used: Optional[bool] = False
     validation: Validation
     guards: GuardsStatus
 
@@ -691,14 +693,14 @@ class DispatchRequest(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    schema_version: str | None = '1.0'
-    idempotency_key: str | None = None
+    schema_version: Optional[str] = '1.0'
+    idempotency_key: Optional[str] = None
     action: DispatchAction
     final_subject: str
     final_body: str
     user_approved: bool
-    approved_at: str | None = None
-    dry_run: bool | None = True
+    approved_at: Optional[str] = None
+    dry_run: Optional[bool] = True
 
 
 class DispatchStatus(Enum):
@@ -733,12 +735,12 @@ class DispatchResult(BaseModel):
     draft_id: constr(pattern=r'^drf_[a-zA-Z0-9_-]+$')
     job_id: constr(pattern=r'^job_[a-f0-9]{16}$')
     status: DispatchStatus
-    provider: Provider | None = None
-    provider_message_id: str | None = None
-    provider_draft_id: str | None = None
+    provider: Optional[Provider] = None
+    provider_message_id: Optional[str] = None
+    provider_draft_id: Optional[str] = None
     dry_run: bool
-    sender_alignment: SenderAlignment | None = None
-    error: ErrorDetail | None = None
+    sender_alignment: Optional[SenderAlignment] = None
+    error: Optional[ErrorDetail] = None
     timestamp: str
 
 
@@ -763,10 +765,10 @@ class AuditEventRef(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    run_id: str | None = None
-    draft_id: str | None = None
-    search_id: str | None = None
-    task_id: str | None = None
+    run_id: Optional[str] = None
+    draft_id: Optional[str] = None
+    search_id: Optional[str] = None
+    task_id: Optional[str] = None
 
 
 class Service(Enum):
@@ -788,38 +790,38 @@ class AuditEvent(BaseModel):
     )
     event_id: constr(pattern=r'^[a-zA-Z0-9_-]+$')
     ts: str
-    job_id: constr(pattern=r'^job_[a-f0-9]{16}$') | None = None
-    profile_id: constr(pattern=r'^prof_[a-zA-Z0-9_-]+$') | None = None
+    job_id: Optional[constr(pattern=r'^job_[a-f0-9]{16}$')] = None
+    profile_id: Optional[constr(pattern=r'^prof_[a-zA-Z0-9_-]+$')] = None
     service: Service
     type: EventType
-    ref: AuditEventRef | None = None
+    ref: Optional[AuditEventRef] = None
     actor: Actor
-    payload: dict[str, Any] | None = {}
-    error: ErrorDetail | None = None
+    payload: Optional[Dict[str, Any]] = {}
+    error: Optional[ErrorDetail] = None
 
 
 class RewrittenBullet(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    bullet_id: constr(pattern=r'^b_[0-9]{4,}$') | None = 'b_0000'
-    original: str | None = ''
-    tailored: str | None = ''
-    changeReason: str | None = ''
-    keywordsAddressed: list[str] | None = []
-    confidence: ConfidenceLevel | None = 'medium'
-    riskFlag: str | None = ''
-    confirmed: bool | None = None
-    reviewAction: BulletDecisionAction | None = None
+    bullet_id: Optional[constr(pattern=r'^b_[0-9]{4,}$')] = 'b_0000'
+    original: Optional[str] = ''
+    tailored: Optional[str] = ''
+    changeReason: Optional[str] = ''
+    keywordsAddressed: Optional[List[str]] = []
+    confidence: Optional[ConfidenceLevel] = 'medium'
+    riskFlag: Optional[str] = ''
+    confirmed: Optional[bool] = None
+    reviewAction: Optional[BulletDecisionAction] = None
 
 
 class TailoredExperienceEntry(BaseModel):
     model_config = ConfigDict(
         extra='forbid',
     )
-    company: str | None = ''
-    title: str | None = ''
-    bullets: list[RewrittenBullet] | None = Field([], validate_default=True)
+    company: Optional[str] = ''
+    title: Optional[str] = ''
+    bullets: Optional[List[RewrittenBullet]] = Field(default_factory=list)
 
 
 class TailoredResume(BaseModel):
@@ -827,9 +829,9 @@ class TailoredResume(BaseModel):
         extra='forbid',
     )
     tailoredSummary: str
-    tailoredSkills: list[str] | None = []
-    tailoredExperience: list[TailoredExperienceEntry] | None = Field(
-        [], validate_default=True
+    tailoredSkills: Optional[List[str]] = []
+    tailoredExperience: Optional[List[TailoredExperienceEntry]] = Field(
+        default_factory=list
     )
 
 
@@ -841,14 +843,16 @@ class TailoringRun(BaseModel):
     job_id: constr(pattern=r'^job_[a-f0-9]{16}$')
     profile_id: constr(pattern=r'^prof_[a-zA-Z0-9_-]+$')
     status: TailoringRunStatus
-    steps: TailorSteps | None = None
-    jdProfile: JobDescriptionProfile | None = None
-    originalScore: MatchScore | None = None
-    tailoredResume: TailoredResume | None = None
-    tailoredScore: MatchScore | None = None
-    gaps: list[ResumeGap] | None = Field([], validate_default=True)
-    artifacts: TailorArtifacts | None = Field(
-        {'tailored_pdf_url': None, 'comparison_pdf_url': None}, validate_default=True
+    steps: Optional[TailorSteps] = None
+    jdProfile: Optional[JobDescriptionProfile] = None
+    originalScore: Optional[MatchScore] = None
+    tailoredResume: Optional[TailoredResume] = None
+    tailoredScore: Optional[MatchScore] = None
+    gaps: Optional[List[ResumeGap]] = Field(default_factory=list)
+    artifacts: Optional[TailorArtifacts] = Field(
+        default_factory=lambda: TailorArtifacts.model_validate(
+            {'tailored_pdf_url': None, 'comparison_pdf_url': None}
+        )
     )
 
 
