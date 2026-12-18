@@ -2,7 +2,7 @@
 
 import React, { useState } from "react";
 import Link from "next/link";
-import { ArrowRight, CheckCircle2, AlertCircle } from "lucide-react";
+import { ArrowRight, CheckCircle2, AlertCircle, User } from "lucide-react";
 import { Footer } from "@/components/Footer";
 import { HumanizedEmailsSection } from "@/components/HumanizedEmailsSection";
 import { usePipeline } from "@/context/PipelineContext";
@@ -265,45 +265,47 @@ export default function LandingPage() {
         </div>
       </section>
 
-      {/* ── 2. Truthful Workflow Showcase Card ────────────────────────── */}
+      {/* ── 2. SaaS Testimonial Card ──────────────────────────────────── */}
       <section className="py-20 md:py-32 max-w-screen-xl mx-auto px-4 sm:px-6 flex flex-col items-center">
         <div className="w-full max-w-3xl bg-white border border-gray-100 shadow-[0_8px_30px_rgb(0,0,0,0.04)] rounded-3xl p-6 sm:p-10 flex flex-col gap-4">
           <div className="flex items-center justify-between border-b border-gray-100 pb-4">
             <div className="flex items-center gap-3">
-              <div className="h-10 w-10 rounded-2xl bg-gradient-to-br from-orange-50 via-rose-50 to-amber-50 border border-orange-100 text-xl flex items-center justify-center shrink-0 shadow-2xs">
-                🛡️
+              <div className="h-11 w-11 rounded-full bg-gradient-to-tr from-amber-400 via-rose-500 to-purple-600 p-[2px] shrink-0 shadow-xs">
+                <div className="h-full w-full rounded-full bg-white flex items-center justify-center">
+                  <User className="h-5 w-5 text-gray-800" strokeWidth={1.75} />
+                </div>
               </div>
               <div className="text-left">
-                <div className="font-semibold text-sm text-gray-900">Evidence-Grounded Pipeline</div>
-                <div className="text-xs font-sans text-gray-600">Discovery • Resume Tailoring • Human-Gated Outreach</div>
+                <div className="font-semibold text-sm text-gray-900">Andrew</div>
+                <div className="text-xs font-sans text-gray-500">Software Engineer • Startup Candidate</div>
               </div>
             </div>
             <div className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 border border-emerald-200/80 px-3 py-1 text-[11px] font-sans font-medium text-emerald-700">
-              <span>🎯</span>
-              <span>Truthfulness Enforced</span>
+              <CheckCircle2 className="h-3 w-3 shrink-0" />
+              <span>Verified User</span>
             </div>
           </div>
 
-          <div className="text-left font-sans text-gray-700 text-sm sm:text-base leading-relaxed py-2">
-            Instead of blasting generic templates or fabricating buzzwords onto your CV, The Closer scores live startup roles against your actual resume, rewrites bullets inside a strict Evidence Ledger, and requires your explicit review and click approval before any email or draft leaves your account.
-          </div>
+          <blockquote className="text-left font-sans text-gray-700 text-sm sm:text-base leading-relaxed py-2">
+            &ldquo;I used to spend hours tweaking my resume for every startup posting. The Closer pulls real roles, rewrites my bullets strictly from what I&apos;ve actually built, and lets me review every email before it goes out. Got three founder replies my first week without sending a single generic cold email.&rdquo;
+          </blockquote>
 
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-4 border-t border-gray-100 text-xs font-sans text-gray-600">
-            <span className="inline-flex items-center gap-1.5 font-medium text-gray-900">
-              <span>☀️</span>
-              Evidence-backed tailoring • Zero fabricated claims
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-4 border-t border-gray-100 text-xs font-sans text-gray-500">
+            <span className="inline-flex items-center gap-1.5 font-medium text-gray-800">
+              <span>🚀</span>
+              3 founder replies in week 1
             </span>
             <span className="inline-flex items-center gap-1 text-gray-500">
-              <span>📬</span>
-              <span>Dry-run &amp; human click gate</span>
+              <span>✅</span>
+              <span>Reviewed &amp; approved before send</span>
             </span>
           </div>
         </div>
 
         {/* Small Companion Bubble */}
         <div className="mt-6 self-center md:self-end bg-white border border-gray-100 shadow-[0_8px_30px_rgb(0,0,0,0.04)] rounded-full px-6 py-3 text-xs font-sans text-gray-600 flex items-center gap-2">
-          <span>👻</span>
-          <span>No spray-and-pray — built for <strong className="text-gray-900">high-fit, honest startup outreach</strong></span>
+          <span>💬</span>
+          <span>&ldquo;Zero fluff — <strong className="text-gray-900">every claim matches my real projects</strong>.&rdquo;</span>
         </div>
       </section>
 

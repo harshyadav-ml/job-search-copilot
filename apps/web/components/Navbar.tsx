@@ -41,20 +41,20 @@ export function Navbar() {
           <Image
             src="/images/logo-icon.png"
             alt="The Closer"
-            width={32}
-            height={32}
+            width={36}
+            height={36}
             className="shrink-0 rounded-full"
           />
-          <span className="font-serif font-bold text-lg tracking-tight text-gray-900 whitespace-nowrap">
+          <span className="font-serif font-bold text-xl tracking-tight text-gray-900 whitespace-nowrap">
             The Closer
           </span>
         </Link>
 
-        {/* Center: Floating Pill Navigation Dock */}
+        {/* Center: Clean Underline Navigation Tabs */}
         <div className="hidden md:flex justify-center min-w-0">
           <nav
             aria-label="Primary"
-            className="inline-flex items-center gap-1 rounded-full border border-gray-200/90 bg-gray-100/75 p-1 shadow-2xs"
+            className="inline-flex items-center gap-6"
           >
             {navItems.map((item) => {
               const Icon = item.icon;
@@ -63,10 +63,10 @@ export function Navbar() {
                 <Link
                   key={item.href}
                   href={item.href}
-                  className={`inline-flex items-center gap-1.5 rounded-full px-3.5 py-1.5 text-xs font-sans transition-all whitespace-nowrap ${
+                  className={`relative inline-flex h-16 items-center gap-1.5 px-1 text-[13px] font-sans transition-colors whitespace-nowrap ${
                     isActive
-                      ? "bg-white text-gray-900 font-semibold shadow-xs"
-                      : "text-gray-600 hover:text-gray-900 font-medium"
+                      ? "text-gray-900 font-semibold"
+                      : "text-gray-500 hover:text-gray-900 font-medium"
                   }`}
                 >
                   <Icon className={`h-3.5 w-3.5 shrink-0 ${isActive ? "text-gray-900" : "text-gray-400"}`} />
@@ -81,6 +81,12 @@ export function Navbar() {
                     <span className="inline-flex items-center rounded-full bg-[#25D366]/15 border border-emerald-200 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 leading-none">
                       {liveCount}
                     </span>
+                  )}
+                  {isActive && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute inset-x-0 bottom-0 h-[2px] rounded-full bg-gray-900"
+                    />
                   )}
                 </Link>
               );

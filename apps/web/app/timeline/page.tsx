@@ -530,14 +530,14 @@ export default function TimelinePage() {
           onClick={() => setFeedFilter(feedFilter === "email" ? "all" : "email")}
           className={`text-left rounded-2xl border p-4 transition-all cursor-pointer ${
             feedFilter === "email"
-              ? "border-emerald-900 bg-emerald-900 text-white shadow-xs"
-              : "border-emerald-700/35 bg-emerald-900/[0.06] hover:border-emerald-700/60"
+              ? "border-teal-600 bg-teal-600 text-white shadow-xs"
+              : "border-teal-200/80 bg-teal-50/50 hover:border-teal-300"
           }`}
         >
-          <div className={`text-xs font-medium ${feedFilter === "email" ? "text-emerald-100" : "text-emerald-900"}`}>
+          <div className={`text-xs font-medium ${feedFilter === "email" ? "text-teal-50" : "text-teal-800"}`}>
             Outreach Sent
           </div>
-          <div className={`mt-1 text-2xl font-bold tracking-tight ${feedFilter === "email" ? "text-white" : "text-emerald-900"}`}>
+          <div className={`mt-1 text-2xl font-bold tracking-tight ${feedFilter === "email" ? "text-white" : "text-teal-700"}`}>
             {emailsSentCount}
           </div>
         </button>
@@ -631,10 +631,10 @@ export default function TimelinePage() {
                           : entry.category === "email"
                           ? {
                               icon: Send,
-                              iconBox: "bg-emerald-900 text-white border-emerald-900",
-                              pill: "bg-emerald-900 text-white border-emerald-900",
+                              iconBox: "bg-teal-50 text-teal-600 border-teal-200",
+                              pill: "bg-teal-50 text-teal-700 border-teal-200",
                               tag: "Outreach",
-                              openLink: "text-emerald-900",
+                              openLink: "text-teal-700",
                             }
                           : entry.category === "cleanup"
                           ? {
